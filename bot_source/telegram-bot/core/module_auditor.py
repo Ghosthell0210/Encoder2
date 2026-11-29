@@ -16,6 +16,7 @@ from core.database import Database
 from core.ffmpeg_bootstrap import _detect_7zz, _detect_ytdlp, has_curl_cffi, has_libtorrent, verify_playwright_readiness
 from core.ffmpeg_engine import is_encoder_available
 from core.host_extractors import identify_file_host
+from core.series_extractor import SeriesEpisode, parse_series_season_episode
 from core.torrent_downloader import is_magnet_link
 from core.ui_helpers import DIVIDER, safe_code
 from core.web_sniffer import (
@@ -294,8 +295,12 @@ class ModuleAuditor:
                 ],
             )
             rng = parse_episode_range("1-2", caps)
-            if len(vars_ok) != 1 or len(caps) != 2 or len(rng) != 2:
-                return "fail", "Fallo en parser HLS o detector de capítulos"
+            s_slug, s_num, e_num, s_title = parse_series_season_episode(
+                "https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x1"
+            )
+            fmt_sample = SeriesEpisode(s_title, s_num, e_num or 1, f"E{(e_num or 1):02d}", s_title, "").formatted_filename()
+            if len(vars_ok) != 1 or len(caps) != 2 or len(rng) != 2 or s_num != 2 or e_num != 1 or "T02E01" not in fmt_sample:
+                return "fail", "Fallo en parser HLS, capítulos o extractor de series"
             pkg_ok, exe_path, _, outside_tmp = verify_playwright_readiness(self.config.bin_dir)
             if not pkg_ok:
                 return "warn", "Parsers OK · Playwright no instalado (captura JS limitada)"

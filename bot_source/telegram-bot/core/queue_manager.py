@@ -94,6 +94,7 @@ class CompressionJob:
     download_max_height: int | None = None
     download_headers: dict[str, str] = field(default_factory=dict)
     download_cookies: list[dict[str, Any]] = field(default_factory=list)
+    preserve_filename: bool = False
     expected_size: int = 0
     action_kind: ActionKind = "compress"
     expect_video: bool = True
@@ -426,6 +427,15 @@ class QueueManager:
     async def _execute_job(self, job: CompressionJob) -> None:
         job_dir = self.config.work_dir / f"job_{job.job_id}"
         job_dir.mkdir(parents=True, exist_ok=True)
+        if job.status_message is None:
+            with contextlib.suppress(Exception):
+                job.status_message = await safe_send_message(
+                    self.client,
+                    job.chat_id,
+                    f"⏳ **Iniciando `{safe_code(job.filename, 52)}`...**\n`{DIVIDER}`\n└ Trabajo `{job.job_id}`",
+                    reply_markup=build_job_cancel_keyboard(job.job_id),
+                    disable_web_page_preview=True,
+                )
         updater = ProgressUpdater(job.status_message, min_interval_sec=self.config.progress_interval_sec)
 
         collector, ctx_token = start_job_capture(job.job_id)
@@ -565,7 +575,19 @@ class QueueManager:
                         cookies=job.download_cookies,
                         on_progress=_url_prog,
                     )
-                    job.filename = input_path.name
+                    if job.preserve_filename and job.filename:
+                        real_ext = input_path.suffix.lower()
+                        if real_ext not in {".mp4", ".mkv", ".webm", ".mov"}:
+                            real_ext = ".mp4"
+                        target_name = f"{Path(job.filename).stem}{real_ext}"
+                        target_path = job_dir / target_name
+                        if input_path != target_path:
+                            with contextlib.suppress(OSError):
+                                input_path.replace(target_path)
+                                input_path = target_path
+                        job.filename = input_path.name
+                    else:
+                        job.filename = input_path.name
             else:
                 raise RuntimeError("Trabajo sin archivo ni URL de origen.")
 

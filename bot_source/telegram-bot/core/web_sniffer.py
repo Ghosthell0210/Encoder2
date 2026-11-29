@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import logging
 import os
@@ -47,11 +48,13 @@ class WebSniffResult:
     page_url: str
     title: str
     media_urls: list[str] = field(default_factory=list)
+    embed_urls: list[str] = field(default_factory=list)
     variants: list[SniffedStreamVariant] = field(default_factory=list)
     chapters: list[DetectedChapter] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
     cookies: list[dict[str, Any]] = field(default_factory=list)
     cookies_header: str = ""
+    page_html: str = ""
 
 
 def write_netscape_cookies(cookies: list[dict[str, Any]], dest: Path) -> Path | None:
@@ -187,6 +190,29 @@ _MEDIA_URL_IN_TEXT_RE = re.compile(
 )
 
 
+_EMBED_SKIP_RE = re.compile(
+    r"(?:recaptcha|hcaptcha|cloudflare|doubleclick|googlesyndication|googletagmanager|google-analytics|"
+    r"facebook\.com/plugins|disqus\.com|chatango|twitter\.com|platform\.twitter|addthis|sharethis|histats|yandex)",
+    re.IGNORECASE,
+)
+
+_ATOB_RE = re.compile(r"""atob\(\s*['"]([A-Za-z0-9+/=]{16,})['"]\s*\)""")
+
+
+def _is_video_embed_url(u: str, page_url: str = "") -> bool:
+    clean = (u or "").strip()
+    if not clean.startswith(("http://", "https://")):
+        return False
+    if _EMBED_SKIP_RE.search(clean):
+        return False
+    if page_url and clean.rstrip("/") == page_url.rstrip("/"):
+        return False
+    low = clean.lower()
+    if any(low.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".css", ".svg", ".ico", ".woff2")):
+        return False
+    return True
+
+
 def _rank_media_url(u: str) -> tuple[int, int]:
     low = u.lower()
     if ".m3u8" in low:
@@ -256,9 +282,11 @@ async def sniff_web_media(
     origin_url = f"{parsed_origin.scheme}://{parsed_origin.netloc}" if parsed_origin.scheme and parsed_origin.netloc else url
 
     captured_media: list[str] = []
+    captured_embeds: list[str] = []
     captured_headers: dict[str, str] = {"Referer": url, "Origin": origin_url, "User-Agent": ua_str}
     captured_cookies: list[dict[str, Any]] = []
     title = ""
+    page_html = ""
     raw_links: list[tuple[str, str]] = []
 
     def _add_media(cand_url: str, hdrs: dict[str, str] | None = None) -> None:
@@ -274,6 +302,58 @@ async def sniff_web_media(
                 captured_headers["Referer"] = hdrs["referer"]
             if hdrs.get("origin"):
                 captured_headers["Origin"] = hdrs["origin"]
+
+    def _add_embed(cand_url: str) -> None:
+        clean_u = (cand_url or "").strip()
+        if clean_u.startswith("//"):
+            clean_u = f"https:{clean_u}"
+        if _is_video_embed_url(clean_u, url) and clean_u not in captured_embeds:
+            captured_embeds.append(clean_u)
+
+    async def _collect_dom_from_frames() -> None:
+        for frame in page.frames:
+            try:
+                dom_sources = await frame.evaluate(
+                    """() => {
+                        const urls = [];
+                        const embeds = [];
+                        document.querySelectorAll('video, video source').forEach(el => {
+                            const s = el.currentSrc || el.src || el.getAttribute('data-src');
+                            if (s) urls.push(s);
+                        });
+                        document.querySelectorAll('iframe, [data-src], [data-video], [data-embed], [data-player], [data-url]').forEach(el => {
+                            const tag = (el.tagName || '').toLowerCase();
+                            const cands = [
+                                tag === 'iframe' ? el.src : '',
+                                el.getAttribute('data-src'),
+                                el.getAttribute('data-video'),
+                                el.getAttribute('data-embed'),
+                                el.getAttribute('data-player'),
+                                el.getAttribute('data-url'),
+                            ];
+                            cands.forEach(c => {
+                                if (c && (c.startsWith('http') || c.startsWith('//'))) {
+                                    embeds.push(c);
+                                }
+                            });
+                        });
+                        const anchors = Array.from(document.querySelectorAll('a[href]')).map(a => [a.href, (a.textContent || '').trim()]);
+                        return { urls, embeds, anchors };
+                    }"""
+                )
+                for u in dom_sources.get("urls") or []:
+                    if _is_candidate_media_url(str(u)):
+                        _add_media(str(u))
+                for eu in dom_sources.get("embeds") or []:
+                    su = str(eu)
+                    if _is_candidate_media_url(su):
+                        _add_media(su)
+                    else:
+                        _add_embed(su)
+                for href, txt in dom_sources.get("anchors") or []:
+                    raw_links.append((str(href), str(txt)))
+            except Exception:
+                continue
 
     try:
         async with async_playwright() as p:
@@ -344,9 +424,47 @@ async def sniff_web_media(
                 page.on("response", lambda resp: asyncio.create_task(_on_resp(resp)))
 
                 await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-                await asyncio.sleep(4.5)
+                await asyncio.sleep(3.5)
+                await _collect_dom_from_frames()
 
-                # Pulsa controles de reproducción en la página principal e iframes incrustados (ej. RumbleEmbed)
+                # Si hay pestañas/servidores de video (Opción 1, 2, Server...), recorrerlos para capturar iframes y streams
+                server_selectors = (
+                    ".TPlayerNv li",
+                    ".player-tabs li",
+                    ".player-tabs button",
+                    ".server-list li",
+                    ".server-list button",
+                    "[data-tplayernv]",
+                    "[class*='server' i] a",
+                    "[class*='server' i] button",
+                    "[class*='option' i]",
+                    "[class*='opcion' i]",
+                    ".aa-tbs a",
+                    ".tabs-video li",
+                )
+                clicked_tabs = 0
+                for sel in server_selectors:
+                    if clicked_tabs >= 6 or captured_media:
+                        break
+                    try:
+                        loc = page.locator(sel)
+                        cnt = min(await loc.count(), 6)
+                        if cnt <= 1:
+                            continue
+                        for i in range(cnt):
+                            if captured_media or clicked_tabs >= 6:
+                                break
+                            try:
+                                await loc.nth(i).click(timeout=1500, force=True)
+                                clicked_tabs += 1
+                                await asyncio.sleep(1.8)
+                                await _collect_dom_from_frames()
+                            except Exception:
+                                continue
+                    except Exception:
+                        continue
+
+                # Pulsa controles de reproducción en la página principal e iframes incrustados (ej. RumbleEmbed, Dailymotion)
                 if not captured_media:
                     selectors = (
                         "video",
@@ -365,31 +483,33 @@ async def sniff_web_media(
                                 loc = target_frame.locator(selector).first
                                 if await loc.count() > 0:
                                     await loc.click(timeout=1500, force=True)
-                                    await asyncio.sleep(2.2)
+                                    await asyncio.sleep(2.0)
                                     if captured_media:
                                         break
                             except Exception:
                                 continue
 
                 title = (await page.title()) or ""
-                for frame in page.frames:
+                try:
+                    page_html = await page.content()
+                except Exception:
+                    page_html = ""
+                await _collect_dom_from_frames()
+
+                # Decodificar embeds ofuscados con base64 (atob(...)) presentes en el HTML
+                for b64_blob in _ATOB_RE.findall(page_html)[:20]:
                     try:
-                        dom_sources = await frame.evaluate(
-                            """() => {
-                                const urls = [];
-                                document.querySelectorAll('video, video source, iframe').forEach(el => {
-                                    const s = el.currentSrc || el.src;
-                                    if (s && s.startsWith('http')) urls.push(s);
-                                });
-                                const anchors = Array.from(document.querySelectorAll('a[href]')).map(a => [a.href, (a.textContent || '').trim()]);
-                                return { urls, anchors };
-                            }"""
-                        )
-                        for u in dom_sources.get("urls") or []:
-                            if _is_candidate_media_url(str(u)):
-                                _add_media(str(u))
-                        for href, txt in dom_sources.get("anchors") or []:
-                            raw_links.append((str(href), str(txt)))
+                        decoded = base64.b64decode(b64_blob).decode("utf-8", errors="ignore")
+                        if decoded.startswith(("http://", "https://", "//")):
+                            if _is_candidate_media_url(decoded):
+                                _add_media(decoded)
+                            else:
+                                _add_embed(decoded)
+                        for m_inner in re.findall(r"""(?:src|href)=['"](https?://[^'"]+)['"]""", decoded):
+                            if _is_candidate_media_url(m_inner):
+                                _add_media(m_inner)
+                            else:
+                                _add_embed(m_inner)
                     except Exception:
                         continue
 
@@ -414,8 +534,10 @@ async def sniff_web_media(
         page_url=url,
         title=title.strip(),
         media_urls=captured_media,
+        embed_urls=captured_embeds,
         chapters=chapters,
         headers=captured_headers,
         cookies=captured_cookies,
         cookies_header=cookies_hdr,
+        page_html=page_html,
     )

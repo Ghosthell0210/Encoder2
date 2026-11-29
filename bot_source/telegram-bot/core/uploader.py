@@ -601,20 +601,24 @@ async def download_from_url(
             if err_imp and "no such option" not in err_imp.lower():
                 last_err = err_imp
 
-    # Reintento 3: Rescate obligatorio con Playwright Chromium + Cookies + Headers + FFmpeg fallback
+    # Reintento 3: Rescate obligatorio con Playwright Chromium + Multi-Embed + Cookies + FFmpeg fallback
     logger.info("Activando rescate Playwright Chromium para %s...", url[:80])
     sniff = await sniff_web_media(url, bin_dir=bin_dir)
     merged_headers = {**extra_headers, **sniff.headers}
     rescued_cookies = write_netscape_cookies(sniff.cookies, dest_dir / "cookies.txt") or cookies_file
 
-    candidates = sniff.media_urls or [url]
-    for cand in candidates[:4]:
+    async def _try_download_candidate(
+        cand: str,
+        cand_headers: dict[str, str],
+        cand_cookies: Path | None,
+    ) -> Path | None:
+        nonlocal last_err
         low = cand.lower()
         if any(ext in low for ext in (".mp4", ".webm")) and ".m3u8" not in low:
             try:
                 cand_name = safe_name if safe_name.endswith((".mp4", ".webm")) else f"{Path(safe_name).stem}.mp4"
                 return await _stream_direct_http_or_curl(
-                    cand, dest_dir / cand_name, merged_headers, cancel_event, 0, on_progress
+                    cand, dest_dir / cand_name, cand_headers, cancel_event, 0, on_progress
                 )
             except JobCancelledError:
                 raise
@@ -628,22 +632,72 @@ async def download_from_url(
                 dest_dir,
                 cancel_event,
                 max_height,
-                merged_headers,
-                cookies_file=rescued_cookies,
-                impersonate=has_curl_cffi(),
+                cand_headers,
+                cookies_file=cand_cookies,
+                impersonate=False,
                 on_progress=on_progress,
             )
             if rc_pw == 0 and file_pw is not None:
                 return file_pw
             last_err = err_pw or last_err
 
-        ff_out = await _ffmpeg_stream_copy_download(
-            cand, dest_dir / f"{Path(safe_name).stem}.mp4", merged_headers, cancel_event
-        )
-        if ff_out is not None:
-            return ff_out
+            if has_curl_cffi():
+                rc_pw2, file_pw2, err_pw2 = await _run_ytdlp_download(
+                    ytdlp,
+                    cand,
+                    dest_dir,
+                    cancel_event,
+                    max_height,
+                    cand_headers,
+                    cookies_file=cand_cookies,
+                    impersonate=True,
+                    on_progress=on_progress,
+                )
+                if rc_pw2 == 0 and file_pw2 is not None:
+                    return file_pw2
+                if err_pw2 and "no such option" not in err_pw2.lower():
+                    last_err = err_pw2
 
-    detail_tail = last_err.splitlines()[-1][:160] if last_err else "sin streams válidos"
+        if any(ext in low for ext in (".m3u8", ".mpd", ".mp4", ".webm", "master.txt", "playlist")):
+            ff_out = await _ffmpeg_stream_copy_download(
+                cand, dest_dir / f"{Path(safe_name).stem}.mp4", cand_headers, cancel_event
+            )
+            if ff_out is not None:
+                return ff_out
+        return None
+
+    for cand in sniff.media_urls[:5]:
+        res = await _try_download_candidate(cand, merged_headers, rescued_cookies)
+        if res is not None:
+            return res
+
+    # Si no hubo stream directo o fallaron, probar cada iframe/embed de servidor (con 2o salto si hace falta)
+    for idx, embed_u in enumerate(sniff.embed_urls[:5], start=1):
+        logger.info("Probando servidor embed #%d (%s)...", idx, embed_u[:80])
+        emb_headers = {**merged_headers, "Referer": url}
+        res = await _try_download_candidate(embed_u, emb_headers, rescued_cookies)
+        if res is not None:
+            return res
+
+        try:
+            inner = await sniff_web_media(embed_u, bin_dir=bin_dir, timeout_sec=24.0)
+            inner_hdrs = {**emb_headers, **inner.headers, "Referer": embed_u}
+            inner_cookies = write_netscape_cookies(inner.cookies, dest_dir / f"cookies_emb_{idx}.txt") or rescued_cookies
+            for inner_cand in inner.media_urls[:3]:
+                res_inner = await _try_download_candidate(inner_cand, inner_hdrs, inner_cookies)
+                if res_inner is not None:
+                    return res_inner
+        except JobCancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Segundo salto en embed #%d falló: %s", idx, exc)
+
+    if not sniff.media_urls and not sniff.embed_urls:
+        res_self = await _try_download_candidate(url, merged_headers, rescued_cookies)
+        if res_self is not None:
+            return res_self
+
+    detail_tail = last_err.splitlines()[-1][:160] if last_err else "sin streams ni embeds válidos"
     raise RuntimeError(f"No se pudo descargar tras yt-dlp y Playwright ({detail_tail}).")
 
 

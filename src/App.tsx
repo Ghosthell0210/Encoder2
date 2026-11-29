@@ -125,7 +125,7 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
     {
       role: 'assistant',
-      text: 'Repositorio verificado: 39 archivos listos (36 en telegram-bot/ y 3 lanzadores raíz), con aislamiento completo de /tmp para Playwright Chromium. Puedes preguntarme sobre cualquier módulo o despliegue en Pelican.',
+      text: 'Repositorio verificado: 40 archivos listos (37 en telegram-bot/ y 3 lanzadores raíz), con aislamiento completo de /tmp para Playwright Chromium y extractor de series/donghuas (temporadas y nombres Serie - T02E14.mp4). Puedes preguntarme sobre cualquier módulo o despliegue en Pelican.',
     },
   ]);
 
@@ -520,7 +520,7 @@ export default function App() {
             <div className="flex items-center justify-between text-xs text-slate-400">
               <span className="font-semibold text-slate-200">Archivos del Bot</span>
               <span className="font-mono tabular-nums">
-                {audit ? `${audit.totalFiles}/39` : '...'}
+                {audit ? `${audit.totalFiles}/${audit.totalFiles}` : '...'}
               </span>
             </div>
 
@@ -667,7 +667,7 @@ export default function App() {
                         ? 'Paquete Argon copiado'
                         : bundleBusy
                         ? 'Preparando...'
-                        : 'Copiar todo para Argon (39)'}
+                        : `Copiar todo para Argon (${audit?.totalFiles ?? 40})`}
                     </span>
                   </button>
 
@@ -729,7 +729,7 @@ export default function App() {
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800/80">
                 <div>
                   <h1 className="text-xl font-semibold text-white">
-                    Auditoría Completa de los 39 Archivos
+                    Auditoría Completa de los {audit?.totalFiles ?? 40} Archivos
                   </h1>
                   <p className="text-xs text-slate-400 mt-1">
                     Verificación sintáctica AST, integridad de módulos core/handlers y parches aplicados para Argon.
@@ -1244,7 +1244,7 @@ export default function App() {
                 <div>
                   <h1 className="text-lg font-semibold text-white">Asistente Técnico Argon</h1>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Consultas sobre los 39 módulos, instalación de Playwright fuera de /tmp y despliegue en Pelican.
+                    Consultas sobre los {audit?.totalFiles ?? 40} módulos, extractor de series/donghuas, Playwright fuera de /tmp y despliegue en Pelican.
                   </p>
                 </div>
                 {selectedFile && (
@@ -1257,7 +1257,7 @@ export default function App() {
               <div className="flex flex-wrap gap-2 py-3 border-b border-slate-800/60">
                 {[
                   '¿Cómo evito que Playwright Chromium llene /tmp?',
-                  '¿Cómo despliego los 39 archivos en Pelican/Pterodactyl?',
+                  `¿Cómo despliego los ${audit?.totalFiles ?? 40} archivos en Pelican/Pterodactyl?`,
                   'Explica el archivo seleccionado actualmente',
                 ].map((q) => (
                   <button

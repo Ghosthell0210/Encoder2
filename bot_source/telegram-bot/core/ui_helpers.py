@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from core.archive_tools import WorkspaceEntry
     from core.database import WatchedChannelRecord
     from core.ffmpeg_engine import CompressionOptions
+    from core.series_extractor import SeasonInfo, SeriesCatalog
     from core.uploader import UrlQualityOption
     from core.web_sniffer import DetectedChapter
 
@@ -334,6 +335,101 @@ def build_sniffer_chapters_keyboard(
         ]
     )
     rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"chap:cancel:{job_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_series_seasons_keyboard(
+    job_id: str,
+    catalog: SeriesCatalog,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if catalog.current_episode is not None:
+        cur = catalog.current_episode
+        cur_tag = f"T{cur.season:02d}{cur.episode_label}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"📥 Cap actual {cur_tag} (Leech)",
+                    callback_data=f"ser:cur_raw:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    f"🎬 Comprimir {cur_tag}",
+                    callback_data=f"ser:cur_comp:{job_id}",
+                ),
+            ]
+        )
+
+    chunk: list[InlineKeyboardButton] = []
+    for sea in catalog.seasons[:20]:
+        cnt = len(sea.episodes)
+        chunk.append(
+            InlineKeyboardButton(
+                f"📂 T{sea.season_number} ({cnt} caps)",
+                callback_data=f"ser:s:{job_id}:{sea.season_number}",
+            )
+        )
+        if len(chunk) == 2:
+            rows.append(chunk)
+            chunk = []
+    if chunk:
+        rows.append(chunk)
+
+    rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"ser:cancel:{job_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_series_episodes_keyboard(
+    job_id: str,
+    season: SeasonInfo,
+    page: int = 0,
+    per_page: int = 16,
+) -> InlineKeyboardMarkup:
+    eps = season.episodes
+    total = len(eps)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_eps = eps[start : start + per_page]
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                f"📥 Descargar Temporada {season.season_number} Completa ({total} caps · Leech)",
+                callback_data=f"ser:all:{job_id}:{season.season_number}",
+            )
+        ]
+    ]
+
+    chunk: list[InlineKeyboardButton] = []
+    for offset, ep in enumerate(slice_eps):
+        abs_idx = start + offset
+        chunk.append(
+            InlineKeyboardButton(
+                f"T{ep.season:02d}{ep.episode_label}",
+                callback_data=f"ser:ep:{job_id}:{season.season_number}:{abs_idx}",
+            )
+        )
+        if len(chunk) == 4:
+            rows.append(chunk)
+            chunk = []
+    if chunk:
+        rows.append(chunk)
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"ser:p:{job_id}:{season.season_number}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"ser:noop:{job_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"ser:p:{job_id}:{season.season_number}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append(
+        [
+            InlineKeyboardButton("🔙 Temporadas", callback_data=f"ser:back:{job_id}"),
+            InlineKeyboardButton("❌ Cerrar", callback_data=f"ser:cancel:{job_id}"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 

@@ -237,7 +237,7 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Core',
     description: 'Auditor de salud (/audit) de sintaxis, SQLite, codecs, sniffer, cola y handlers.',
     fixesApplied: [
-      'chk_sniffer() verifica la ruta física del binario Chromium fuera de /tmp mediante verify_playwright_readiness().',
+      'chk_sniffer() verifica la ruta física del binario Chromium fuera de /tmp y valida el parser de series (Serie - T02E14.mp4).',
       'format_audit_report() sanitiza nombres y detalles con safe_code().',
     ],
   },
@@ -247,6 +247,7 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Core',
     description: 'Cola FIFO concurrente, pipeline completo, métricas de recursos y entregas >2 GB.',
     fixesApplied: [
+      'Soporte preserve_filename para conservar nombres exactos de serie (Serie - T02E14.mp4) y creación perezosa de status_message en lotes por temporada.',
       'Propaga download_cookies hacia download_from_url() para enlaces rescatados con Playwright.',
       'Protege envíos, captions de video/documento y reportes de error con safe_code(), safe_send_message() y respaldo ParseMode.DISABLED.',
       'Definido target_label dentro de _deliver_raw_stream_parts y eliminada definición duplicada de _sanitize_summary_for_user.',
@@ -269,6 +270,16 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     ],
   },
   {
+    id: 'core-series-extractor',
+    path: 'telegram-bot/core/series_extractor.py',
+    category: 'Core',
+    description: 'Extractor de series y donghuas (donghualife, seriesdonghua, anime): detecta temporadas, capítulos y genera nombres Serie - T02E14.mp4.',
+    fixesApplied: [
+      'Parsea slugs complejos (p.ej. alquimia-suprema-2-episodio-x1 y doupo-cangqiong-7-episodio-114) a formato Serie - TXXEYY.mp4.',
+      'Descubre páginas padre y hermanas de otras temporadas en paralelo controlado con respaldo Playwright.',
+    ],
+  },
+  {
     id: 'core-torrent-downloader',
     path: 'telegram-bot/core/torrent_downloader.py',
     category: 'Core',
@@ -283,6 +294,7 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     fixesApplied: [
       'Añadidos safe_code(), strip_markdown(), safe_send_message(), safe_reply_text() y safe_edit_text() con respaldo ParseMode.DISABLED.',
       'ProgressUpdater.update() usa safe_edit_text() para evitar Telegram [400 ENTITY_BOUNDS_INVALID].',
+      'Añadidos build_series_seasons_keyboard() y build_series_episodes_keyboard() con paginación 4x4 y descarga Leech de temporada completa.',
     ],
   },
   {
@@ -291,7 +303,7 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Core',
     description: 'Sondeo URL, descargas yt-dlp/HTTP, rescate anti-403, DVR en vivo y subidas >2GB.',
     fixesApplied: [
-      'Pipeline multi-etapa anti-403 (yt-dlp -> curl-cffi --impersonate chrome -> Playwright Chromium + cookies.txt -> ffmpeg stream copy).',
+      'Pipeline multi-etapa anti-403 (yt-dlp -> curl-cffi --impersonate chrome -> Playwright Chromium + cookies.txt -> resolución 2-hop de embed_urls -> ffmpeg stream copy).',
       'Añadido _estimate_stream_bytes() con tope por resolución y monotonicidad HLS (evita 720p > 1080p).',
     ],
   },
@@ -306,8 +318,9 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     id: 'core-web-sniffer',
     path: 'telegram-bot/core/web_sniffer.py',
     category: 'Core',
-    description: 'Sniffer Playwright Chromium para extraer streams HLS/MP4, cookies y capítulos.',
+    description: 'Sniffer Playwright Chromium para extraer streams HLS/MP4, embeds multi-servidor, cookies y capítulos.',
     fixesApplied: [
+      'Cambia pestañas de reproductores/servidores (.TPlayerNv, .player-tabs, etc.), decodifica embeds atob() y extrae embed_urls + page_html.',
       'Inspecciona iframes, respuestas MIME y JSON/JS embeds con stealth anti-detección y exporta cookies Netscape.',
       'Prioriza m3u8 > mpd > mp4/webm con verify_playwright_readiness() antes de lanzar.',
       'Lanza Chromium con env seguro, downloads_path, --user-data-dir, --disk-cache-dir y --disable-crash-reporter en disco.',
@@ -336,9 +349,10 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Handlers',
     description: 'Comandos y flujos interactivos de usuario (videos, enlaces, torrents, /ls, /canales).',
     fixesApplied: [
+      'Detección automática de series/donghuas (donghualife, seriesdonghua) con menú directo de temporadas, paginación y descarga completa Leech.',
       'Propaga cookies y headers de Playwright hacia pending_urls y CompressionJob sin doble sondeo innecesario.',
       'Protege respuestas y ediciones con títulos/errores dinámicos mediante safe_code(), safe_reply_text() y safe_edit_text().',
-      'Excluido "audit" en el filtro de on_text_message para evitar colisiones con /audit.',
+      'Excluido "audit" en el filtro de on_text_message y URL_REGEX seguro para URLs concatenadas.',
     ],
   },
 ];
@@ -440,9 +454,9 @@ export function getBotFileSummaries(): { files: BotFileSummary[]; audit: AuditOv
 export function buildArgonBundleText(): string {
   const entries = getAllBotFiles();
   const header = [
-    '# HydroCompress Bot — Código Fuente Completo Verificado (39/39 archivos)',
-    '# Incluye 36 archivos de telegram-bot/ + 3 lanzadores raíz Pelican/Pterodactyl.',
-    '# Incluye corrección anti-/tmp para Playwright + Chromium (--only-shell, TMPDIR, PLAYWRIGHT_BROWSERS_PATH, --user-data-dir).',
+    '# HydroCompress Bot — Código Fuente Completo Verificado (40/40 archivos)',
+    '# Incluye 37 archivos de telegram-bot/ + 3 lanzadores raíz Pelican/Pterodactyl.',
+    '# Incluye corrección anti-/tmp para Playwright + Chromium y extractor de series/donghuas (Serie - T02E14.mp4).',
     '',
   ].join('\n');
 
