@@ -39,6 +39,9 @@ from core.ui_helpers import (
     build_url_quality_keyboard,
     human_duration,
     human_size,
+    safe_code,
+    safe_edit_text,
+    safe_reply_text,
 )
 from core.uploader import UrlProbeResult, download_from_url, probe_url_info
 from core.user_session import UserSessionManager
@@ -165,10 +168,10 @@ def register_user_handlers(
             f"`{DIVIDER}`",
         ]
         for j in active:
-            lines.append(f"⚙️ `{j.job_id}` · `{j.filename[:36]}` — `{j.stage}`")
+            lines.append(f"⚙️ `{j.job_id}` · `{safe_code(j.filename, 36)}` — `{safe_code(j.stage, 36)}`")
         for idx, j in enumerate(pending, start=1):
-            lines.append(f"⏳ `#{idx}` `{j.job_id}` · `{j.filename[:36]}`")
-        await message.reply_text("\n".join(lines))
+            lines.append(f"⏳ `#{idx}` `{j.job_id}` · `{safe_code(j.filename, 36)}`")
+        await safe_reply_text(message, "\n".join(lines))
 
     @app.on_message(filters.command("auto"))
     async def cmd_auto(_client: Client, message: Message) -> None:
@@ -224,7 +227,7 @@ def register_user_handlers(
             pos = parts[0].lower()
             txt = parts[1].strip()
         await db.set_watermark(message.from_user.id, txt, pos=pos)
-        await message.reply_text(f"✅ Marca de agua guardada: `{txt[:48]}`")
+        await safe_reply_text(message, f"✅ Marca de agua guardada: `{safe_code(txt, 48)}`")
 
     @app.on_message(filters.command("delwatermark"))
     async def cmd_delwatermark(_client: Client, message: Message) -> None:
@@ -243,9 +246,10 @@ def register_user_handlers(
         if len(parts) < 2:
             cid, ctitle = await db.get_output_channel(message.from_user.id)
             if cid:
-                await message.reply_text(
-                    f"📡 Canal de salida actual: `{ctitle}` (`{cid}`).\n"
-                    "Usa `/canal off` para volver a recibirlos en este chat."
+                await safe_reply_text(
+                    message,
+                    f"📡 Canal de salida actual: `{safe_code(ctitle, 48)}` (`{cid}`).\n"
+                    "Usa `/canal off` para volver a recibirlos en este chat.",
                 )
             else:
                 await message.reply_text("Uso: `/canal -1001234567890` o `/canal @nombre_canal` (el bot debe ser admin allí).")
@@ -261,9 +265,15 @@ def register_user_handlers(
             chat = await app.get_chat(int(arg) if arg.lstrip("-").isdigit() else arg)
             title = getattr(chat, "title", None) or getattr(chat, "username", None) or str(chat.id)
             await db.set_output_channel(message.from_user.id, chat.id, title)
-            await message.reply_text(f"✅ Resultados configurados para enviarse a **{title}** (`{chat.id}`).")
+            await safe_reply_text(
+                message,
+                f"✅ Resultados configurados para enviarse a **{safe_code(title, 64)}** (`{chat.id}`).",
+            )
         except Exception as exc:
-            await message.reply_text(f"⚠️ No pude acceder a ese canal (verifica que el bot sea administrador): `{exc}`")
+            await safe_reply_text(
+                message,
+                f"⚠️ No pude acceder a ese canal (verifica que el bot sea administrador): `{safe_code(exc, 160)}`",
+            )
 
     @app.on_message(filters.command("canales"))
     async def cmd_canales(_client: Client, message: Message) -> None:
@@ -286,9 +296,10 @@ def register_user_handlers(
                 post_action=post_action,
                 max_height=max_h,
             )
-            await message.reply_text(
-                f"📡 **Canal añadido a vigilancia en vivo:** `{rec.channel_url}`\n"
-                f"• **Acción al terminar:** `{'Comprimir' if rec.post_action == 'compress' else 'Subir tal cual'}`"
+            await safe_reply_text(
+                message,
+                f"📡 **Canal añadido a vigilancia en vivo:** `{safe_code(rec.channel_url, 120)}`\n"
+                f"• **Acción al terminar:** `{'Comprimir' if rec.post_action == 'compress' else 'Subir tal cual'}`",
             )
 
         channels = await db.list_watched_channels(user_id=message.from_user.id)
@@ -301,7 +312,8 @@ def register_user_handlers(
             )
             return
 
-        await message.reply_text(
+        await safe_reply_text(
+            message,
             f"📡 **Canales Seguidos ({len(channels)})**\n`{DIVIDER}`\n"
             "Toca un canal para pausar/activar, cambiar acción o comprobar ahora:",
             reply_markup=build_channels_keyboard(channels),
@@ -324,9 +336,9 @@ def register_user_handlers(
             fname = getattr(media, "file_name", None) or "media.mp4"
             dl = await app.download_media(rep, file_name=str(tmp_dir / fname))
             info = await probe_media(Path(dl))
-            await wait.edit_text(format_mediainfo_report(info, filename=fname))
+            await safe_edit_text(wait, format_mediainfo_report(info, filename=fname))
         except Exception as exc:
-            await wait.edit_text(f"❌ Error inspeccionando MediaInfo: `{exc}`")
+            await safe_edit_text(wait, f"❌ Error inspeccionando MediaInfo: `{safe_code(exc, 200)}`")
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -353,10 +365,10 @@ def register_user_handlers(
                     await message.reply_photo(str(fr), caption=f"🖼️ Captura HD `{i}/{len(frames)}`")
             else:
                 grid = await generate_screenshot_grid(dl, tmp_dir / "grid_3x3.jpg", info.duration)
-                await message.reply_photo(str(grid), caption=f"🖼️ Cuadrícula 3×3 · `{fname[:48]}`")
+                await message.reply_photo(str(grid), caption=f"🖼️ Cuadrícula 3×3 · `{safe_code(fname, 48)}`")
             await wait.delete()
         except Exception as exc:
-            await wait.edit_text(f"❌ Error generando capturas: `{exc}`")
+            await safe_edit_text(wait, f"❌ Error generando capturas: `{safe_code(exc, 200)}`")
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -367,15 +379,15 @@ def register_user_handlers(
         text = (
             f"📁 **Explorador Workspace (`/ls`)**\n"
             f"`{DIVIDER}`\n"
-            f"• **Ruta actual:** `{loc}`\n"
+            f"• **Ruta actual:** `{safe_code(loc, 96)}`\n"
             f"• **Elementos:** `{len(entries)}`"
         )
         kb = build_ls_keyboard(entries, rel_path)
         if edit:
             with contextlib.suppress(Exception):
-                await chat_target.edit_text(text, reply_markup=kb)
+                await safe_edit_text(chat_target, text, reply_markup=kb)
         else:
-            await chat_target.reply_text(text, reply_markup=kb)
+            await safe_reply_text(chat_target, text, reply_markup=kb)
 
     @app.on_message(filters.command("ls"))
     async def cmd_ls(_client: Client, message: Message) -> None:
@@ -387,7 +399,7 @@ def register_user_handlers(
         try:
             await _show_ls(message, message.from_user.id, rel_path=rel, edit=False)
         except PermissionError as exc:
-            await message.reply_text(f"⛔ {exc}")
+            await safe_reply_text(message, f"⛔ {safe_code(exc, 180)}")
 
     @app.on_message(filters.command("extract"))
     async def cmd_extract(_client: Client, message: Message) -> None:
@@ -408,16 +420,17 @@ def register_user_handlers(
             else:
                 archive_path = resolve_workspace_path(config.workspace_dir, arg)
             if not archive_path.is_file():
-                await wait.edit_text("⚠️ Archivo no encontrado.")
+                await safe_edit_text(wait, "⚠️ Archivo no encontrado.")
                 return
             dest = config.workspace_dir / archive_path.stem
             extracted = await extract_archive(archive_path, dest, config.bin_dir)
-            await wait.edit_text(
-                f"✅ **Extraídos `{len(extracted)}` archivos en `/ls`:** `{dest.name}`\n"
-                "Usa `/ls` para verlos, comprimirlos o enviarlos."
+            await safe_edit_text(
+                wait,
+                f"✅ **Extraídos `{len(extracted)}` archivos en `/ls`:** `{safe_code(dest.name, 48)}`\n"
+                "Usa `/ls` para verlos, comprimirlos o enviarlos.",
             )
         except Exception as exc:
-            await wait.edit_text(f"❌ Error extrayendo archivo: `{exc}`")
+            await safe_edit_text(wait, f"❌ Error extrayendo archivo: `{safe_code(exc, 200)}`")
         finally:
             shutil.rmtree(tmp_dl, ignore_errors=True)
 
@@ -456,7 +469,7 @@ def register_user_handlers(
 
         if u and u.auto_mode:
             job_id = secrets.token_hex(4)
-            st_msg = await message.reply_text(f"⚡ **Modo Lotes:** encolando `{fname[:40]}`...")
+            st_msg = await safe_reply_text(message, f"⚡ **Modo Lotes:** encolando `{safe_code(fname, 40)}`...")
             job = CompressionJob(
                 job_id=job_id,
                 user_id=message.from_user.id,
@@ -470,8 +483,9 @@ def register_user_handlers(
                 action_kind="compress",
             )
             pos = await queue_mgr.enqueue(job)
-            await st_msg.edit_text(
-                f"⚡ **Encolado en Modo Lotes (`#{pos}`)**\n• `{fname[:44]}` (`{human_size(fsize)}`)\n• Preset: `{opts.summary_tag()}`"
+            await safe_edit_text(
+                st_msg,
+                f"⚡ **Encolado en Modo Lotes (`#{pos}`)**\n• `{safe_code(fname, 44)}` (`{human_size(fsize)}`)\n• Preset: `{opts.summary_tag()}`",
             )
             return
 
@@ -486,10 +500,11 @@ def register_user_handlers(
             "expected_size": fsize,
             "options": opts,
         }
-        await message.reply_text(
+        await safe_reply_text(
+            message,
             f"🎛️ **Opciones de Compresión**\n"
             f"`{DIVIDER}`\n"
-            f"├ **Archivo:** `{fname[:48]}`\n"
+            f"├ **Archivo:** `{safe_code(fname, 48)}`\n"
             f"├ **Tamaño:** `{human_size(fsize)}`\n"
             f"└ **Config:** `{opts.summary_tag()}`",
             reply_markup=build_compress_options_keyboard(job_id, opts),
@@ -529,12 +544,13 @@ def register_user_handlers(
 
         if message.document and is_archive_file(Path(fname)):
             assert message.from_user is not None
-            wait = await message.reply_text(f"🗜️ **Guardando y extrayendo `{fname[:40]}` en `/ls`...**")
+            wait = await safe_reply_text(message, f"🗜️ **Guardando y extrayendo `{safe_code(fname, 40)}` en `/ls`...**")
             dest_arc = config.workspace_dir / fname
             await app.download_media(message, file_name=str(dest_arc))
             extracted = await extract_archive(dest_arc, config.workspace_dir / Path(fname).stem, config.bin_dir)
-            await wait.edit_text(
-                f"✅ **Archivo descomprimido en `/ls`:** `{len(extracted)}` elementos.\nUsa `/ls` para gestionarlos."
+            await safe_edit_text(
+                wait,
+                f"✅ **Archivo descomprimido en `/ls`:** `{len(extracted)}` elementos.\nUsa `/ls` para gestionarlos.",
             )
             return
 
@@ -588,18 +604,32 @@ def register_user_handlers(
 
         probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
         chapters: list[DetectedChapter] = []
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = dict(probe.headers)
+        cookies: list[dict[str, Any]] = list(probe.cookies)
         chosen_url = probe.url
 
-        if not probe.is_direct_file and not probe.qualities and not is_torrent_url(url):
+        if (
+            not probe.is_direct_file
+            and not probe.qualities
+            and not probe.rescued_by_playwright
+            and not is_torrent_url(url)
+        ):
             with contextlib.suppress(Exception):
                 sniff = await sniff_web_media(url, bin_dir=config.bin_dir)
-                headers = sniff.headers
+                headers = sniff.headers or headers
+                cookies = sniff.cookies or cookies
                 chapters = sniff.chapters
                 if sniff.media_urls:
                     chosen_url = sniff.media_urls[0]
-                    probe = await probe_url_info(chosen_url, config.bin_dir)
-                    probe.title = sniff.title or probe.title
+                    re_probe = await probe_url_info(chosen_url, config.bin_dir)
+                    if re_probe.qualities or re_probe.is_direct_file or re_probe.duration > 0:
+                        re_probe.title = sniff.title or re_probe.title or probe.title
+                        probe = re_probe
+                    else:
+                        probe.url = chosen_url
+                        probe.title = sniff.title or probe.title
+                    headers = headers or dict(probe.headers)
+                    cookies = cookies or list(probe.cookies)
 
         job_id = secrets.token_hex(4)
         pending_urls[job_id] = {
@@ -612,6 +642,7 @@ def register_user_handlers(
             "duration": probe.duration,
             "is_live": probe.is_live,
             "headers": headers,
+            "cookies": cookies,
             "chapters": chapters,
             "options": opts,
             "dedup_key": make_canonical_item_key(url, probe.media_id, probe.extractor_key),
@@ -619,10 +650,11 @@ def register_user_handlers(
 
         dur_txt = human_duration(probe.duration) if probe.duration > 0 else ("EN DIRECTO 🔴" if probe.is_live else "N/D")
         size_txt = f" · `{human_size(probe.direct_size)}`" if probe.direct_size > 0 else ""
-        await wait.edit_text(
+        await safe_edit_text(
+            wait,
             f"🌐 **Enlace Detectado**\n"
             f"`{DIVIDER}`\n"
-            f"├ **Título:** `{probe.title[:52]}`\n"
+            f"├ **Título:** `{safe_code(probe.title, 52, fallback='video_url')}`\n"
             f"├ **Duración:** `{dur_txt}`{size_txt}\n"
             f"└ **Elige calidad y acción:**",
             reply_markup=build_url_quality_keyboard(job_id, probe.qualities, has_chapters=bool(chapters)),
@@ -736,8 +768,9 @@ def register_user_handlers(
                 action_kind=akind,
             )
             pos = await queue_mgr.enqueue(job)
-            await query.message.edit_text(
-                f"⏳ **Encolado (`#{pos}`)** · `{ctx['filename'][:44]}`\n• Trabajo `{job_id}`"
+            await safe_edit_text(
+                query.message,
+                f"⏳ **Encolado (`#{pos}`)** · `{safe_code(ctx['filename'], 44)}`\n• Trabajo `{job_id}`",
             )
             await query.answer("Trabajo añadido a la cola.")
             return
@@ -784,14 +817,17 @@ def register_user_handlers(
             options=ctx["options"],
             source_url=ctx["url"],
             download_max_height=max_h,
-            download_headers=ctx["headers"],
+            download_headers=ctx.get("headers") or {},
+            download_cookies=ctx.get("cookies") or [],
             action_kind=akind,
             try_dvr=is_live,
             dedup_key=ctx["dedup_key"],
         )
         pos = await queue_mgr.enqueue(job)
-        await query.message.edit_text(
-            f"⏳ **Encolado (`#{pos}`)** · `{safe_title[:44]}` (`{max_h}p`)" if max_h else f"⏳ **Encolado (`#{pos}`)** · `{safe_title[:44]}`"
+        clean_title_lbl = safe_code(safe_title, 44, fallback="video")
+        await safe_edit_text(
+            query.message,
+            f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{max_h}p`)" if max_h else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`",
         )
         await query.answer("Enlace añadido a la cola.")
 
@@ -807,7 +843,8 @@ def register_user_handlers(
             return
         chapters: list[DetectedChapter] = ctx.get("chapters") or []
         if action == "list":
-            await query.message.edit_text(
+            await safe_edit_text(
+                query.message,
                 f"📚 **Capítulos Detectados ({len(chapters)})**\n`{DIVIDER}`\nElige uno o descarga todos:",
                 reply_markup=build_sniffer_chapters_keyboard(job_id, chapters),
             )
@@ -815,7 +852,7 @@ def register_user_handlers(
             return
         if action == "cancel":
             pending_urls.pop(job_id, None)
-            await query.message.edit_text("❌ Cancelado.")
+            await safe_edit_text(query.message, "❌ Cancelado.")
             await query.answer()
             return
 
@@ -838,7 +875,7 @@ def register_user_handlers(
 
         for ch in selected[:25]:
             sub_id = secrets.token_hex(4)
-            st_msg = await query.message.reply_text(f"⏳ **Cap {ch.number}** (`{sub_id}`) en cola...")
+            st_msg = await safe_reply_text(query.message, f"⏳ **Cap {ch.number}** (`{sub_id}`) en cola...")
             await queue_mgr.enqueue(
                 CompressionJob(
                     job_id=sub_id,
@@ -849,7 +886,8 @@ def register_user_handlers(
                     filename=f"Cap_{ch.number:02d}.mp4",
                     options=ctx["options"],
                     source_url=ch.url,
-                    download_headers=ctx["headers"],
+                    download_headers=ctx.get("headers") or {},
+                    download_cookies=ctx.get("cookies") or [],
                     action_kind=akind,
                     dedup_key=make_canonical_item_key(ch.url),
                 )
@@ -873,7 +911,7 @@ def register_user_handlers(
         elif act == "chk" and len(parts) > 2 and live_monitor is not None:
             await query.answer("Comprobando canal...")
             _, msg = await live_monitor.check_channel_now(int(parts[2]))
-            await query.message.reply_text(msg, disable_web_page_preview=True)
+            await safe_reply_text(query.message, msg, disable_web_page_preview=True)
             return
         elif act == "check_all" and live_monitor is not None:
             await query.answer("Comprobando todos...")
@@ -928,7 +966,7 @@ def register_user_handlers(
         elif act in {"comp", "send"}:
             opts = await _load_user_opts(uid)
             job_id = secrets.token_hex(4)
-            st_msg = await query.message.reply_text(f"⏳ Encolando `{entry.name[:40]}`...")
+            st_msg = await safe_reply_text(query.message, f"⏳ Encolando `{safe_code(entry.name, 40)}`...")
             await queue_mgr.enqueue(
                 CompressionJob(
                     job_id=job_id,

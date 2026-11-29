@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from config import BotConfig
 from core.database import Database
-from core.ui_helpers import DIVIDER, human_duration
+from core.ui_helpers import DIVIDER, human_duration, safe_code, safe_send_message
 
 if TYPE_CHECKING:
     from hydrogram import Client
@@ -101,13 +101,13 @@ class SelfHealingSupervisor:
             now = time.time()
             if self._running and (now - self._last_loop_alert_at >= 60.0):
                 self._last_loop_alert_at = now
-                detail = f"{type(exc).__name__}: {exc}" if exc else msg
+                detail = safe_code(f"{type(exc).__name__}: {exc}" if exc else msg, 320)
                 with contextlib.suppress(Exception):
                     target_loop.create_task(
                         self._notify_owner(
                             "🤖 **Auto-Reparación · Alerta Asíncrona**\n"
                             f"`{DIVIDER}`\n"
-                            f"Se interceptó un error interno sin detener el bot:\n`{detail[:320]}`"
+                            f"Se interceptó un error interno sin detener el bot:\n`{detail}`"
                         )
                     )
 
@@ -137,7 +137,7 @@ class SelfHealingSupervisor:
         if not self.config.owner_id:
             return
         try:
-            await self.client.send_message(self.config.owner_id, text)
+            await safe_send_message(self.client, self.config.owner_id, text, disable_web_page_preview=True)
         except Exception as exc:
             logger.debug("No se pudo enviar aviso de auto-reparación al dueño: %s", exc)
 
@@ -264,7 +264,7 @@ class SelfHealingSupervisor:
             self.stats.process_restarts = restarts
             exit_code = crash_info.get("exit_code", "?")
             downtime = float(crash_info.get("downtime_sec", 0.0) or 0.0)
-            reason = str(crash_info.get("reason") or "Cierre inesperado del proceso").strip()
+            reason = safe_code(crash_info.get("reason") or "Cierre inesperado del proceso", 340)
             self.stats.last_event_summary = f"Proceso recuperado (exit={exit_code})"
             self.stats.last_event_at = time.time()
             await self._notify_owner(
@@ -274,7 +274,7 @@ class SelfHealingSupervisor:
                 f"├ **Código de salida:** `{exit_code}`\n"
                 f"├ **Tiempo de caída:** `{human_duration(downtime)}`\n"
                 f"├ **Reinicios en esta sesión:** `{restarts}`\n"
-                f"└ **Detalle:** `{reason[:350]}`"
+                f"└ **Detalle:** `{reason}`"
             )
 
         pending_update = await self.db.get_setting("pending_post_update_audit", "")

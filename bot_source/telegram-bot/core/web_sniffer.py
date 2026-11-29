@@ -11,6 +11,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 from core.ffmpeg_bootstrap import (
@@ -49,6 +50,33 @@ class WebSniffResult:
     variants: list[SniffedStreamVariant] = field(default_factory=list)
     chapters: list[DetectedChapter] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
+    cookies: list[dict[str, Any]] = field(default_factory=list)
+    cookies_header: str = ""
+
+
+def write_netscape_cookies(cookies: list[dict[str, Any]], dest: Path) -> Path | None:
+    """Exporta cookies capturadas por Playwright al formato Netscape cookies.txt para yt-dlp."""
+    if not cookies:
+        return None
+    lines = ["# Netscape HTTP Cookie File"]
+    for c in cookies:
+        domain = str(c.get("domain") or "").strip()
+        name = str(c.get("name") or "").strip()
+        val = str(c.get("value") or "")
+        if not domain or not name:
+            continue
+        include_sub = "TRUE" if domain.startswith(".") else "FALSE"
+        path = str(c.get("path") or "/")
+        secure = "TRUE" if c.get("secure") else "FALSE"
+        exp = int(float(c.get("expires") or 0))
+        if exp < 0:
+            exp = 0
+        lines.append(f"{domain}\t{include_sub}\t{path}\t{secure}\t{exp}\t{name}\t{val}")
+    if len(lines) <= 1:
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return dest
 
 
 def is_playwright_available() -> bool:
@@ -153,12 +181,41 @@ def parse_episode_range(spec: str, chapters: list[DetectedChapter]) -> list[Dete
     return [c for c in chapters if c.number in wanted_nums or c.index in wanted_nums]
 
 
+_MEDIA_URL_IN_TEXT_RE = re.compile(
+    r"""https?:\\?/\\?/[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|webm)(?:\?[^\s"'<>\\]*)?""",
+    re.IGNORECASE,
+)
+
+
+def _rank_media_url(u: str) -> tuple[int, int]:
+    low = u.lower()
+    if ".m3u8" in low:
+        return (0, 0 if "master" in low or "playlist" in low else 1)
+    if ".mpd" in low:
+        return (1, 0)
+    if ".mp4" in low:
+        return (2, 0)
+    if ".webm" in low:
+        return (3, 0)
+    return (4, 0)
+
+
+def _is_candidate_media_url(u: str, content_type: str = "") -> bool:
+    low = u.lower()
+    if any(skip in low for skip in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".css", ".js?", ".woff", "doubleclick", "googlesyndication")):
+        return False
+    ct = (content_type or "").lower()
+    if any(m in ct for m in ("mpegurl", "dash+xml", "video/mp4", "video/webm", "application/x-mpegurl")):
+        return True
+    return any(ext in low for ext in (".m3u8", ".mpd", ".mp4", ".webm", "master.txt", "playlist.m3u8"))
+
+
 async def sniff_web_media(
     url: str,
     bin_dir: Path | None = None,
-    timeout_sec: float = 28.0,
+    timeout_sec: float = 32.0,
 ) -> WebSniffResult:
-    """Abre una página web en Chromium headless (sin usar /tmp) y captura flujos de video."""
+    """Abre una página web en Chromium headless (sin usar /tmp) y captura flujos de video, iframes y cookies."""
     safe_env = build_disk_safe_env(bin_dir)
     for k in (
         "TMPDIR",
@@ -191,15 +248,37 @@ async def sniff_web_media(
     disk_cache_dir.mkdir(parents=True, exist_ok=True)
     downloads_dir.mkdir(parents=True, exist_ok=True)
 
+    ua_str = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    parsed_origin = urlparse(url)
+    origin_url = f"{parsed_origin.scheme}://{parsed_origin.netloc}" if parsed_origin.scheme and parsed_origin.netloc else url
+
     captured_media: list[str] = []
-    captured_headers: dict[str, str] = {"Referer": url}
+    captured_headers: dict[str, str] = {"Referer": url, "Origin": origin_url, "User-Agent": ua_str}
+    captured_cookies: list[dict[str, Any]] = []
     title = ""
     raw_links: list[tuple[str, str]] = []
+
+    def _add_media(cand_url: str, hdrs: dict[str, str] | None = None) -> None:
+        clean_u = (cand_url or "").strip()
+        if not clean_u.startswith(("http://", "https://")):
+            return
+        if clean_u not in captured_media:
+            captured_media.append(clean_u)
+        if hdrs:
+            if hdrs.get("user-agent"):
+                captured_headers["User-Agent"] = hdrs["user-agent"]
+            if hdrs.get("referer"):
+                captured_headers["Referer"] = hdrs["referer"]
+            if hdrs.get("origin"):
+                captured_headers["Origin"] = hdrs["origin"]
 
     try:
         async with async_playwright() as p:
             exe_path = find_playwright_chromium_executable(bin_dir)
-            launch_kwargs: dict = {
+            launch_kwargs: dict[str, Any] = {
                 "headless": True,
                 "env": safe_env,
                 "downloads_path": str(downloads_dir),
@@ -209,6 +288,7 @@ async def sniff_web_media(
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
                     "--disable-crash-reporter",
+                    "--disable-blink-features=AutomationControlled",
                     "--no-first-run",
                     "--disable-extensions",
                     f"--user-data-dir={user_data_dir}",
@@ -221,64 +301,113 @@ async def sniff_web_media(
             browser = await p.chromium.launch(**launch_kwargs)
             try:
                 context = await browser.new_context(
-                    user_agent=(
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                    ),
+                    user_agent=ua_str,
+                    viewport={"width": 1280, "height": 720},
+                    extra_http_headers={"Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7"},
                     ignore_https_errors=True,
+                )
+                await context.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
                 page = await context.new_page()
 
-                def _on_req(req) -> None:
+                def _on_req(req: Any) -> None:
                     r_url = str(req.url)
-                    low = r_url.lower()
-                    if any(ext in low for ext in (".m3u8", ".mpd", ".mp4", ".webm", "master.txt", "playlist")):
-                        if r_url not in captured_media:
-                            captured_media.append(r_url)
-                            hdrs = req.headers or {}
-                            if hdrs.get("user-agent"):
-                                captured_headers["User-Agent"] = hdrs["user-agent"]
-                            if hdrs.get("referer"):
-                                captured_headers["Referer"] = hdrs["referer"]
+                    if _is_candidate_media_url(r_url):
+                        _add_media(r_url, req.headers or {})
+
+                async def _on_resp(resp: Any) -> None:
+                    r_url = str(resp.url)
+                    hdrs = resp.headers or {}
+                    ctype = hdrs.get("content-type", "")
+                    if resp.status < 400 and _is_candidate_media_url(r_url, ctype):
+                        req_hdrs = getattr(resp.request, "headers", None) or {}
+                        _add_media(r_url, req_hdrs)
+                        return
+                    if resp.status < 400 and any(k in ctype.lower() for k in ("json", "javascript", "text/html")):
+                        try:
+                            clen = int(hdrs.get("content-length") or 0)
+                        except ValueError:
+                            clen = 0
+                        if clen <= 300_000:
+                            try:
+                                body = await resp.text()
+                                if len(body) <= 300_000:
+                                    for match in _MEDIA_URL_IN_TEXT_RE.findall(body):
+                                        unescaped = match.replace("\\/", "/")
+                                        if _is_candidate_media_url(unescaped):
+                                            _add_media(unescaped)
+                            except Exception:
+                                pass
 
                 page.on("request", _on_req)
-                await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-                await asyncio.sleep(3.5)
+                page.on("response", lambda resp: asyncio.create_task(_on_resp(resp)))
 
-                # Intenta pulsar botones de reproducción comunes si aún no apareció ningún stream
+                await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                await asyncio.sleep(4.5)
+
+                # Pulsa controles de reproducción en la página principal e iframes incrustados (ej. RumbleEmbed)
                 if not captured_media:
-                    for selector in ("video", ".play", "#play", "button[aria-label*='Play' i]", ".vjs-big-play-button"):
-                        try:
-                            loc = page.locator(selector).first
-                            if await loc.count() > 0:
-                                await loc.click(timeout=1500)
-                                await asyncio.sleep(2.0)
-                                if captured_media:
-                                    break
-                        except Exception:
-                            continue
+                    selectors = (
+                        "video",
+                        ".play",
+                        "#play",
+                        ".bigPlay",
+                        "button[aria-label*='Play' i]",
+                        ".vjs-big-play-button",
+                        "[class*='play' i]",
+                    )
+                    for target_frame in [page.main_frame, *page.frames]:
+                        if captured_media:
+                            break
+                        for selector in selectors:
+                            try:
+                                loc = target_frame.locator(selector).first
+                                if await loc.count() > 0:
+                                    await loc.click(timeout=1500, force=True)
+                                    await asyncio.sleep(2.2)
+                                    if captured_media:
+                                        break
+                            except Exception:
+                                continue
 
                 title = (await page.title()) or ""
-                dom_sources = await page.evaluate(
-                    """() => {
-                        const urls = [];
-                        document.querySelectorAll('video, video source, iframe').forEach(el => {
-                            const s = el.currentSrc || el.src;
-                            if (s && s.startsWith('http')) urls.push(s);
-                        });
-                        const anchors = Array.from(document.querySelectorAll('a[href]')).map(a => [a.href, (a.textContent || '').trim()]);
-                        return { urls, anchors };
-                    }"""
-                )
-                for u in dom_sources.get("urls") or []:
-                    if any(ext in u.lower() for ext in (".m3u8", ".mpd", ".mp4", ".webm")) and u not in captured_media:
-                        captured_media.append(u)
-                for href, txt in dom_sources.get("anchors") or []:
-                    raw_links.append((str(href), str(txt)))
+                for frame in page.frames:
+                    try:
+                        dom_sources = await frame.evaluate(
+                            """() => {
+                                const urls = [];
+                                document.querySelectorAll('video, video source, iframe').forEach(el => {
+                                    const s = el.currentSrc || el.src;
+                                    if (s && s.startsWith('http')) urls.push(s);
+                                });
+                                const anchors = Array.from(document.querySelectorAll('a[href]')).map(a => [a.href, (a.textContent || '').trim()]);
+                                return { urls, anchors };
+                            }"""
+                        )
+                        for u in dom_sources.get("urls") or []:
+                            if _is_candidate_media_url(str(u)):
+                                _add_media(str(u))
+                        for href, txt in dom_sources.get("anchors") or []:
+                            raw_links.append((str(href), str(txt)))
+                    except Exception:
+                        continue
+
+                captured_cookies = await context.cookies()
             finally:
                 await browser.close()
     finally:
         shutil.rmtree(user_data_dir, ignore_errors=True)
+
+    captured_media.sort(key=_rank_media_url)
+    cookie_pairs = [
+        f"{c['name']}={c['value']}"
+        for c in captured_cookies
+        if c.get("name") and c.get("value") is not None
+    ]
+    cookies_hdr = "; ".join(cookie_pairs)
+    if cookies_hdr:
+        captured_headers["Cookie"] = cookies_hdr
 
     chapters = detect_chapters_from_candidates(url, title, raw_links)
     return WebSniffResult(
@@ -287,4 +416,6 @@ async def sniff_web_media(
         media_urls=captured_media,
         chapters=chapters,
         headers=captured_headers,
+        cookies=captured_cookies,
+        cookies_header=cookies_hdr,
     )

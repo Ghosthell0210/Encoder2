@@ -13,14 +13,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from config import BotConfig
 from core.archive_tools import resolve_workspace_path
 from core.database import Database
-from core.ffmpeg_bootstrap import _detect_7zz, _detect_ytdlp, has_curl_cffi, has_libtorrent
+from core.ffmpeg_bootstrap import _detect_7zz, _detect_ytdlp, has_curl_cffi, has_libtorrent, verify_playwright_readiness
 from core.ffmpeg_engine import is_encoder_available
 from core.host_extractors import identify_file_host
 from core.torrent_downloader import is_magnet_link
-from core.ui_helpers import DIVIDER
+from core.ui_helpers import DIVIDER, safe_code
 from core.web_sniffer import (
     detect_chapters_from_candidates,
-    is_playwright_available,
     parse_episode_range,
     parse_hls_master_text,
 )
@@ -297,9 +296,14 @@ class ModuleAuditor:
             rng = parse_episode_range("1-2", caps)
             if len(vars_ok) != 1 or len(caps) != 2 or len(rng) != 2:
                 return "fail", "Fallo en parser HLS o detector de capítulos"
-            if not is_playwright_available():
+            pkg_ok, exe_path, _, outside_tmp = verify_playwright_readiness(self.config.bin_dir)
+            if not pkg_ok:
                 return "warn", "Parsers OK · Playwright no instalado (captura JS limitada)"
-            return "ok", "Playwright, parser HLS y detector de capítulos OK"
+            if exe_path is None:
+                return "warn", "Parsers y Playwright OK · falta descargar Chromium"
+            if not outside_tmp:
+                return "warn", f"Chromium detectado en ruta temporal ({exe_path.name})"
+            return "ok", f"Playwright + Chromium ({exe_path.name}) OK fuera de /tmp"
 
         async def chk_queue() -> tuple[CheckStatus, str]:
             if not self.queue_mgr._running:
@@ -393,8 +397,8 @@ def format_audit_report(report: AuditReport, max_len: int = 3800) -> str:
         branch = "└" if idx == len(report.results) - 1 else "├"
         icon = icons.get(item.status, "•")
         lines.append(
-            f"{branch} {icon} **{item.name}** *({item.latency_ms:.0f} ms)*\n"
-            f"   `{item.detail[:140]}`"
+            f"{branch} {icon} **{safe_code(item.name, 48)}** *({item.latency_ms:.0f} ms)*\n"
+            f"   `{safe_code(item.detail, 140)}`"
         )
 
     out = "\n".join(lines)

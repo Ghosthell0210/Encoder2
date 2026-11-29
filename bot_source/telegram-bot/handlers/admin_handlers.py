@@ -22,7 +22,15 @@ from core.logger_setup import read_last_log_lines
 from core.module_auditor import ModuleAuditor, format_audit_report, pre_restart_validate
 from core.queue_manager import QueueManager
 from core.resource_monitor import recommended_panel_specs, sample_live_resources
-from core.ui_helpers import DIVIDER, build_admin_keyboard, human_duration, human_size
+from core.ui_helpers import (
+    DIVIDER,
+    build_admin_keyboard,
+    human_duration,
+    human_size,
+    safe_code,
+    safe_edit_text,
+    safe_reply_text,
+)
 from core.user_session import UserSessionManager
 
 if TYPE_CHECKING:
@@ -108,9 +116,11 @@ def register_admin_handlers(
             for j in active:
                 pu = snap.per_job.get(j.job_id)
                 res_txt = f" · `{pu.cpu_pct:.0f}% CPU · {human_size(pu.ram_bytes)}`" if pu else ""
-                lines.append(f"• `{j.job_id}` (`{j.user_label}`): `{j.stage}`{res_txt}")
+                lines.append(
+                    f"• `{j.job_id}` (`{safe_code(j.user_label, 28)}`): `{safe_code(j.stage, 36)}`{res_txt}"
+                )
 
-        await wait.edit_text("\n".join(lines), disable_web_page_preview=True)
+        await safe_edit_text(wait, "\n".join(lines), disable_web_page_preview=True)
 
     @app.on_message(filters.command("usage"))
     async def cmd_usage(_client: Client, message: Message) -> None:
@@ -136,10 +146,10 @@ def register_admin_handlers(
         ]
         for item in rep.recent:
             lines.append(
-                f"• `{item.filename[:28]}` (`{item.codec}/{item.resolution}`): "
+                f"• `{safe_code(item.filename, 28)}` (`{safe_code(item.codec, 12)}/{safe_code(item.resolution, 16)}`): "
                 f"`{human_size(item.peak_ram_bytes)} RAM · {item.peak_cpu_pct:.0f}% CPU · {human_duration(item.elapsed_sec)}`"
             )
-        await message.reply_text("\n".join(lines), disable_web_page_preview=True)
+        await safe_reply_text(message, "\n".join(lines), disable_web_page_preview=True)
 
     @app.on_message(filters.command("logs"))
     async def cmd_logs(_client: Client, message: Message) -> None:
@@ -156,10 +166,12 @@ def register_admin_handlers(
 
         errors_only = bool(args and args[0].lower() in {"err", "error", "errors", "errores"})
         tail = read_last_log_lines(log_path, lines=35, errors_only=errors_only)
+        safe_tail = tail[-3400:].replace("```", "'''")
         label = "Últimos Errores/Avisos" if errors_only else "Últimas 35 Líneas"
-        await message.reply_text(
-            f"📜 **{label} (`data/bot.log`)**\n```\n{tail[-3400:]}\n```\n"
-            "*(Usa `/logs file` para descargar el archivo o `/logs err` para filtrar errores.)*"
+        await safe_reply_text(
+            message,
+            f"📜 **{label} (`data/bot.log`)**\n```\n{safe_tail}\n```\n"
+            "*(Usa `/logs file` para descargar el archivo o `/logs err` para filtrar errores.)*",
         )
 
     @app.on_message(filters.command("audit"))
@@ -171,7 +183,7 @@ def register_admin_handlers(
             return
         wait = await message.reply_text("🧪 **Ejecutando auditoría completa de módulos y plugins...**")
         report = await module_auditor.run_full_audit(trigger="manual")
-        await wait.edit_text(format_audit_report(report), disable_web_page_preview=True)
+        await safe_edit_text(wait, format_audit_report(report), disable_web_page_preview=True)
 
     @app.on_message(filters.command("update"))
     async def cmd_update(_client: Client, message: Message) -> None:
@@ -181,23 +193,27 @@ def register_admin_handlers(
         repo_root = Path.cwd()
         ok, msg, changed = await pull_from_github(repo_root)
         if not ok:
-            await wait.edit_text(f"❌ **Error actualizando:**\n`{msg}`")
+            await safe_edit_text(wait, f"❌ **Error actualizando:**\n`{safe_code(msg, 300)}`")
             return
         if not changed:
-            await wait.edit_text(f"✅ {msg}")
+            await safe_edit_text(wait, f"✅ {safe_code(msg, 300)}")
             return
 
-        await wait.edit_text(f"✅ {msg}\n\n🧪 **Validando sintaxis e imports antes de reiniciar...**")
+        await safe_edit_text(
+            wait,
+            f"✅ {safe_code(msg, 240)}\n\n🧪 **Validando sintaxis e imports antes de reiniciar...**",
+        )
         valid, errs = await pre_restart_validate(config.base_dir)
         if not valid:
-            await wait.edit_text(
+            await safe_edit_text(
+                wait,
                 "⚠️ **Actualización descargada pero falló validación pre-reinicio:**\n"
-                + "\n".join(f"• `{e}`" for e in errs[:6])
+                + "\n".join(f"• `{safe_code(e, 140)}`" for e in errs[:6]),
             )
             return
 
         await db.set_setting("pending_post_update_audit", "1")
-        await wait.edit_text(f"🚀 {msg}\n\n♻️ **Validación OK. Reiniciando bot ahora...**")
+        await safe_edit_text(wait, f"🚀 {safe_code(msg, 240)}\n\n♻️ **Validación OK. Reiniciando bot ahora...**")
         if on_restart_requested is not None:
             await asyncio.sleep(0.8)
             await on_restart_requested()
@@ -209,10 +225,10 @@ def register_admin_handlers(
         users = await db.list_users()
         lines = [f"👥 **Usuarios en Lista Blanca ({len(users)})**", f"`{DIVIDER}`"]
         for u in users[:40]:
-            uname = f"@{u.username}" if u.username else "sin alias"
+            uname = f"@{safe_code(u.username, 32)}" if u.username else "sin alias"
             tag = " *(Dueño)*" if u.user_id == config.owner_id else ""
             lines.append(f"• `{u.user_id}` ({uname}){tag}")
-        await message.reply_text("\n".join(lines))
+        await safe_reply_text(message, "\n".join(lines))
 
     @app.on_message(filters.command("adduser"))
     async def cmd_adduser(_client: Client, message: Message) -> None:
@@ -324,22 +340,22 @@ def register_admin_handlers(
         try:
             if stage == "phone":
                 reply = await user_session.submit_phone(text)
-                await message.reply_text(reply)
+                await safe_reply_text(message, reply)
             elif stage == "code":
                 with contextlib.suppress(Exception):
                     await message.delete()
                 done, reply, session_str = await user_session.submit_code(text)
                 if done and session_str:
                     await db.set_setting("user_session_string", session_str)
-                await message.reply_text(reply)
+                await safe_reply_text(message, reply)
             elif stage == "password":
                 with contextlib.suppress(Exception):
                     await message.delete()
                 reply, session_str = await user_session.submit_password(text)
                 await db.set_setting("user_session_string", session_str)
-                await message.reply_text(reply)
+                await safe_reply_text(message, reply)
         except Exception as exc:
-            await message.reply_text(f"⚠️ **Error en `/login`:** {exc}")
+            await safe_reply_text(message, f"⚠️ **Error en `/login`:** `{safe_code(exc, 200)}`")
         message.stop_propagation()
 
     @app.on_callback_query(filters.regex(r"^adm:"))
@@ -380,17 +396,19 @@ def register_admin_handlers(
                 return
             await query.answer("Auditando módulos...")
             rep = await module_auditor.run_full_audit(trigger="manual")
-            await query.message.reply_text(format_audit_report(rep), disable_web_page_preview=True)
+            await safe_reply_text(query.message, format_audit_report(rep), disable_web_page_preview=True)
             return
         elif action == "pw_install":
             await query.answer("Instalando Playwright fuera de /tmp...", show_alert=False)
-            status_msg = await query.message.reply_text(
+            status_msg = await safe_reply_text(
+                query.message,
                 "🌐 **Instalando Playwright + Chromium Headless fuera de `/tmp`...**\n"
-                "Usando disco persistente del contenedor (`PLAYWRIGHT_BROWSERS_PATH` + `TMPDIR`)..."
+                "Usando disco persistente del contenedor (`PLAYWRIGHT_BROWSERS_PATH` + `TMPDIR`)...",
             )
             ok, msg = await asyncio.to_thread(ensure_playwright_chromium, config.bin_dir)
-            await status_msg.edit_text(
-                f"{'✅' if ok else '❌'} **Playwright / Chromium:**\n`{msg}`"
+            await safe_edit_text(
+                status_msg,
+                f"{'✅' if ok else '❌'} **Playwright / Chromium:**\n`{safe_code(msg, 300)}`",
             )
             return
         elif action == "update":
@@ -400,5 +418,5 @@ def register_admin_handlers(
 
         text, kb = await _render_admin_panel()
         with contextlib.suppress(Exception):
-            await query.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+            await safe_edit_text(query.message, text, reply_markup=kb, disable_web_page_preview=True)
         await query.answer()

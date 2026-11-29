@@ -18,6 +18,13 @@ import site
 import sys
 import tempfile
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(line_buffering=True)
+        except Exception:
+            pass
+
 _CONTAINER_BASE = Path("/home/container") if Path("/home/container").exists() else Path(__file__).resolve().parent
 _raw_tmp = os.environ.get("TMPDIR", "").strip()
 _CONTAINER_TMP = Path(_raw_tmp) if (_raw_tmp and not _raw_tmp.startswith(("/tmp", "/var/tmp"))) else (Path("/home/container/tmp") if Path("/home/container").exists() else (_CONTAINER_BASE / "tmp"))
@@ -66,6 +73,7 @@ from core.ffmpeg_bootstrap import (
     ensure_playwright_chromium,
     ensure_ytdlp,
     has_libtorrent,
+    verify_playwright_readiness,
 )
 from core.ffmpeg_engine import is_encoder_available
 from core.job_log_capture import install_job_log_handler
@@ -170,7 +178,18 @@ def _clean_startup_temps(config: BotConfig) -> None:
 
 
 async def _bootstrap_heavy_packages(config: BotConfig) -> None:
-    """Instala en segundo plano libtorrent y Playwright + Chromium fuera de /tmp."""
+    """Instala en segundo plano curl-cffi, libtorrent y Playwright + Chromium fuera de /tmp con logs visibles."""
+    logger.info(
+        "Verificando dependencias pesadas fuera de /tmp (TMPDIR=%s | PLAYWRIGHT_BROWSERS_PATH=%s)...",
+        os.environ.get("TMPDIR", ""),
+        os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+    )
+    try:
+        curl_ok = await asyncio.to_thread(ensure_curl_cffi, config.bin_dir)
+        logger.debug("Bootstrap curl-cffi listo=%s", curl_ok)
+    except Exception as exc:
+        logger.debug("Bootstrap curl-cffi diferido: %s", exc)
+
     try:
         lt_ok = await asyncio.to_thread(ensure_libtorrent, config.bin_dir)
         logger.debug("Bootstrap libtorrent listo=%s", lt_ok)
@@ -178,12 +197,20 @@ async def _bootstrap_heavy_packages(config: BotConfig) -> None:
         logger.debug("Bootstrap libtorrent diferido: %s", exc)
 
     if os.getenv("AUTO_INSTALL_PLAYWRIGHT", "1").strip() == "0":
+        logger.info("AUTO_INSTALL_PLAYWRIGHT=0: instalación automática de Chromium desactivada.")
         return
 
     try:
         pw_ok, pw_msg = await asyncio.to_thread(ensure_playwright_chromium, config.bin_dir)
-        if pw_ok:
-            logger.info("Playwright + Chromium listos fuera de /tmp: %s", pw_msg)
+        pkg_ok, exe_path, pw_root, outside_tmp = verify_playwright_readiness(config.bin_dir)
+        if pw_ok and pkg_ok:
+            logger.info(
+                "Playwright + Chromium verificados (fuera de /tmp=%s): %s | exe=%s | dir=%s",
+                "sí" if outside_tmp else "no",
+                pw_msg,
+                exe_path or pw_root,
+                pw_root,
+            )
         else:
             logger.warning("Playwright/Chromium pendiente (se reintentará bajo demanda): %s", pw_msg)
     except Exception as exc:
@@ -194,6 +221,11 @@ async def main() -> None:
     config = BotConfig.from_env()
     log_file = setup_logging(config.data_dir / "bot.log")
     install_job_log_handler()
+    logger.info(
+        "Rutas seguras en disco real activas | TMPDIR=%s | PLAYWRIGHT_BROWSERS_PATH=%s",
+        os.environ.get("TMPDIR", ""),
+        os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+    )
     logger.debug("Registro rotativo y Auto-Log por trabajo activos en: %s", log_file)
 
     ensure_ffmpeg(config.bin_dir)

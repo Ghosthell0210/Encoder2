@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from hydrogram import Client
-from hydrogram.errors import FloodWait
+from hydrogram.enums import ParseMode
+from hydrogram.errors import BadRequest, FloodWait
 
 from config import (
     TELEGRAM_MAX_UPLOAD_BYTES,
@@ -46,6 +47,9 @@ from core.ui_helpers import (
     human_duration,
     human_size,
     render_progress_bar,
+    safe_code,
+    safe_send_message,
+    strip_markdown,
 )
 from core.uploader import (
     DirectLinkStore,
@@ -72,8 +76,7 @@ ActionKind = Literal[
 
 def _sanitize_summary_for_user(summary: str) -> str:
     """Limpia líneas técnicas largas o rutas internas antes de mostrar errores al usuario."""
-    clean = " ".join((summary or "").strip().splitlines())
-    return clean[:320] if clean else "Error desconocido."
+    return safe_code(summary, 320, fallback="Error desconocido.")
 
 
 @dataclass(slots=True)
@@ -90,6 +93,7 @@ class CompressionJob:
     local_input_path: Path | None = None
     download_max_height: int | None = None
     download_headers: dict[str, str] = field(default_factory=dict)
+    download_cookies: list[dict[str, Any]] = field(default_factory=list)
     expected_size: int = 0
     action_kind: ActionKind = "compress"
     expect_video: bool = True
@@ -282,7 +286,7 @@ class QueueManager:
 
     async def _send_text_safe(self, chat_id: int, text: str) -> None:
         with contextlib.suppress(Exception):
-            await self.client.send_message(chat_id, text, disable_web_page_preview=True)
+            await safe_send_message(self.client, chat_id, text, disable_web_page_preview=True)
 
     async def _deliver_raw_stream_parts(
         self,
@@ -325,7 +329,7 @@ class QueueManager:
                 await updater.update(
                     f"📤 **Subiendo a {target_label}...**\n"
                     f"`{DIVIDER}`\n"
-                    f"├ **Archivo:** `{part_path.name[:44]}`\n"
+                    f"├ **Archivo:** `{safe_code(part_path.name, 44)}`\n"
                     f"└ **Tamaño:** `{human_size(part_size)}`",
                     reply_markup=build_job_cancel_keyboard(job.job_id),
                     force=True,
@@ -343,31 +347,46 @@ class QueueManager:
                         reply_markup=build_job_cancel_keyboard(job.job_id),
                     )
 
+                use_plain_caption = False
                 for attempt in range(3):
+                    cap_to_send = strip_markdown(part_caption)[:1024] if use_plain_caption else part_caption[:1024]
+                    extra_kw = {"parse_mode": ParseMode.DISABLED} if use_plain_caption else {}
                     try:
                         if job.options.send_as_document or part_path.suffix.lower() not in {".mp4", ".mkv", ".webm", ".mov"}:
                             await send_client.send_document(
                                 chat_id=dest_chat_id,
                                 document=str(part_path),
-                                caption=part_caption,
+                                caption=cap_to_send,
                                 thumb=str(thumb_path) if thumb_path and thumb_path.is_file() else None,
                                 progress=_tg_prog,
+                                **extra_kw,
                             )
                         else:
                             await send_client.send_video(
                                 chat_id=dest_chat_id,
                                 video=str(part_path),
-                                caption=part_caption,
+                                caption=cap_to_send,
                                 duration=max(0, int(duration_sec)),
                                 width=max(0, int(width)),
                                 height=max(0, int(height)),
                                 thumb=str(thumb_path) if thumb_path and thumb_path.is_file() else None,
                                 supports_streaming=True,
                                 progress=_tg_prog,
+                                **extra_kw,
                             )
                         break
                     except FloodWait as fw:
                         await asyncio.sleep(min(float(getattr(fw, "value", 5) or 5) + 1.0, 40.0))
+                    except BadRequest as br:
+                        err_up = str(br).upper()
+                        if not use_plain_caption and (
+                            "ENTITY" in err_up or "PARSE" in err_up or "TOO_LONG" in err_up
+                        ):
+                            use_plain_caption = True
+                            continue
+                        if attempt == 2:
+                            raise
+                        await asyncio.sleep(2.0)
                     except Exception:
                         if attempt == 2:
                             raise
@@ -377,7 +396,7 @@ class QueueManager:
                 await updater.update(
                     f"☁️ **Subiendo archivo >2GB vía `{uploader_pref}`...**\n"
                     f"`{DIVIDER}`\n"
-                    f"└ `{part_path.name[:44]}` (`{human_size(part_size)}`)",
+                    f"└ `{safe_code(part_path.name, 44)}` (`{human_size(part_size)}`)",
                     force=True,
                 )
                 if uploader_pref == "direct_http" and self.direct_store.enabled:
@@ -387,9 +406,10 @@ class QueueManager:
                 else:
                     link = await upload_to_gofile(part_path, token=self.config.gofile_token)
 
-                await self.client.send_message(
+                await safe_send_message(
+                    self.client,
                     dest_chat_id,
-                    f"🔗 **Enlace de Descarga ({uploader_pref})**\n"
+                    f"🔗 **Enlace de Descarga ({safe_code(uploader_pref, 24)})**\n"
                     f"`{DIVIDER}`\n"
                     f"{part_caption}\n\n"
                     f"🌐 **URL:** {link}",
@@ -399,7 +419,7 @@ class QueueManager:
         if dest_chat_id != job.chat_id:
             await self._send_text_safe(
                 job.chat_id,
-                f"✅ **Entregado en canal destino:** `{dest_title}` (`{job.filename[:40]}`)",
+                f"✅ **Entregado en canal destino:** `{safe_code(dest_title, 48)}` (`{safe_code(job.filename, 40)}`)",
             )
         return delivered_via_link
 
@@ -428,7 +448,7 @@ class QueueManager:
                 await updater.update(
                     f"📥 **Descargando archivo desde Telegram...**\n"
                     f"`{DIVIDER}`\n"
-                    f"├ **Archivo:** `{job.filename[:44]}`\n"
+                    f"├ **Archivo:** `{safe_code(job.filename, 44)}`\n"
                     f"└ **Trabajo:** `{job.job_id}`",
                     reply_markup=build_job_cancel_keyboard(job.job_id),
                     force=True,
@@ -457,7 +477,7 @@ class QueueManager:
                     await updater.update(
                         f"🔴 **Grabando Transmisión en Vivo (DVR)...**\n"
                         f"`{DIVIDER}`\n"
-                        f"├ **Archivo:** `{job.filename[:44]}`\n"
+                        f"├ **Archivo:** `{safe_code(job.filename, 44)}`\n"
                         f"└ **Trabajo:** `{job.job_id}`",
                         reply_markup=build_live_recording_keyboard(job.job_id),
                         force=True,
@@ -516,7 +536,7 @@ class QueueManager:
                     await updater.update(
                         f"🌐 **Descargando desde URL...**\n"
                         f"`{DIVIDER}`\n"
-                        f"├ **Archivo:** `{job.filename[:44]}`\n"
+                        f"├ **Archivo:** `{safe_code(job.filename, 44)}`\n"
                         f"└ **Trabajo:** `{job.job_id}`",
                         reply_markup=build_job_cancel_keyboard(job.job_id),
                         force=True,
@@ -542,6 +562,7 @@ class QueueManager:
                         max_height=job.download_max_height,
                         filename_hint=job.filename,
                         headers=job.download_headers,
+                        cookies=job.download_cookies,
                         on_progress=_url_prog,
                     )
                     job.filename = input_path.name
@@ -566,7 +587,7 @@ class QueueManager:
                 ext = ".mkv" if job.action_kind == "remux_mkv" else ".mp4"
                 output_path = job_dir / f"{stem}_remux{ext}"
                 await updater.update(
-                    f"⚡ **Remux instantáneo (`-c copy`)...**\n`{DIVIDER}`\n└ `{output_path.name[:44]}`",
+                    f"⚡ **Remux instantáneo (`-c copy`)...**\n`{DIVIDER}`\n└ `{safe_code(output_path.name, 44)}`",
                     force=True,
                 )
                 output_path = await remux_container(input_path, output_path)
@@ -660,8 +681,8 @@ class QueueManager:
             elapsed = time.monotonic() - t_start
             saved_pct = ((in_size - out_size) / in_size * 100.0) if in_size > 0 and out_size <= in_size else 0.0
             caption = (
-                f"✅ **{job.filename[:64]}**\n"
-                f"• **Acción:** `{action_label}`\n"
+                f"✅ **{safe_code(job.filename, 64)}**\n"
+                f"• **Acción:** `{safe_code(action_label, 80)}`\n"
                 f"• **Peso:** `{human_size(in_size)}` → `{human_size(out_size)}` "
                 f"(`-{saved_pct:.1f}%`)\n"
                 f"• **Tiempo total:** `{human_duration(elapsed)}`"
@@ -724,7 +745,7 @@ class QueueManager:
             await updater.update(
                 f"❌ **Error en el trabajo `{job.job_id}`**\n"
                 f"`{DIVIDER}`\n"
-                f"├ **Etapa:** `{job.stage}`\n"
+                f"├ **Etapa:** `{safe_code(job.stage, 48)}`\n"
                 f"└ **Detalle:** `{err_clean}`",
                 force=True,
             )
@@ -735,12 +756,23 @@ class QueueManager:
                 )
                 alerts_on = await self.db.get_setting("error_alerts", "1")
                 if alerts_on == "1" and self.config.owner_id:
-                    with contextlib.suppress(Exception):
+                    auto_cap = f"🚨 **Auto-Log Trabajo `{job.job_id}`**\n• `{safe_code(err_clean, 200)}`"
+                    try:
                         await self.client.send_document(
                             self.config.owner_id,
                             document=str(report_path),
-                            caption=f"🚨 **Auto-Log Trabajo `{job.job_id}`**\n• `{err_clean[:200]}`",
+                            caption=auto_cap,
                         )
+                    except BadRequest:
+                        with contextlib.suppress(Exception):
+                            await self.client.send_document(
+                                self.config.owner_id,
+                                document=str(report_path),
+                                caption=strip_markdown(auto_cap)[:200],
+                                parse_mode=ParseMode.DISABLED,
+                            )
+                    except Exception:
+                        pass
         finally:
             stop_job_capture(job.job_id, ctx_token)
             shutil.rmtree(job_dir, ignore_errors=True)

@@ -350,6 +350,61 @@ def find_playwright_chromium_executable(bin_dir: Path | None = None) -> Path | N
     return None
 
 
+def verify_playwright_readiness(bin_dir: Path | None = None) -> tuple[bool, Path | None, Path, bool]:
+    """Comprueba paquete playwright, ejecutable Chromium real y que no resida en /tmp."""
+    base = _disk_base_dir(bin_dir)
+    _register_local_site_packages(base)
+    env = build_disk_safe_env(bin_dir)
+    pw_root = Path(env["PLAYWRIGHT_BROWSERS_PATH"]).resolve()
+    pkg_ok = importlib.util.find_spec("playwright") is not None
+    exe_path = find_playwright_chromium_executable(bin_dir)
+    outside_tmp = not str(pw_root).startswith(("/tmp", "/var/tmp"))
+    return pkg_ok, exe_path, pw_root, outside_tmp
+
+
+def _run_streamed_cmd(
+    cmd: list[str],
+    env: dict[str, str],
+    label: str,
+    timeout: int = 420,
+) -> tuple[int, str]:
+    """Ejecuta un subproceso transmitiendo progreso en vivo a la consola Pelican."""
+    import time
+
+    tail_lines: list[str] = []
+    last_pct_log = 0.0
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        bufsize=1,
+    )
+    deadline = time.monotonic() + timeout
+    assert proc.stdout is not None
+    for raw in proc.stdout:
+        line = raw.strip()
+        if not line:
+            continue
+        tail_lines.append(line)
+        if len(tail_lines) > 25:
+            tail_lines.pop(0)
+        now = time.monotonic()
+        if now > deadline:
+            proc.kill()
+            return 124, "\n".join(tail_lines[-8:])
+        is_progress = "%" in line or "MiB" in line or "MB" in line
+        if not is_progress or (now - last_pct_log) >= 2.5 or "100%" in line:
+            if is_progress:
+                last_pct_log = now
+            logger.info("[%s] %s", label, line[:180])
+
+    rc = proc.wait(timeout=max(5, int(deadline - time.monotonic())))
+    return rc, "\n".join(tail_lines[-10:])
+
+
 def ensure_playwright_chromium(bin_dir: Path | None = None) -> tuple[bool, str]:
     """Instala playwright + chromium-headless-shell usando solo disco persistente (nunca /tmp).
 
@@ -392,16 +447,17 @@ def ensure_playwright_chromium(bin_dir: Path | None = None) -> tuple[bool, str]:
     if importlib.util.find_spec("playwright") is None:
         installed_pkg = False
         last_pip_err = ""
+        logger.info("Instalando paquete Python 'playwright' fuera de /tmp (TMPDIR=%s)...", env["TMPDIR"])
         for extra in (["--prefix", str(base / ".local")], ["--user"], []):
-            cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--quiet", *extra, "playwright>=1.48.0"]
+            cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--progress-bar", "off", *extra, "playwright>=1.48.0"]
             try:
-                res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
-                if res.returncode == 0:
+                rc, tail = _run_streamed_cmd(cmd, env=env, label="pip-playwright", timeout=300)
+                if rc == 0:
                     _register_local_site_packages(base)
                     installed_pkg = importlib.util.find_spec("playwright") is not None
                     if installed_pkg:
                         break
-                last_pip_err = (res.stderr or res.stdout or "").strip()[-200:]
+                last_pip_err = tail[-220:]
             except Exception as exc:
                 last_pip_err = str(exc)
         if not installed_pkg and importlib.util.find_spec("playwright") is None:
@@ -426,14 +482,18 @@ def ensure_playwright_chromium(bin_dir: Path | None = None) -> tuple[bool, str]:
     try:
         for cmd in install_attempts:
             try:
-                logger.info("Instalando navegador Playwright fuera de /tmp (TMPDIR=%s, PLAYWRIGHT_BROWSERS_PATH=%s)...", env["TMPDIR"], env["PLAYWRIGHT_BROWSERS_PATH"])
-                res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=420)
-                if res.returncode == 0:
+                logger.info(
+                    "Instalando navegador Playwright fuera de /tmp (TMPDIR=%s, PLAYWRIGHT_BROWSERS_PATH=%s)...",
+                    env["TMPDIR"],
+                    env["PLAYWRIGHT_BROWSERS_PATH"],
+                )
+                rc, tail = _run_streamed_cmd(cmd, env=env, label="playwright-chromium", timeout=420)
+                if rc == 0:
                     exe = find_playwright_chromium_executable(bin_dir)
                     if exe is not None:
                         return True, f"Chromium instalado en {exe}"
                     return True, f"Chromium instalado en {env['PLAYWRIGHT_BROWSERS_PATH']}"
-                last_err = (res.stderr or res.stdout or "").strip()[-300:]
+                last_err = tail[-300:]
             except Exception as exc:
                 last_err = str(exc)
     finally:

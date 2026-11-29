@@ -20,9 +20,10 @@ import aiohttp
 from aiohttp import web
 
 from config import BotConfig
-from core.ffmpeg_bootstrap import ensure_ytdlp, has_curl_cffi
+from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_curl_cffi, ensure_ytdlp, has_curl_cffi
 from core.ffmpeg_engine import JobCancelledError
 from core.host_extractors import identify_file_host, resolve_host_link
+from core.web_sniffer import parse_hls_master_text, sniff_web_media, write_netscape_cookies
 
 logger = logging.getLogger("hydrocompress.uploader")
 
@@ -55,6 +56,9 @@ class UrlProbeResult:
     extractor_key: str = ""
     media_id: str = ""
     qualities: list[UrlQualityOption] = field(default_factory=list)
+    headers: dict[str, str] = field(default_factory=dict)
+    cookies: list[dict[str, Any]] = field(default_factory=list)
+    rescued_by_playwright: bool = False
 
 
 def _estimate_stream_bytes(fmt: dict[str, Any], duration_sec: float, height: int) -> int:
@@ -123,39 +127,35 @@ def _split_ytdlp_cmd(ytdlp_cmd: str) -> list[str]:
     return shlex.split(ytdlp_cmd)
 
 
-async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
-    """Inspecciona un enlace (host directo, archivo HTTP o extractor yt-dlp)."""
-    host = identify_file_host(url)
-    if host:
+async def _fetch_text_resilient(url: str, headers: dict[str, str] | None = None) -> str:
+    hdrs = {"User-Agent": _UA, **(headers or {})}
+    if has_curl_cffi():
         try:
-            ext_res = await resolve_host_link(url)
-            if ext_res:
-                return UrlProbeResult(
-                    url=ext_res.direct_url,
-                    title=ext_res.filename or host,
-                    is_direct_file=True,
-                    direct_size=ext_res.size_bytes,
-                    filename=ext_res.filename,
-                    extractor_key=host,
-                )
-        except Exception as exc:
-            logger.debug("Extractor %s falló, probando yt-dlp/HEAD (%s)", host, exc)
+            from curl_cffi.requests import AsyncSession
 
-    is_direct, size_b, fname = await _head_direct_url(url)
-    if is_direct:
-        return UrlProbeResult(
-            url=url,
-            title=fname or "archivo_directo.mp4",
-            is_direct_file=True,
-            direct_size=size_b,
-            filename=fname or "archivo_directo.mp4",
-            extractor_key="http",
-        )
+            async with AsyncSession(impersonate="chrome", timeout=20) as sess:
+                resp = await sess.get(url, headers=hdrs, allow_redirects=True)
+                if resp.status_code < 400:
+                    return resp.text
+        except Exception:
+            pass
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), headers=hdrs) as sess:
+            async with sess.get(url, allow_redirects=True) as resp:
+                if resp.status < 400:
+                    return await resp.text(errors="replace")
+    except Exception:
+        pass
+    return ""
 
-    ytdlp = await asyncio.to_thread(ensure_ytdlp, bin_dir)
-    if not ytdlp:
-        return UrlProbeResult(url=url, title="video_url.mp4")
 
+async def _run_ytdlp_json_probe(
+    ytdlp: str,
+    url: str,
+    impersonate: bool = False,
+    headers: dict[str, str] | None = None,
+    cookies_file: Path | None = None,
+) -> tuple[int, dict[str, Any] | None, str]:
     cmd = [
         *_split_ytdlp_cmd(ytdlp),
         "--dump-single-json",
@@ -163,23 +163,36 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
         "--no-warnings",
         "--socket-timeout",
         "20",
-        url,
     ]
+    if impersonate:
+        cmd.extend(["--impersonate", "chrome"])
+    if cookies_file and cookies_file.is_file():
+        cmd.extend(["--cookies", str(cookies_file)])
+    for hk, hv in (headers or {}).items():
+        if hk.lower() != "cookie":
+            cmd.extend(["--add-header", f"{hk}:{hv}"])
+    cmd.append(url)
+
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
     out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
+    err_txt = err.decode("utf-8", errors="replace").strip()
     if proc.returncode != 0:
-        err_txt = err.decode("utf-8", errors="replace").strip()
-        if err_txt:
-            logger.warning("yt-dlp probe avisos: %s", err_txt[:220])
-        return UrlProbeResult(url=url, title="video_url.mp4")
-
+        return proc.returncode or 1, None, err_txt
     try:
-        data = json.loads(out.decode("utf-8", errors="replace"))
+        return 0, json.loads(out.decode("utf-8", errors="replace")), err_txt
     except json.JSONDecodeError:
-        return UrlProbeResult(url=url, title="video_url.mp4")
+        return 1, None, err_txt
 
+
+def _probe_from_ytdlp_json(
+    url: str,
+    data: dict[str, Any],
+    headers: dict[str, str] | None = None,
+    cookies: list[dict[str, Any]] | None = None,
+    rescued_by_playwright: bool = False,
+) -> UrlProbeResult:
     title = str(data.get("title") or "video_url").strip()
     duration = float(data.get("duration") or 0.0)
     is_live = bool(data.get("is_live"))
@@ -217,7 +230,97 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
         extractor_key=extractor_key,
         media_id=media_id,
         qualities=qualities[:6],
+        headers=dict(headers or {}),
+        cookies=list(cookies or []),
+        rescued_by_playwright=rescued_by_playwright,
     )
+
+
+async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
+    """Inspecciona enlace vía extractores, HTTP HEAD, yt-dlp (+curl-cffi) y rescate Playwright Chromium."""
+    host = identify_file_host(url)
+    if host:
+        try:
+            ext_res = await resolve_host_link(url)
+            if ext_res:
+                return UrlProbeResult(
+                    url=ext_res.direct_url,
+                    title=ext_res.filename or host,
+                    is_direct_file=True,
+                    direct_size=ext_res.size_bytes,
+                    filename=ext_res.filename,
+                    extractor_key=host,
+                    headers=ext_res.headers,
+                )
+        except Exception as exc:
+            logger.debug("Extractor %s falló, probando yt-dlp/HEAD (%s)", host, exc)
+
+    is_direct, size_b, fname = await _head_direct_url(url)
+    if is_direct:
+        return UrlProbeResult(
+            url=url,
+            title=fname or "archivo_directo.mp4",
+            is_direct_file=True,
+            direct_size=size_b,
+            filename=fname or "archivo_directo.mp4",
+            extractor_key="http",
+        )
+
+    ytdlp = await asyncio.to_thread(ensure_ytdlp, bin_dir)
+    if ytdlp:
+        rc, data, err_txt = await _run_ytdlp_json_probe(ytdlp, url, impersonate=False)
+        if rc == 0 and data is not None:
+            return _probe_from_ytdlp_json(url, data)
+
+        if err_txt:
+            logger.warning("yt-dlp probe avisos: %s", err_txt[:220])
+
+        # Reintento con impersonación TLS de Chrome vía curl-cffi ante HTTP 403 / Cloudflare
+        if await asyncio.to_thread(ensure_curl_cffi, bin_dir):
+            rc_imp, data_imp, err_imp = await _run_ytdlp_json_probe(ytdlp, url, impersonate=True)
+            if rc_imp == 0 and data_imp is not None:
+                logger.info("Enlace resuelto mediante yt-dlp --impersonate chrome.")
+                return _probe_from_ytdlp_json(url, data_imp)
+            if err_imp and "no such option" not in err_imp.lower():
+                logger.debug("yt-dlp --impersonate avisos: %s", err_imp[:180])
+
+    # Rescate automático con Playwright Chromium (iframes, MIME, cookies, headers)
+    try:
+        sniff = await sniff_web_media(url, bin_dir=bin_dir)
+        if sniff.media_urls:
+            stream_url = sniff.media_urls[0]
+            qualities: list[UrlQualityOption] = []
+            if ".m3u8" in stream_url.lower():
+                m3u8_txt = await _fetch_text_resilient(stream_url, sniff.headers)
+                for v in parse_hls_master_text(m3u8_txt, stream_url)[:6]:
+                    if v.height > 0:
+                        qualities.append(
+                            UrlQualityOption(
+                                format_id=f"bv*[height<={v.height}]+ba/b[height<={v.height}]/best",
+                                height=v.height,
+                                label=v.label,
+                            )
+                        )
+            return UrlProbeResult(
+                url=stream_url,
+                title=sniff.title or "video_url",
+                qualities=qualities,
+                headers=sniff.headers,
+                cookies=sniff.cookies,
+                rescued_by_playwright=True,
+            )
+        if sniff.headers or sniff.cookies:
+            return UrlProbeResult(
+                url=url,
+                title=sniff.title or "video_url.mp4",
+                headers=sniff.headers,
+                cookies=sniff.cookies,
+                rescued_by_playwright=True,
+            )
+    except Exception as exc:
+        logger.debug("Rescate Playwright en probe falló: %s", exc)
+
+    return UrlProbeResult(url=url, title="video_url.mp4")
 
 
 async def probe_channel_live_status(channel_url: str, bin_dir: Path | None = None) -> dict[str, Any]:
@@ -259,58 +362,79 @@ async def probe_channel_live_status(channel_url: str, bin_dir: Path | None = Non
         return {"is_live": False}
 
 
-async def download_from_url(
+async def _stream_direct_http_or_curl(
     url: str,
-    dest_dir: Path,
-    bin_dir: Path,
+    out_path: Path,
+    headers: dict[str, str],
     cancel_event: asyncio.Event,
-    max_height: int | None = None,
-    filename_hint: str = "",
-    headers: dict[str, str] | None = None,
+    expected_size: int = 0,
     on_progress: DownloadProgressCb | None = None,
 ) -> Path:
-    """Descarga archivo directo por HTTP streaming o medio vía yt-dlp."""
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    host = identify_file_host(url)
-    extra_headers = {"User-Agent": _UA, **(headers or {})}
+    done = 0
+    t0 = time.monotonic()
+    last_cb = 0.0
 
-    if host:
-        ext_res = await resolve_host_link(url)
-        if ext_res:
-            url = ext_res.direct_url
-            filename_hint = ext_res.filename or filename_hint
-            extra_headers.update(ext_res.headers)
+    if has_curl_cffi():
+        try:
+            from curl_cffi.requests import AsyncSession
 
-    is_direct, expected_size, head_name = await _head_direct_url(url, extra_headers)
-    if is_direct:
-        safe_name = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in (filename_hint or head_name or "download.mp4")).strip(" .")
-        out_path = dest_dir / (safe_name or "download.mp4")
-        timeout = aiohttp.ClientTimeout(total=None, sock_read=120)
-        done = 0
-        t0 = time.monotonic()
-        last_cb = 0.0
-        async with aiohttp.ClientSession(timeout=timeout, headers=extra_headers) as sess:
-            async with sess.get(url, allow_redirects=True) as resp:
-                if resp.status >= 400:
-                    raise RuntimeError(f"Error HTTP {resp.status} al descargar enlace.")
-                total = int(resp.headers.get("Content-Length") or expected_size or 0)
-                with out_path.open("wb") as fp:
-                    async for chunk in resp.content.iter_chunked(256 * 1024):
-                        if cancel_event.is_set():
-                            raise JobCancelledError("Descarga cancelada por el usuario.")
-                        fp.write(chunk)
-                        done += len(chunk)
-                        now = time.monotonic()
-                        if on_progress and (now - last_cb >= 1.5 or (total > 0 and done >= total)):
-                            last_cb = now
-                            speed = done / max(0.2, now - t0)
-                            await on_progress(done, total, speed)
-        return out_path
+            async with AsyncSession(impersonate="chrome", timeout=180) as sess:
+                async with sess.stream("GET", url, headers=headers, allow_redirects=True) as resp:
+                    if resp.status_code < 400:
+                        total = int(resp.headers.get("content-length") or expected_size or 0)
+                        with out_path.open("wb") as fp:
+                            async for chunk in resp.aiter_content(chunk_size=256 * 1024):
+                                if cancel_event.is_set():
+                                    raise JobCancelledError("Descarga cancelada por el usuario.")
+                                if not chunk:
+                                    continue
+                                fp.write(chunk)
+                                done += len(chunk)
+                                now = time.monotonic()
+                                if on_progress and (now - last_cb >= 1.5 or (total > 0 and done >= total)):
+                                    last_cb = now
+                                    await on_progress(done, total, done / max(0.2, now - t0))
+                        if out_path.is_file() and out_path.stat().st_size > 0:
+                            return out_path
+        except JobCancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("curl_cffi stream fallback a aiohttp (%s)", exc)
 
-    ytdlp = await asyncio.to_thread(ensure_ytdlp, bin_dir)
-    if not ytdlp:
-        raise RuntimeError("yt-dlp no disponible para descargar esta URL.")
+    timeout = aiohttp.ClientTimeout(total=None, sock_read=120)
+    done = 0
+    t0 = time.monotonic()
+    last_cb = 0.0
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
+        async with sess.get(url, allow_redirects=True) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"Error HTTP {resp.status} al descargar enlace.")
+            total = int(resp.headers.get("Content-Length") or expected_size or 0)
+            with out_path.open("wb") as fp:
+                async for chunk in resp.content.iter_chunked(256 * 1024):
+                    if cancel_event.is_set():
+                        raise JobCancelledError("Descarga cancelada por el usuario.")
+                    fp.write(chunk)
+                    done += len(chunk)
+                    now = time.monotonic()
+                    if on_progress and (now - last_cb >= 1.5 or (total > 0 and done >= total)):
+                        last_cb = now
+                        speed = done / max(0.2, now - t0)
+                        await on_progress(done, total, speed)
+    return out_path
 
+
+async def _run_ytdlp_download(
+    ytdlp: str,
+    url: str,
+    dest_dir: Path,
+    cancel_event: asyncio.Event,
+    max_height: int | None,
+    extra_headers: dict[str, str],
+    cookies_file: Path | None = None,
+    impersonate: bool = False,
+    on_progress: DownloadProgressCb | None = None,
+) -> tuple[int, Path | None, str]:
     fmt_arg = (
         f"bv*[height<={max_height}]+ba/b[height<={max_height}]/best"
         if max_height
@@ -325,14 +449,20 @@ async def download_from_url(
         "--no-playlist",
         "-o", out_tpl,
     ]
+    if impersonate:
+        cmd.extend(["--impersonate", "chrome"])
+    if cookies_file and cookies_file.is_file():
+        cmd.extend(["--cookies", str(cookies_file)])
     for hk, hv in extra_headers.items():
-        cmd.extend(["--add-header", f"{hk}:{hv}"])
+        if hk.lower() != "cookie":
+            cmd.extend(["--add-header", f"{hk}:{hv}"])
     cmd.append(url)
 
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
     )
     last_cb = 0.0
+    tail_lines: list[str] = []
     assert proc.stdout is not None
     while True:
         if cancel_event.is_set():
@@ -344,6 +474,10 @@ async def download_from_url(
         if not raw:
             break
         line = raw.decode("utf-8", errors="replace").strip()
+        if line:
+            tail_lines.append(line)
+            if len(tail_lines) > 20:
+                tail_lines.pop(0)
         m = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*([\d.]+)([KMG]i?B)", line, re.IGNORECASE)
         if m and on_progress:
             now = time.monotonic()
@@ -357,12 +491,160 @@ async def download_from_url(
                 await on_progress(int(tot * pct / 100.0), tot, 0.0)
 
     rc = await proc.wait()
-    if rc != 0:
-        raise RuntimeError(f"yt-dlp falló con código {rc}.")
-    files = sorted((p for p in dest_dir.iterdir() if p.is_file()), key=lambda p: p.stat().st_size, reverse=True)
-    if not files:
-        raise RuntimeError("yt-dlp no dejó ningún archivo descargado.")
-    return files[0]
+    if rc == 0:
+        files = sorted(
+            (p for p in dest_dir.iterdir() if p.is_file() and p.name != "cookies.txt"),
+            key=lambda p: p.stat().st_size,
+            reverse=True,
+        )
+        if files and files[0].stat().st_size > 0:
+            return 0, files[0], "\n".join(tail_lines[-5:])
+    return rc or 1, None, "\n".join(tail_lines[-6:])
+
+
+async def _ffmpeg_stream_copy_download(
+    stream_url: str,
+    out_path: Path,
+    headers: dict[str, str],
+    cancel_event: asyncio.Event,
+) -> Path | None:
+    header_lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if v)
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if header_lines:
+        cmd.extend(["-headers", header_lines])
+    cmd.extend(["-i", stream_url, "-c", "copy", "-bsf:a", "aac_adtstoasc", str(out_path)])
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    while proc.returncode is None:
+        if cancel_event.is_set():
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            await proc.wait()
+            raise JobCancelledError("Descarga cancelada por el usuario.")
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.5)
+        except asyncio.TimeoutError:
+            continue
+    if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+        return out_path
+    return None
+
+
+async def download_from_url(
+    url: str,
+    dest_dir: Path,
+    bin_dir: Path,
+    cancel_event: asyncio.Event,
+    max_height: int | None = None,
+    filename_hint: str = "",
+    headers: dict[str, str] | None = None,
+    cookies: list[dict[str, Any]] | None = None,
+    on_progress: DownloadProgressCb | None = None,
+) -> Path:
+    """Descarga archivo directo o vía yt-dlp con rescate automático curl-cffi + Playwright Chromium."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    host = identify_file_host(url)
+    extra_headers = {"User-Agent": _UA, **(headers or {})}
+
+    if host:
+        ext_res = await resolve_host_link(url)
+        if ext_res:
+            url = ext_res.direct_url
+            filename_hint = ext_res.filename or filename_hint
+            extra_headers.update(ext_res.headers)
+
+    safe_name = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in (filename_hint or "download.mp4")).strip(" .") or "download.mp4"
+    cookies_file = write_netscape_cookies(cookies or [], dest_dir / "cookies.txt") if cookies else None
+
+    is_direct, expected_size, head_name = await _head_direct_url(url, extra_headers)
+    if is_direct:
+        final_name = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in (filename_hint or head_name or "download.mp4")).strip(" .") or "download.mp4"
+        return await _stream_direct_http_or_curl(
+            url, dest_dir / final_name, extra_headers, cancel_event, expected_size, on_progress
+        )
+
+    ytdlp = await asyncio.to_thread(ensure_ytdlp, bin_dir)
+    last_err = ""
+    if ytdlp:
+        rc, file_out, err_log = await _run_ytdlp_download(
+            ytdlp,
+            url,
+            dest_dir,
+            cancel_event,
+            max_height,
+            extra_headers,
+            cookies_file=cookies_file,
+            impersonate=False,
+            on_progress=on_progress,
+        )
+        if rc == 0 and file_out is not None:
+            return file_out
+        last_err = err_log
+
+        # Reintento 2: yt-dlp con TLS browser impersonation (curl-cffi) ante HTTP 403
+        if await asyncio.to_thread(ensure_curl_cffi, bin_dir):
+            logger.info("Reintentando descarga yt-dlp con --impersonate chrome para %s...", url[:80])
+            rc_imp, file_imp, err_imp = await _run_ytdlp_download(
+                ytdlp,
+                url,
+                dest_dir,
+                cancel_event,
+                max_height,
+                extra_headers,
+                cookies_file=cookies_file,
+                impersonate=True,
+                on_progress=on_progress,
+            )
+            if rc_imp == 0 and file_imp is not None:
+                return file_imp
+            if err_imp and "no such option" not in err_imp.lower():
+                last_err = err_imp
+
+    # Reintento 3: Rescate obligatorio con Playwright Chromium + Cookies + Headers + FFmpeg fallback
+    logger.info("Activando rescate Playwright Chromium para %s...", url[:80])
+    sniff = await sniff_web_media(url, bin_dir=bin_dir)
+    merged_headers = {**extra_headers, **sniff.headers}
+    rescued_cookies = write_netscape_cookies(sniff.cookies, dest_dir / "cookies.txt") or cookies_file
+
+    candidates = sniff.media_urls or [url]
+    for cand in candidates[:4]:
+        low = cand.lower()
+        if any(ext in low for ext in (".mp4", ".webm")) and ".m3u8" not in low:
+            try:
+                cand_name = safe_name if safe_name.endswith((".mp4", ".webm")) else f"{Path(safe_name).stem}.mp4"
+                return await _stream_direct_http_or_curl(
+                    cand, dest_dir / cand_name, merged_headers, cancel_event, 0, on_progress
+                )
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Descarga directa Playwright falló en %s: %s", cand[:60], exc)
+
+        if ytdlp:
+            rc_pw, file_pw, err_pw = await _run_ytdlp_download(
+                ytdlp,
+                cand,
+                dest_dir,
+                cancel_event,
+                max_height,
+                merged_headers,
+                cookies_file=rescued_cookies,
+                impersonate=has_curl_cffi(),
+                on_progress=on_progress,
+            )
+            if rc_pw == 0 and file_pw is not None:
+                return file_pw
+            last_err = err_pw or last_err
+
+        ff_out = await _ffmpeg_stream_copy_download(
+            cand, dest_dir / f"{Path(safe_name).stem}.mp4", merged_headers, cancel_event
+        )
+        if ff_out is not None:
+            return ff_out
+
+    detail_tail = last_err.splitlines()[-1][:160] if last_err else "sin streams válidos"
+    raise RuntimeError(f"No se pudo descargar tras yt-dlp y Playwright ({detail_tail}).")
 
 
 async def record_livestream(

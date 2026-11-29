@@ -8,6 +8,13 @@ import site
 import sys
 from pathlib import Path
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(line_buffering=True)
+        except Exception:
+            pass
+
 ROOT_DIR = Path(__file__).resolve().parent
 BOT_DIR = ROOT_DIR / "telegram-bot"
 

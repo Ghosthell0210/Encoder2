@@ -1009,16 +1009,17 @@ export default function App() {
                       </li>
                       <li>
                         <span className="font-mono text-slate-100">ensure_playwright_chromium()</span>{' '}
-                        instala <span className="font-mono text-slate-100">playwright</span> con <span className="font-mono text-slate-100">--no-cache-dir</span> en <span className="font-mono text-slate-100">.local</span>, baja{' '}
-                        <span className="font-mono text-slate-100">chromium --only-shell</span> en <span className="font-mono text-slate-100">.playwright/</span> y borra ZIPs temporales.
+                        emite progreso en vivo en consola (<span className="font-mono text-slate-100">line_buffering</span>), instala{' '}
+                        <span className="font-mono text-slate-100">playwright + chromium --only-shell</span> en{' '}
+                        <span className="font-mono text-slate-100">.playwright/</span> con <span className="font-mono text-slate-100">verify_playwright_readiness()</span> y borra ZIPs temporales.
                       </li>
                       <li>
-                        <span className="font-mono text-slate-100">web_sniffer.py</span> ejecuta Chromium pasando <span className="font-mono text-slate-100">env</span> seguro,{' '}
-                        <span className="font-mono text-slate-100">downloads_path</span>,{' '}
-                        <span className="font-mono text-slate-100">--disable-dev-shm-usage</span>,{' '}
-                        <span className="font-mono text-slate-100">--disable-crash-reporter</span>,{' '}
-                        <span className="font-mono text-slate-100">--disk-cache-dir</span> y{' '}
-                        <span className="font-mono text-slate-100">--user-data-dir</span> dentro de <span className="font-mono text-slate-100">/home/container/tmp</span>.
+                        <span className="font-mono text-slate-100">uploader.py</span> +{' '}
+                        <span className="font-mono text-slate-100">web_sniffer.py</span> rescatan enlaces HTTP 403 en cascada:{' '}
+                        <span className="font-mono text-slate-100">yt-dlp</span> →{' '}
+                        <span className="font-mono text-slate-100">curl-cffi --impersonate chrome</span> →{' '}
+                        Chromium headless multi-iframe + cookies Netscape → <span className="font-mono text-slate-100">ffmpeg</span>, con{' '}
+                        <span className="font-mono text-slate-100">safe_code()</span> anti-<span className="font-mono text-slate-100">ENTITY_BOUNDS_INVALID</span>.
                       </li>
                     </ul>
                   </div>

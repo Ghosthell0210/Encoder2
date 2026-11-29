@@ -7,7 +7,8 @@ import contextlib
 import time
 from typing import TYPE_CHECKING, Any
 
-from hydrogram.errors import FloodWait, MessageNotModified
+from hydrogram.enums import ParseMode
+from hydrogram.errors import BadRequest, FloodWait, MessageNotModified
 from hydrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 if TYPE_CHECKING:
@@ -18,6 +19,72 @@ if TYPE_CHECKING:
     from core.web_sniffer import DetectedChapter
 
 DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
+
+
+def safe_code(value: object, max_len: int = 80, fallback: str = "N/D") -> str:
+    """Sanitiza texto dinámico antes de insertarlo dentro de spans Markdown (`...`)."""
+    raw = str(value if value is not None else "")
+    raw = raw.encode("utf-8", "ignore").decode("utf-8", "ignore")
+    cleaned = "".join(ch if (ch >= " " and ch != "`") else ("'" if ch == "`" else " ") for ch in raw)
+    collapsed = " ".join(cleaned.split()).strip()
+    if not collapsed:
+        return fallback
+    return collapsed[:max(1, max_len)]
+
+
+def strip_markdown(text: str) -> str:
+    """Convierte un mensaje Markdown simple en texto plano seguro ante errores de entidad."""
+    return (
+        (text or "")
+        .replace("**", "")
+        .replace("__", "")
+        .replace("```", "")
+        .replace("`", "")
+    )
+
+
+async def safe_send_message(client: Any, chat_id: int, text: str, **kwargs: Any) -> Any:
+    """Envía mensaje con respaldo automático en texto plano ante EntityBoundsInvalid."""
+    try:
+        return await client.send_message(chat_id, text[:4090], **kwargs)
+    except BadRequest as exc:
+        err_name = type(exc).__name__.lower()
+        err_msg = str(exc).upper()
+        if "entity" in err_name or "ENTITY_BOUNDS_INVALID" in err_msg or "PARSE" in err_msg or "TOO_LONG" in err_msg:
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["parse_mode"] = ParseMode.DISABLED
+            return await client.send_message(chat_id, strip_markdown(text)[:4000], **retry_kwargs)
+        raise
+
+
+async def safe_reply_text(message: Any, text: str, **kwargs: Any) -> Any:
+    """Responde a un mensaje con respaldo automático en texto plano ante EntityBoundsInvalid."""
+    try:
+        return await message.reply_text(text[:4090], **kwargs)
+    except BadRequest as exc:
+        err_name = type(exc).__name__.lower()
+        err_msg = str(exc).upper()
+        if "entity" in err_name or "ENTITY_BOUNDS_INVALID" in err_msg or "PARSE" in err_msg or "TOO_LONG" in err_msg:
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["parse_mode"] = ParseMode.DISABLED
+            return await message.reply_text(strip_markdown(text)[:4000], **retry_kwargs)
+        raise
+
+
+async def safe_edit_text(message: Any, text: str, **kwargs: Any) -> Any:
+    """Edita un mensaje ignorando MessageNotModified y cayendo a texto plano ante EntityBoundsInvalid."""
+    try:
+        return await message.edit_text(text[:4090], **kwargs)
+    except MessageNotModified:
+        return None
+    except BadRequest as exc:
+        err_name = type(exc).__name__.lower()
+        err_msg = str(exc).upper()
+        if "entity" in err_name or "ENTITY_BOUNDS_INVALID" in err_msg or "PARSE" in err_msg or "TOO_LONG" in err_msg:
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["parse_mode"] = ParseMode.DISABLED
+            return await message.edit_text(strip_markdown(text)[:4000], **retry_kwargs)
+        raise
 
 
 def human_size(num_bytes: float | int) -> str:
@@ -73,14 +140,12 @@ class ProgressUpdater:
             if text == self._last_text and not force:
                 return
             try:
-                await self.message.edit_text(
+                await safe_edit_text(
+                    self.message,
                     text,
                     reply_markup=reply_markup,
                     disable_web_page_preview=True,
                 )
-                self._last_edit_at = time.monotonic()
-                self._last_text = text
-            except MessageNotModified:
                 self._last_edit_at = time.monotonic()
                 self._last_text = text
             except FloodWait as fw:

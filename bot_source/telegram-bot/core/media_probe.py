@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from core.ui_helpers import DIVIDER, human_duration, human_size
+from core.ui_helpers import DIVIDER, human_duration, human_size, safe_code
 
 
 @dataclass(slots=True)
@@ -119,22 +119,29 @@ async def probe_media(file_path: Path) -> MediaInfo:
 
 
 def format_mediainfo_report(info: MediaInfo, filename: str | None = None) -> str:
-    name = filename or info.path.name
+    name = safe_code(filename or info.path.name, 60, fallback="media")
     res = f"{info.width}×{info.height}" if info.width and info.height else "Desconocida"
     hdr_lbl = "Sí (HDR10/HLG)" if info.is_hdr else "No (SDR)"
     audio_lbl = (
-        f"{info.audio_codec.upper()} · {info.audio_channels}ch · {info.audio_sample_rate} Hz"
+        f"{safe_code(info.audio_codec.upper(), 16)} · {info.audio_channels}ch · {info.audio_sample_rate} Hz"
         if info.has_audio
         else "Sin pista de audio"
     )
-    subs_lbl = ", ".join(info.subtitle_langs) if info.subtitle_langs else ("Sí" if info.has_subtitles else "Ninguno")
+    subs_lbl = (
+        safe_code(", ".join(info.subtitle_langs), 48)
+        if info.subtitle_langs
+        else ("Sí" if info.has_subtitles else "Ninguno")
+    )
+    fmt_lbl = safe_code(info.format_name or "N/A", 32)
+    vcodec_lbl = safe_code(info.video_codec.upper() or "N/A", 16)
+    pix_lbl = safe_code(info.pix_fmt or "N/A", 24)
     return (
-        f"📋 **MediaInfo · `{name[:60]}`**\n"
+        f"📋 **MediaInfo · `{name}`**\n"
         f"`{DIVIDER}`\n"
         f"├ **Tamaño:** `{human_size(info.file_size)}` · **Duración:** `{human_duration(info.duration)}`\n"
-        f"├ **Contenedor:** `{info.format_name or 'N/A'}` · **Bitrate:** `{info.bitrate_kbps} kbps`\n"
-        f"├ **Video:** `{info.video_codec.upper() or 'N/A'}` · `{res}` · `{info.fps:.2f} fps`\n"
-        f"├ **Color:** `{info.pix_fmt or 'N/A'}` · **HDR:** `{hdr_lbl}`\n"
+        f"├ **Contenedor:** `{fmt_lbl}` · **Bitrate:** `{info.bitrate_kbps} kbps`\n"
+        f"├ **Video:** `{vcodec_lbl}` · `{res}` · `{info.fps:.2f} fps`\n"
+        f"├ **Color:** `{pix_lbl}` · **HDR:** `{hdr_lbl}`\n"
         f"├ **Audio:** `{audio_lbl}`\n"
         f"└ **Subtítulos:** `{subs_lbl}`"
     )

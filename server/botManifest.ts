@@ -19,6 +19,7 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Raíz',
     description: 'Lanzador raíz Pelican/Pterodactyl que redirige TMPDIR/XDG/.playwright y registra .local.',
     fixesApplied: [
+      'Configura stdout/stderr con line_buffering=True para ver logs de Playwright y descargas en vivo en Pelican.',
       'Redirige TMPDIR, XDG_CACHE_HOME, XDG_CONFIG_HOME, XDG_DATA_HOME y PLAYWRIGHT_BROWSERS_PATH al disco real antes de cargar módulos.',
       'Registra .local/lib/pythonX.Y/site-packages en sys.path mediante site.addsitedir().',
     ],
@@ -101,8 +102,9 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Despliegue',
     description: 'Punto de entrada principal del bot Hydrogram, comandos nativos y ciclo asyncio.',
     fixesApplied: [
+      'Activa line_buffering=True y muestra al arranque rutas reales de TMPDIR y PLAYWRIGHT_BROWSERS_PATH.',
       'Guarda temprana de TMPDIR/XDG_CONFIG_HOME/XDG_DATA_HOME/PLAYWRIGHT_BROWSERS_PATH y registro de .local site-packages.',
-      'Lanza bootstrap en segundo plano de libtorrent y Playwright + Chromium fuera de /tmp.',
+      'Lanza bootstrap visible en consola de curl-cffi, libtorrent y Playwright + Chromium fuera de /tmp con verify_playwright_readiness().',
     ],
   },
   {
@@ -138,7 +140,9 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     path: 'telegram-bot/core/console_commands.py',
     category: 'Core',
     description: 'Consola interactiva stdin para Pelican (login, status, logs, errors, update).',
-    fixesApplied: [],
+    fixesApplied: [
+      'El comando status en consola muestra ruta real del binario Chromium y verifica si está fuera de /tmp.',
+    ],
   },
   {
     id: 'core-database',
@@ -160,8 +164,9 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Core',
     description: 'Auto-instalación rootless de ffmpeg, yt-dlp, 7zz, curl-cffi, libtorrent y Playwright.',
     fixesApplied: [
-      'build_disk_safe_env() redirige TMPDIR, XDG_* y PLAYWRIGHT_BROWSERS_PATH al disco real.',
-      'ensure_playwright_chromium() instala playwright y chromium --only-shell con --no-cache-dir, registra .local y limpia ZIPs.',
+      'build_disk_safe_env() redirige TMPDIR, XDG_* y PLAYWRIGHT_BROWSERS_PATH al disco real con PLAYWRIGHT_SKIP_BROWSER_GC=1.',
+      '_run_streamed_cmd() muestra progreso en tiempo real en consola durante pip y descarga de Chromium.',
+      'verify_playwright_readiness() y ensure_playwright_chromium() validan la ruta física del binario Chromium fuera de /tmp.',
     ],
   },
   {
@@ -199,7 +204,9 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     path: 'telegram-bot/core/live_monitor.py',
     category: 'Core',
     description: 'Monitor en segundo plano de canales en vivo (/canales) con anti-duplicados.',
-    fixesApplied: [],
+    fixesApplied: [
+      'Usa safe_code() y safe_send_message() en alertas automáticas de directos para evitar EntityBoundsInvalid.',
+    ],
   },
   {
     id: 'core-logger-setup',
@@ -213,7 +220,9 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     path: 'telegram-bot/core/media_probe.py',
     category: 'Core',
     description: 'Inspección técnica ffprobe JSON y formateador de ficha MediaInfo.',
-    fixesApplied: [],
+    fixesApplied: [
+      'Sanitiza nombres de archivo y metadatos en format_mediainfo_report() con safe_code().',
+    ],
   },
   {
     id: 'core-media-tools',
@@ -227,7 +236,10 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     path: 'telegram-bot/core/module_auditor.py',
     category: 'Core',
     description: 'Auditor de salud (/audit) de sintaxis, SQLite, codecs, sniffer, cola y handlers.',
-    fixesApplied: [],
+    fixesApplied: [
+      'chk_sniffer() verifica la ruta física del binario Chromium fuera de /tmp mediante verify_playwright_readiness().',
+      'format_audit_report() sanitiza nombres y detalles con safe_code().',
+    ],
   },
   {
     id: 'core-queue-manager',
@@ -235,8 +247,9 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Core',
     description: 'Cola FIFO concurrente, pipeline completo, métricas de recursos y entregas >2 GB.',
     fixesApplied: [
-      'Definido target_label dentro de _deliver_raw_stream_parts (corrige NameError en runtime).',
-      'Eliminada definición duplicada de _sanitize_summary_for_user.',
+      'Propaga download_cookies hacia download_from_url() para enlaces rescatados con Playwright.',
+      'Protege envíos, captions de video/documento y reportes de error con safe_code(), safe_send_message() y respaldo ParseMode.DISABLED.',
+      'Definido target_label dentro de _deliver_raw_stream_parts y eliminada definición duplicada de _sanitize_summary_for_user.',
     ],
   },
   {
@@ -251,7 +264,9 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     path: 'telegram-bot/core/self_healer.py',
     category: 'Core',
     description: 'Supervisor interno de auto-reparación con recuperación tras caídas y loop handler.',
-    fixesApplied: [],
+    fixesApplied: [
+      'Usa safe_send_message() y safe_code() en _notify_owner() para evitar caídas por ENTITY_BOUNDS_INVALID.',
+    ],
   },
   {
     id: 'core-torrent-downloader',
@@ -264,15 +279,19 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     id: 'core-ui-helpers',
     path: 'telegram-bot/core/ui_helpers.py',
     category: 'Core',
-    description: 'ProgressUpdater anti-FloodWait, barras de progreso y teclados inline Hydrogram.',
-    fixesApplied: [],
+    description: 'ProgressUpdater anti-FloodWait, sanitización Markdown y teclados inline Hydrogram.',
+    fixesApplied: [
+      'Añadidos safe_code(), strip_markdown(), safe_send_message(), safe_reply_text() y safe_edit_text() con respaldo ParseMode.DISABLED.',
+      'ProgressUpdater.update() usa safe_edit_text() para evitar Telegram [400 ENTITY_BOUNDS_INVALID].',
+    ],
   },
   {
     id: 'core-uploader',
     path: 'telegram-bot/core/uploader.py',
     category: 'Core',
-    description: 'Sondeo URL, descargas yt-dlp/HTTP, DVR en vivo y subidas GoFile/Buzzheavier/HTTP.',
+    description: 'Sondeo URL, descargas yt-dlp/HTTP, rescate anti-403, DVR en vivo y subidas >2GB.',
     fixesApplied: [
+      'Pipeline multi-etapa anti-403 (yt-dlp -> curl-cffi --impersonate chrome -> Playwright Chromium + cookies.txt -> ffmpeg stream copy).',
       'Añadido _estimate_stream_bytes() con tope por resolución y monotonicidad HLS (evita 720p > 1080p).',
     ],
   },
@@ -287,9 +306,10 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     id: 'core-web-sniffer',
     path: 'telegram-bot/core/web_sniffer.py',
     category: 'Core',
-    description: 'Sniffer Playwright Chromium para extraer streams HLS/MP4 y detectar capítulos.',
+    description: 'Sniffer Playwright Chromium para extraer streams HLS/MP4, cookies y capítulos.',
     fixesApplied: [
-      'Sincroniza TMPDIR/XDG_* y registra .local site-packages antes de importar playwright.',
+      'Inspecciona iframes, respuestas MIME y JSON/JS embeds con stealth anti-detección y exporta cookies Netscape.',
+      'Prioriza m3u8 > mpd > mp4/webm con verify_playwright_readiness() antes de lanzar.',
       'Lanza Chromium con env seguro, downloads_path, --user-data-dir, --disk-cache-dir y --disable-crash-reporter en disco.',
     ],
   },
@@ -307,6 +327,7 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     description: 'Comandos de administrador (/admin, /live, /usage, /audit, /update, /login).',
     fixesApplied: [
       'Botón integrado adm:pw_install para instalar Playwright Chromium fuera de /tmp desde Telegram.',
+      'Protege /logs, /audit, /update, /usage, /live y /login con safe_reply_text(), safe_edit_text() y safe_code().',
     ],
   },
   {
@@ -315,6 +336,8 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Handlers',
     description: 'Comandos y flujos interactivos de usuario (videos, enlaces, torrents, /ls, /canales).',
     fixesApplied: [
+      'Propaga cookies y headers de Playwright hacia pending_urls y CompressionJob sin doble sondeo innecesario.',
+      'Protege respuestas y ediciones con títulos/errores dinámicos mediante safe_code(), safe_reply_text() y safe_edit_text().',
       'Excluido "audit" en el filtro de on_text_message para evitar colisiones con /audit.',
     ],
   },

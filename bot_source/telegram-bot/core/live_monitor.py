@@ -14,7 +14,7 @@ from config import BotConfig
 from core.database import Database, WatchedChannelRecord, make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.queue_manager import ActionKind, CompressionJob, QueueManager
-from core.ui_helpers import DIVIDER, build_live_recording_keyboard
+from core.ui_helpers import DIVIDER, build_live_recording_keyboard, safe_code, safe_send_message
 from core.uploader import probe_channel_live_status
 
 logger = logging.getLogger(__name__)
@@ -155,10 +155,15 @@ class LiveChannelMonitor:
             channel_name=ch_name,
         )
 
+        safe_ch_short = safe_code(ch_name, 32, fallback="Canal")
+        safe_ch_lbl = safe_code(ch_name, 48, fallback="Canal")
+        safe_title_lbl = safe_code(title, 60, fallback="Directo en vivo")
+        safe_live_id = safe_code(live_id or "activo", 32)
+
         if already_same_id or already_history is not None or already_active:
             return (
                 False,
-                f"Directo de `{ch_name[:32]}` ya fue grabado o está en cola (`{live_id or 'activo'}`).",
+                f"Directo de `{safe_ch_short}` ya fue grabado o está en cola (`{safe_live_id}`).",
             )
 
         opts = await self._load_user_opts(ch.user_id)
@@ -169,12 +174,13 @@ class LiveChannelMonitor:
         res_label = f"{ch.max_height}p" if ch.max_height else "Mejor calidad"
         job_id = secrets.token_hex(4)
 
-        status_msg = await self.client.send_message(
+        status_msg = await safe_send_message(
+            self.client,
             ch.chat_id,
             f"🔴 **Directo Detectado Automáticamente**\n"
             f"`{DIVIDER}`\n"
-            f"├ **Canal:** `{ch_name[:48]}`\n"
-            f"├ **Título:** `{title[:60]}`\n"
+            f"├ **Canal:** `{safe_ch_lbl}`\n"
+            f"├ **Título:** `{safe_title_lbl}`\n"
             f"├ **Calidad:** `{res_label}` · **Al terminar:** `{post_label}`\n"
             f"└ **Trabajo:** `{job_id}` · Iniciando captura DVR...",
             reply_markup=build_live_recording_keyboard(job_id),
@@ -206,4 +212,4 @@ class LiveChannelMonitor:
             pos,
             dedup_key,
         )
-        return True, f"🔴 Directo detectado en `{ch_name[:32]}` · Grabación `{job_id}` (#{pos})."
+        return True, f"🔴 Directo detectado en `{safe_ch_short}` · Grabación `{job_id}` (#{pos})."

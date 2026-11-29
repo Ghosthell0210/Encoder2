@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from core.database import Database
+from core.ffmpeg_bootstrap import verify_playwright_readiness
 from core.git_updater import pull_from_github, restart_process
 from core.logger_setup import read_last_log_lines
 from core.queue_manager import QueueManager
@@ -112,10 +113,14 @@ async def console_command_loop(
 
         elif cmd == "status":
             active, pending = queue_mgr.get_queue_snapshot()
+            pkg_ok, exe_path, pw_root, outside_tmp = verify_playwright_readiness()
             _print_console(
                 f"[ESTADO] Cuenta Telegram: {user_session.status_label()} | "
                 f"Cola: {len(active)}/{queue_mgr.concurrency_limit} activos, {len(pending)} en espera | "
-                f"Hilos/trabajo: {queue_mgr.threads_per_job()}"
+                f"Hilos/trabajo: {queue_mgr.threads_per_job()}\n"
+                f"[ESTADO] Playwright: {'OK' if pkg_ok else 'Falta'} | "
+                f"Chromium: {exe_path or 'No encontrado'} | "
+                f"Ruta: {pw_root} (fuera de /tmp: {'Sí' if outside_tmp else 'No'})"
             )
 
         elif cmd == "logs":
