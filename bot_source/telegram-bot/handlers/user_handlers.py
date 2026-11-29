@@ -32,6 +32,7 @@ from core.series_extractor import SeriesCatalog, extract_series_catalog, is_like
 from core.torrent_downloader import is_magnet_link, is_torrent_url
 from core.ui_helpers import (
     DIVIDER,
+    SERIES_RESOLUTION_CYCLE,
     build_channels_keyboard,
     build_compress_options_keyboard,
     build_ls_keyboard,
@@ -40,6 +41,7 @@ from core.ui_helpers import (
     build_series_seasons_keyboard,
     build_sniffer_chapters_keyboard,
     build_url_quality_keyboard,
+    format_series_res_label,
     human_duration,
     human_size,
     safe_code,
@@ -611,27 +613,36 @@ def register_user_handlers(
         ) -> None:
             assert message.from_user is not None
             s_job_id = secrets.token_hex(4)
-            pending_series[s_job_id] = {
+            ctx_series: dict[str, Any] = {
                 "user_id": message.from_user.id,
                 "user_label": _user_label(message),
                 "chat_id": message.chat.id,
                 "options": opts,
                 "catalog": catalog,
+                "max_height": 0,
+                "action_kind": "leech",
             }
+            pending_series[s_job_id] = ctx_series
             season_summary = ", ".join(
                 f"T{s.season_number} ({len(s.episodes)})" for s in catalog.seasons[:8]
             )
             if len(catalog.seasons) > 8:
                 season_summary += f" (+{len(catalog.seasons) - 8} más)"
+            res_lbl = format_series_res_label(0)
             await safe_edit_text(
                 wait_msg,
                 f"📺 **Serie Detectada**\n"
                 f"`{DIVIDER}`\n"
                 f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
                 f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
-                f"├ **Capítulos:** `{catalog.total_episodes}`\n"
-                f"└ **Elige una temporada para explorar o bajar completa (Leech):**",
-                reply_markup=build_series_seasons_keyboard(s_job_id, catalog),
+                f"├ **Capítulos:** `{catalog.total_episodes}` · **Resolución:** `{res_lbl}`\n"
+                f"└ **Ajusta resolución/modo o elige una temporada:**",
+                reply_markup=build_series_seasons_keyboard(
+                    s_job_id,
+                    catalog,
+                    max_height=0,
+                    action_kind="leech",
+                ),
                 disable_web_page_preview=True,
             )
 
@@ -964,6 +975,58 @@ def register_user_handlers(
             return
         catalog: SeriesCatalog = ctx["catalog"]
 
+        cur_height = int(ctx.get("max_height") or 0)
+        cur_action: ActionKind = "compress" if ctx.get("action_kind") == "compress" else "leech"
+
+        async def _render_series_home() -> None:
+            season_summary = ", ".join(
+                f"T{s.season_number} ({len(s.episodes)})" for s in catalog.seasons[:8]
+            )
+            if len(catalog.seasons) > 8:
+                season_summary += f" (+{len(catalog.seasons) - 8} más)"
+            res_lbl = format_series_res_label(cur_height)
+            await safe_edit_text(
+                query.message,
+                f"📺 **Serie Detectada**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
+                f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
+                f"├ **Capítulos:** `{catalog.total_episodes}` · **Resolución:** `{res_lbl}`\n"
+                f"└ **Ajusta resolución/modo o elige una temporada:**",
+                reply_markup=build_series_seasons_keyboard(
+                    job_id,
+                    catalog,
+                    max_height=cur_height,
+                    action_kind=cur_action,
+                ),
+                disable_web_page_preview=True,
+            )
+
+        async def _render_season_view(season_num: int, page: int = 0) -> bool:
+            season = next((s for s in catalog.seasons if s.season_number == season_num), None)
+            if not season:
+                await query.answer("Temporada no encontrada.", show_alert=True)
+                return False
+            res_lbl = format_series_res_label(cur_height)
+            mode_lbl = "Comprimir" if cur_action == "compress" else "Leech (Sin recodificar)"
+            await safe_edit_text(
+                query.message,
+                f"📂 **{safe_code(catalog.series_title, 48, fallback='Serie')} · Temporada {season.season_number}**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Capítulos disponibles:** `{len(season.episodes)}`\n"
+                f"├ **Resolución:** `{res_lbl}` · **Modo:** `{mode_lbl}`\n"
+                f"└ **Formato:** `{safe_code(season.episodes[0].formatted_filename('mp4'), 54)}`",
+                reply_markup=build_series_episodes_keyboard(
+                    job_id,
+                    season,
+                    page=page,
+                    max_height=cur_height,
+                    action_kind=cur_action,
+                ),
+                disable_web_page_preview=True,
+            )
+            return True
+
         if action == "noop":
             await query.answer()
             return
@@ -975,44 +1038,46 @@ def register_user_handlers(
             return
 
         if action == "back":
-            season_summary = ", ".join(
-                f"T{s.season_number} ({len(s.episodes)})" for s in catalog.seasons[:8]
-            )
-            if len(catalog.seasons) > 8:
-                season_summary += f" (+{len(catalog.seasons) - 8} más)"
-            await safe_edit_text(
-                query.message,
-                f"📺 **Serie Detectada**\n"
-                f"`{DIVIDER}`\n"
-                f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
-                f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
-                f"├ **Capítulos:** `{catalog.total_episodes}`\n"
-                f"└ **Elige una temporada para explorar o bajar completa (Leech):**",
-                reply_markup=build_series_seasons_keyboard(job_id, catalog),
-                disable_web_page_preview=True,
-            )
+            await _render_series_home()
             await query.answer()
+            return
+
+        if action == "res":
+            idx = SERIES_RESOLUTION_CYCLE.index(cur_height) if cur_height in SERIES_RESOLUTION_CYCLE else 0
+            cur_height = SERIES_RESOLUTION_CYCLE[(idx + 1) % len(SERIES_RESOLUTION_CYCLE)]
+            ctx["max_height"] = cur_height
+            if len(parts) > 3 and parts[3].isdigit():
+                s_num = int(parts[3])
+                pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+                if not await _render_season_view(s_num, pg):
+                    return
+            else:
+                await _render_series_home()
+            await query.answer(f"Resolución: {format_series_res_label(cur_height)}")
+            return
+
+        if action == "act":
+            cur_action = "compress" if cur_action == "leech" else "leech"
+            ctx["action_kind"] = cur_action
+            if len(parts) > 3 and parts[3].isdigit():
+                s_num = int(parts[3])
+                pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+                if not await _render_season_view(s_num, pg):
+                    return
+            else:
+                await _render_series_home()
+            await query.answer(f"Modo: {'Comprimir' if cur_action == 'compress' else 'Leech'}")
             return
 
         if action in {"s", "p"} and len(parts) > 3 and parts[3].isdigit():
             season_num = int(parts[3])
             page = int(parts[4]) if action == "p" and len(parts) > 4 and parts[4].isdigit() else 0
-            season = next((s for s in catalog.seasons if s.season_number == season_num), None)
-            if not season:
-                await query.answer("Temporada no encontrada.", show_alert=True)
-                return
-            await safe_edit_text(
-                query.message,
-                f"📂 **{safe_code(catalog.series_title, 48, fallback='Serie')} · Temporada {season.season_number}**\n"
-                f"`{DIVIDER}`\n"
-                f"• **Capítulos disponibles:** `{len(season.episodes)}`\n"
-                f"• **Formato de archivo:** `{safe_code(season.episodes[0].formatted_filename('mp4'), 54)}`\n"
-                "Toca un capítulo o descarga la temporada completa sin recodificar:",
-                reply_markup=build_series_episodes_keyboard(job_id, season, page=page),
-                disable_web_page_preview=True,
-            )
-            await query.answer()
+            if await _render_season_view(season_num, page):
+                await query.answer()
             return
+
+        max_h_arg = cur_height if cur_height > 0 else None
+        res_tag = f" · `{cur_height}p`" if max_h_arg else ""
 
         if action == "all" and len(parts) > 3 and parts[3].isdigit():
             season_num = int(parts[3])
@@ -1036,26 +1101,28 @@ def register_user_handlers(
                         preserve_filename=True,
                         options=ctx["options"],
                         source_url=ep.url,
+                        download_max_height=max_h_arg,
                         download_headers=dict(catalog.headers),
                         download_cookies=list(catalog.cookies),
-                        action_kind="leech",
+                        action_kind=cur_action,
                         dedup_key=make_canonical_item_key(ep.url),
                     )
                 )
                 queued_positions.append(pos)
             first_name = season.episodes[0].formatted_filename("mp4")
             last_name = season.episodes[-1].formatted_filename("mp4")
+            mode_lbl = "Comprimir" if cur_action == "compress" else "Leech"
             await safe_edit_text(
                 query.message,
-                f"📥 **Temporada {season.season_number} Encolada (Leech)**\n"
+                f"📥 **Temporada {season.season_number} Encolada ({mode_lbl})**\n"
                 f"`{DIVIDER}`\n"
                 f"├ **Serie:** `{safe_code(catalog.series_title, 48, fallback='Serie')}`\n"
-                f"├ **Capítulos en cola:** `{len(queued_positions)}`\n"
+                f"├ **Capítulos en cola:** `{len(queued_positions)}`{res_tag}\n"
                 f"├ **Desde:** `{safe_code(first_name, 52)}`\n"
                 f"└ **Hasta:** `{safe_code(last_name, 52)}`\n\n"
                 "⏳ Iré publicando el progreso conforme inicie cada capítulo.",
             )
-            await query.answer(f"Encolados {len(queued_positions)} capítulos (Leech).")
+            await query.answer(f"Encolados {len(queued_positions)} capítulos ({mode_lbl}).")
             return
 
         if action == "ep" and len(parts) > 4 and parts[3].isdigit() and parts[4].isdigit():
@@ -1068,6 +1135,7 @@ def register_user_handlers(
             ep = season.episodes[abs_idx]
             sub_id = secrets.token_hex(4)
             target_name = ep.formatted_filename("mp4")
+            mode_lbl = "Comprimir" if cur_action == "compress" else "Leech"
             st_msg = await safe_reply_text(
                 query.message,
                 f"⏳ **Encolando** `{safe_code(target_name, 52)}` (`{sub_id}`)...",
@@ -1083,17 +1151,18 @@ def register_user_handlers(
                     preserve_filename=True,
                     options=ctx["options"],
                     source_url=ep.url,
+                    download_max_height=max_h_arg,
                     download_headers=dict(catalog.headers),
                     download_cookies=list(catalog.cookies),
-                    action_kind="leech",
+                    action_kind=cur_action,
                     dedup_key=make_canonical_item_key(ep.url),
                 )
             )
             await safe_edit_text(
                 st_msg,
-                f"📥 **Encolado (`#{pos}`)** · `{safe_code(target_name, 52)}` (Leech)",
+                f"📥 **Encolado (`#{pos}`)** · `{safe_code(target_name, 52)}` ({mode_lbl}{res_tag})",
             )
-            await query.answer(f"Cap {ep.episode_label} añadido a la cola.")
+            await query.answer(f"Cap {ep.episode_label} añadido ({mode_lbl}).")
             return
 
         if action in {"cur_raw", "cur_comp"}:
@@ -1116,6 +1185,7 @@ def register_user_handlers(
                     preserve_filename=True,
                     options=ctx["options"],
                     source_url=cur_ep.url,
+                    download_max_height=max_h_arg,
                     download_headers=dict(catalog.headers),
                     download_cookies=list(catalog.cookies),
                     action_kind=akind,
@@ -1125,7 +1195,7 @@ def register_user_handlers(
             mode_lbl = "Comprimir" if akind == "compress" else "Leech"
             await safe_edit_text(
                 query.message,
-                f"⏳ **Encolado (`#{pos}`)** · `{safe_code(target_name, 52)}` ({mode_lbl})",
+                f"⏳ **Encolado (`#{pos}`)** · `{safe_code(target_name, 52)}` ({mode_lbl}{res_tag})",
             )
             await query.answer("Capítulo añadido a la cola.")
 

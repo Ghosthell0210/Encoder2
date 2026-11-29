@@ -115,7 +115,37 @@ _GENERIC_HEADINGS = {
     "servidores",
     "reproductor",
     "player",
+    "pagina no encontrada",
+    "página no encontrada",
+    "page not found",
+    "not found",
+    "error 404",
+    "404",
+    "nothing found",
+    "no encontrado",
+    "no encontrada",
+    "no se encontro",
+    "no se encontró",
+    "error",
+    "just a moment",
+    "attention required",
+    "access denied",
+    "cloudflare",
 }
+
+_ERROR_PAGE_MARKERS = (
+    "página no encontrada",
+    "pagina no encontrada",
+    "page not found",
+    "error 404",
+    "nothing found",
+    "no se encontró",
+    "no se encontro",
+    "access denied",
+    "403 forbidden",
+    "just a moment",
+    "attention required",
+)
 
 _STOP_SLUGS = {
     "",
@@ -218,7 +248,27 @@ def _slug_to_title(slug: str) -> str:
     return " ".join(out)
 
 
+def _is_error_page_title(txt: str) -> bool:
+    low = " ".join((txt or "").lower().split())
+    if not low:
+        return False
+    if re.fullmatch(r"(?:error\s*)?(?:403|404|500|502|503)", low):
+        return True
+    return any(m in low for m in _ERROR_PAGE_MARKERS)
+
+
+def _is_error_page_html(html_text: str, page_title: str = "") -> bool:
+    if _is_error_page_title(page_title):
+        return True
+    head_snip = (html_text or "")[:6000].lower()
+    if any(m in head_snip for m in ("<title>página no encontrada", "<title>pagina no encontrada", "<title>page not found", "<title>404", "error404", "error-404")):
+        return True
+    return False
+
+
 def _is_generic_heading(txt: str) -> bool:
+    if _is_error_page_title(txt):
+        return True
     low = re.sub(r"[^a-z0-9áéíóúñü\s]", " ", (txt or "").lower()).strip()
     low = " ".join(low.split())
     if not low or len(low) < 2:
@@ -249,7 +299,7 @@ def _clean_series_display_title(
         flags=re.IGNORECASE,
     ).strip(" -|:")
     txt = re.sub(r"\s+\d{1,2}$", "", txt).strip()
-    if txt and len(txt) >= 2 and not _is_generic_heading(txt):
+    if txt and len(txt) >= 2 and not _is_generic_heading(txt) and not _is_error_page_title(txt):
         return txt[:80]
     if fallback_slug:
         return _slug_to_title(fallback_slug)[:80]
@@ -481,6 +531,9 @@ async def _fetch_page_html(
     # Respaldo Playwright Chromium (Cloudflare / JS dinámico)
     try:
         sniff = await sniff_web_media(url, bin_dir=bin_dir, timeout_sec=28.0)
+        if _is_error_page_html(sniff.page_html, sniff.title):
+            logger.debug("Descartando HTML de error/404 recibido para %s (%s)", url[:60], sniff.title[:40])
+            return "", sniff.headers or hdrs, sniff.cookies
         return sniff.page_html, sniff.headers or hdrs, sniff.cookies
     except Exception as exc:
         logger.debug("Playwright fetch series falló en %s: %s", url[:60], exc)
@@ -521,12 +574,13 @@ def _pick_best_series_title(
         if not raw_cand or not raw_cand.strip():
             continue
         cleaned = _clean_series_display_title(raw_cand, fallback_slug="", allow_empty=True)
-        if not cleaned or _is_generic_heading(cleaned):
+        if not cleaned or _is_generic_heading(cleaned) or _is_error_page_title(cleaned):
             continue
         low_clean = cleaned.lower()
-        score = 1
-        if any(tok in low_clean for tok in slug_tokens):
-            score += 10
+        has_slug_match = bool(slug_tokens and any(tok in low_clean for tok in slug_tokens))
+        if slug_tokens and not has_slug_match:
+            continue
+        score = 10 if has_slug_match else 1
         if idx < len(parser.h1_list):
             score += 2
         if score > best_score:
@@ -535,7 +589,7 @@ def _pick_best_series_title(
 
     if best_title:
         return best_title
-    if base_series_title and not _is_generic_heading(base_series_title):
+    if base_series_title and not _is_generic_heading(base_series_title) and not _is_error_page_title(base_series_title):
         return base_series_title
     return _slug_to_title(base_series_slug) or "Serie"
 
@@ -743,7 +797,7 @@ async def extract_series_catalog(
                 series_url = cand_parent
                 headers = headers or p_hdrs
                 cookies = cookies or p_cookies
-                if p_title and not _is_generic_heading(p_title):
+                if p_title and not _is_generic_heading(p_title) and not _is_error_page_title(p_title):
                     disp_title = p_title
                 for ep in p_eps:
                     if all(e.url.rstrip("/") != ep.url.rstrip("/") for e in direct_eps):

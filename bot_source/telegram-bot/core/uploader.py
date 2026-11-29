@@ -502,6 +502,33 @@ async def _run_ytdlp_download(
     return rc or 1, None, "\n".join(tail_lines[-6:])
 
 
+async def _resolve_hls_variant_for_height(
+    stream_url: str,
+    headers: dict[str, str],
+    max_height: int | None,
+) -> str:
+    """Selecciona la variante HLS nativa <= max_height o la mejor nativa disponible sin recodificar."""
+    if not max_height or max_height <= 0 or ".m3u8" not in stream_url.lower():
+        return stream_url
+    try:
+        m3u8_txt = await _fetch_text_resilient(stream_url, headers)
+        variants = parse_hls_master_text(m3u8_txt, stream_url)
+        with_height = [v for v in variants if v.height > 0]
+        if not with_height:
+            return stream_url
+        fitting = [v for v in with_height if v.height <= max_height]
+        if fitting:
+            chosen = max(fitting, key=lambda v: (v.height, v.bandwidth))
+            logger.info("Variante HLS seleccionada (%dp para tope %dp): %s", chosen.height, max_height, chosen.url[:80])
+            return chosen.url
+        best_native = max(with_height, key=lambda v: (v.height, v.bandwidth))
+        logger.info("Sin variante <=%dp en HLS; usando mejor nativa (%dp) sin recodificar.", max_height, best_native.height)
+        return best_native.url
+    except Exception as exc:
+        logger.debug("No se pudo seleccionar variante HLS para %dp: %s", max_height, exc)
+        return stream_url
+
+
 async def _ffmpeg_stream_copy_download(
     stream_url: str,
     out_path: Path,
@@ -660,8 +687,9 @@ async def download_from_url(
                     last_err = err_pw2
 
         if allow_ffmpeg_any or any(ext in low for ext in (".m3u8", ".mpd", ".mp4", ".webm", "master.txt", "playlist")):
+            resolved_stream = await _resolve_hls_variant_for_height(cand, cand_headers, max_height)
             ff_out = await _ffmpeg_stream_copy_download(
-                cand, dest_dir / f"{Path(safe_name).stem}.mp4", cand_headers, cancel_event
+                resolved_stream, dest_dir / f"{Path(safe_name).stem}.mp4", cand_headers, cancel_event
             )
             if ff_out is not None:
                 return ff_out

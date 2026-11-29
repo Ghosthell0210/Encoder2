@@ -338,10 +338,24 @@ def build_sniffer_chapters_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+SERIES_RESOLUTION_CYCLE: tuple[int, ...] = (0, 1080, 720, 480, 360)
+
+
+def format_series_res_label(max_height: int, short: bool = False) -> str:
+    if max_height and max_height > 0:
+        return f"{max_height}p"
+    return "Máx" if short else "Máxima"
+
+
 def build_series_seasons_keyboard(
     job_id: str,
     catalog: SeriesCatalog,
+    max_height: int = 0,
+    action_kind: str = "leech",
 ) -> InlineKeyboardMarkup:
+    res_lbl = format_series_res_label(max_height, short=False)
+    res_short = format_series_res_label(max_height, short=True)
+    mode_lbl = "🎬 Comprimir" if action_kind == "compress" else "⚡ Leech"
     rows: list[list[InlineKeyboardButton]] = []
     if catalog.current_episode is not None:
         cur = catalog.current_episode
@@ -349,15 +363,22 @@ def build_series_seasons_keyboard(
         rows.append(
             [
                 InlineKeyboardButton(
-                    f"📥 Cap actual {cur_tag} (Leech)",
+                    f"📥 Cap {cur_tag} ({res_short} · Leech)",
                     callback_data=f"ser:cur_raw:{job_id}",
                 ),
                 InlineKeyboardButton(
-                    f"🎬 Comprimir {cur_tag}",
+                    f"🎬 Comprimir {cur_tag} ({res_short})",
                     callback_data=f"ser:cur_comp:{job_id}",
                 ),
             ]
         )
+
+    rows.append(
+        [
+            InlineKeyboardButton(f"🎞️ Res: {res_lbl}", callback_data=f"ser:res:{job_id}"),
+            InlineKeyboardButton(f"⚙️ Modo: {mode_lbl}", callback_data=f"ser:act:{job_id}"),
+        ]
+    )
 
     chunk: list[InlineKeyboardButton] = []
     for sea in catalog.seasons[:20]:
@@ -383,6 +404,8 @@ def build_series_episodes_keyboard(
     season: SeasonInfo,
     page: int = 0,
     per_page: int = 16,
+    max_height: int = 0,
+    action_kind: str = "leech",
 ) -> InlineKeyboardMarkup:
     eps = season.episodes
     total = len(eps)
@@ -391,13 +414,30 @@ def build_series_episodes_keyboard(
     start = page * per_page
     slice_eps = eps[start : start + per_page]
 
+    res_lbl = format_series_res_label(max_height, short=False)
+    res_short = format_series_res_label(max_height, short=True)
+    is_comp = action_kind == "compress"
+    mode_lbl = "🎬 Comprimir" if is_comp else "⚡ Leech"
+    act_emoji = "🎬" if is_comp else "📥"
+    act_word = "Comprimir" if is_comp else "Leech"
+
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                f"📥 Descargar Temporada {season.season_number} Completa ({total} caps · Leech)",
+                f"🎞️ Res: {res_lbl}",
+                callback_data=f"ser:res:{job_id}:{season.season_number}:{page}",
+            ),
+            InlineKeyboardButton(
+                f"⚙️ Modo: {mode_lbl}",
+                callback_data=f"ser:act:{job_id}:{season.season_number}:{page}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                f"{act_emoji} Temporada {season.season_number} ({total} caps · {act_word} · {res_short})",
                 callback_data=f"ser:all:{job_id}:{season.season_number}",
             )
-        ]
+        ],
     ]
 
     chunk: list[InlineKeyboardButton] = []

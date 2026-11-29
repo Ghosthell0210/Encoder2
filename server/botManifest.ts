@@ -279,8 +279,8 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     description: 'Extractor de series y donghuas (donghualife, seriesdonghua, anime): detecta temporadas, capítulos y genera nombres Serie - T02E14.mp4.',
     fixesApplied: [
       'Parsea slugs complejos (p.ej. alquimia-suprema-2-episodio-x1, 2x1 y doupo-cangqiong-7-episodio-114) a formato Serie - TXXEYY.mp4 ignorando encabezados genéricos como "Temporadas".',
-      'Filtra encabezados de sidebar ajenos (_EXPLICIT_SEASON_HEADING_RE), extrae atributos data-href/onclick y recorre paginación (/page/N/, ?page=N) para contar todos los capítulos.',
-      'Infiere URLs padre (/anime/<slug>/, /<slug>/) cuando la página del episodio omite breadcrumbs y descubre temporadas hermanas en paralelo con respaldo Playwright.',
+      'Descarta páginas de error/404 ("Página no encontrada", "Page Not Found", etc.) mediante _is_error_page_title()/_is_error_page_html() y exige coincidencia con los tokens del slug.',
+      'Filtra encabezados de sidebar ajenos (_EXPLICIT_SEASON_HEADING_RE), extrae atributos data-href/onclick, recorre paginación (/page/N/) e infiere URLs padre.',
     ],
   },
   {
@@ -298,7 +298,7 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     fixesApplied: [
       'Añadidos safe_code(), strip_markdown(), safe_send_message(), safe_reply_text() y safe_edit_text() con respaldo ParseMode.DISABLED.',
       'ProgressUpdater.update() usa safe_edit_text() para evitar Telegram [400 ENTITY_BOUNDS_INVALID].',
-      'Añadidos build_series_seasons_keyboard() y build_series_episodes_keyboard() con paginación 4x4 y descarga Leech de temporada completa.',
+      'build_series_seasons_keyboard() y build_series_episodes_keyboard() integran toggles de resolución (Máxima/1080p/720p/480p/360p) y modo (Leech/Comprimir) con paginación 4x4.',
     ],
   },
   {
@@ -308,6 +308,7 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     description: 'Sondeo URL, descargas yt-dlp/HTTP, rescate anti-403, DVR en vivo y subidas >2GB.',
     fixesApplied: [
       'Pipeline multi-etapa anti-403 (yt-dlp -> curl-cffi --impersonate chrome -> Playwright Chromium + cookies.txt -> resolución 2-hop de embed_urls -> ffmpeg stream copy).',
+      'Añadido _resolve_hls_variant_for_height() para elegir la variante HLS <= resolución elegida o la mejor nativa disponible sin recodificar.',
       'Añadido _estimate_stream_bytes() con tope por resolución y monotonicidad HLS (evita 720p > 1080p).',
     ],
   },
@@ -353,8 +354,8 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Handlers',
     description: 'Comandos y flujos interactivos de usuario (videos, enlaces, torrents, /ls, /canales).',
     fixesApplied: [
-      'Detección automática de series/donghuas (donghualife, seriesdonghua) con menú directo de temporadas, paginación y descarga completa Leech.',
-      'Propaga cookies y headers de Playwright hacia pending_urls y CompressionJob sin doble sondeo innecesario.',
+      'Detección automática de series/donghuas (donghualife, seriesdonghua) con selector integrado de resolución (Máxima/1080p/720p/480p/360p) y modo (Leech/Comprimir) vía callbacks ser:res y ser:act.',
+      'Propaga download_max_height, cookies y headers de Playwright hacia capítulos sueltos, temporadas completas y CompressionJob.',
       'Protege respuestas y ediciones con títulos/errores dinámicos mediante safe_code(), safe_reply_text() y safe_edit_text().',
       'Excluido "audit" en el filtro de on_text_message y URL_REGEX seguro para URLs concatenadas.',
     ],
