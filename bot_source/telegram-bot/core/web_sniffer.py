@@ -9,6 +9,7 @@ import importlib.util
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -272,7 +273,7 @@ async def sniff_web_media(
     from playwright.async_api import async_playwright
 
     disk_tmp_root = Path(safe_env["TMPDIR"])
-    user_data_dir = disk_tmp_root / f"pw_profile_{os.getpid()}"
+    user_data_dir = disk_tmp_root / f"pw_profile_{os.getpid()}_{secrets.token_hex(3)}"
     disk_cache_dir = user_data_dir / "cache"
     downloads_dir = user_data_dir / "downloads"
     user_data_dir.mkdir(parents=True, exist_ok=True)
@@ -367,6 +368,10 @@ async def sniff_web_media(
                 "headless": True,
                 "env": safe_env,
                 "downloads_path": str(downloads_dir),
+                "user_agent": ua_str,
+                "viewport": {"width": 1280, "height": 720},
+                "extra_http_headers": {"Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7"},
+                "ignore_https_errors": True,
                 "args": [
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
@@ -376,25 +381,21 @@ async def sniff_web_media(
                     "--disable-blink-features=AutomationControlled",
                     "--no-first-run",
                     "--disable-extensions",
-                    f"--user-data-dir={user_data_dir}",
                     f"--disk-cache-dir={disk_cache_dir}",
                 ],
             }
             if exe_path is not None and os.path.exists(exe_path):
                 launch_kwargs["executable_path"] = str(exe_path)
 
-            browser = await p.chromium.launch(**launch_kwargs)
+            context = await p.chromium.launch_persistent_context(
+                str(user_data_dir),
+                **launch_kwargs,
+            )
             try:
-                context = await browser.new_context(
-                    user_agent=ua_str,
-                    viewport={"width": 1280, "height": 720},
-                    extra_http_headers={"Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7"},
-                    ignore_https_errors=True,
-                )
                 await context.add_init_script(
                     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
-                page = await context.new_page()
+                page = context.pages[0] if context.pages else await context.new_page()
                 pending_tasks: set[asyncio.Task[Any]] = set()
 
                 def _track_task(coro: Any) -> None:
@@ -447,6 +448,10 @@ async def sniff_web_media(
 
                 await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
                 await asyncio.sleep(3.5)
+                with contextlib.suppress(Exception):
+                    cur_t = (await page.title() or "").lower()
+                    if any(k in cur_t for k in ("just a moment", "un momento", "attention required", "cloudflare")):
+                        await asyncio.sleep(5.0)
                 await _collect_dom_from_frames()
 
                 # Si hay pestañas/servidores de video (Opción 1, 2, Server...), recorrerlos para capturar iframes y streams
@@ -545,7 +550,7 @@ async def sniff_web_media(
                     await asyncio.gather(*list(pending_tasks), return_exceptions=True)
                 captured_cookies = await context.cookies()
             finally:
-                await browser.close()
+                await context.close()
     finally:
         shutil.rmtree(user_data_dir, ignore_errors=True)
 

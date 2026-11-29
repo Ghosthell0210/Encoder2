@@ -58,9 +58,49 @@ _SEASON_WORD_RE = re.compile(
 )
 
 _CLEAN_SITE_SUFFIX_RE = re.compile(
-    r"\s*(?:\||–|—|-)\s*(?:seriesdonghua|donghualife|ver\s+online|sub\s+espa[ñn]ol|hd|online|anime).*$",
+    r"\s*(?:\||–|—|-)\s*(?:seriesdonghua|donghualife|ver\s+online|ver\s+donghua|sub\s+espa[ñn]ol|sub\s+esp|hd|online|anime|donghua).*$",
     re.IGNORECASE,
 )
+
+_GENERIC_HEADINGS = {
+    "temporada",
+    "temporadas",
+    "season",
+    "seasons",
+    "episodio",
+    "episodios",
+    "episode",
+    "episodes",
+    "capitulo",
+    "capitulos",
+    "capítulo",
+    "capítulos",
+    "lista de capitulos",
+    "lista de capítulos",
+    "lista de episodios",
+    "ver online",
+    "comentarios",
+    "relacionados",
+    "recomendados",
+    "inicio",
+    "home",
+    "menu",
+    "menú",
+    "buscar",
+    "search",
+    "donghualife",
+    "seriesdonghua",
+    "serie",
+    "series",
+    "anime",
+    "animes",
+    "donghua",
+    "donghuas",
+    "opciones",
+    "servidores",
+    "reproductor",
+    "player",
+}
 
 _STOP_SLUGS = {
     "",
@@ -163,22 +203,42 @@ def _slug_to_title(slug: str) -> str:
     return " ".join(out)
 
 
-def _clean_series_display_title(raw_title: str, fallback_slug: str = "") -> str:
+def _is_generic_heading(txt: str) -> bool:
+    low = re.sub(r"[^a-z0-9áéíóúñü\s]", " ", (txt or "").lower()).strip()
+    low = " ".join(low.split())
+    if not low or len(low) < 2:
+        return True
+    if low in _GENERIC_HEADINGS:
+        return True
+    if re.fullmatch(
+        r"(?:temporadas?|episodios?|cap[ií]tulos?|seasons?|opciones?|servidores?|reproductor)(?:\s+\d+)?",
+        low,
+    ):
+        return True
+    return False
+
+
+def _clean_series_display_title(
+    raw_title: str,
+    fallback_slug: str = "",
+    allow_empty: bool = False,
+) -> str:
     txt = html_lib.unescape((raw_title or "").strip())
+    txt = re.sub(r"^(?:ver\s+(?:online\s+)?|descargar\s+|watch\s+)", "", txt, flags=re.IGNORECASE).strip()
     txt = _CLEAN_SITE_SUFFIX_RE.sub("", txt).strip()
     txt = _EP_TITLE_SUFFIX_RE.sub("", txt).strip()
     txt = re.sub(
-        r"\s*(?:temporada|season|temp)\s*0*\d{1,2}\s*$",
+        r"\s*(?:\d{1,2}[ªao°]\s*(?:temporada|season)|(?:temporada|season|temp)\s*0*\d{1,2})\s*$",
         "",
         txt,
         flags=re.IGNORECASE,
     ).strip(" -|:")
     txt = re.sub(r"\s+\d{1,2}$", "", txt).strip()
-    if txt and len(txt) >= 2:
+    if txt and len(txt) >= 2 and not _is_generic_heading(txt):
         return txt[:80]
     if fallback_slug:
         return _slug_to_title(fallback_slug)[:80]
-    return "Serie"
+    return "" if allow_empty else "Serie"
 
 
 def parse_series_season_episode(
@@ -250,11 +310,12 @@ class _SeriesHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.title_text = ""
         self.og_title = ""
-        self.h1_text = ""
+        self.h1_list: list[str] = []
         self.links: list[tuple[str, str, int | None]] = []
         self.options: list[tuple[str, str]] = []
         self._in_title = False
         self._in_h1 = False
+        self._cur_h1_parts: list[str] = []
         self._in_a = False
         self._cur_href = ""
         self._cur_a_parts: list[str] = []
@@ -272,6 +333,7 @@ class _SeriesHTMLParser(HTMLParser):
             self._in_title = True
         elif t == "h1":
             self._in_h1 = True
+            self._cur_h1_parts.clear()
         elif t in {"h2", "h3", "h4", "summary", "span", "div"}:
             cls = f"{attr_map.get('class', '')} {attr_map.get('id', '')}".lower()
             for attr_k in ("data-season", "data-temporada", "data-se"):
@@ -301,7 +363,7 @@ class _SeriesHTMLParser(HTMLParser):
         if self._in_title:
             self.title_text += data
         if self._in_h1:
-            self.h1_text += data
+            self._cur_h1_parts.append(data)
         if self._in_a:
             self._cur_a_parts.append(data)
         if self._in_option:
@@ -315,6 +377,9 @@ class _SeriesHTMLParser(HTMLParser):
             self._in_title = False
         elif t == "h1":
             self._in_h1 = False
+            h1_val = " ".join("".join(self._cur_h1_parts).split())
+            if h1_val:
+                self.h1_list.append(h1_val)
         elif t in {"h2", "h3", "h4", "summary", "span", "div"} and self._in_heading:
             self._in_heading = False
             htext = " ".join("".join(self._heading_parts).split())
@@ -412,6 +477,38 @@ def _slug_similarity_match(series_slug: str, cand_slug: str) -> bool:
     return False
 
 
+def _pick_best_series_title(
+    parser: _SeriesHTMLParser,
+    base_series_slug: str,
+    base_series_title: str,
+) -> str:
+    slug_tokens = {w for w in re.split(r"[-_]+", base_series_slug.lower()) if len(w) >= 3}
+    candidates = [*parser.h1_list, parser.og_title, parser.title_text]
+    best_title = ""
+    best_score = -1
+    for idx, raw_cand in enumerate(candidates):
+        if not raw_cand or not raw_cand.strip():
+            continue
+        cleaned = _clean_series_display_title(raw_cand, fallback_slug="", allow_empty=True)
+        if not cleaned or _is_generic_heading(cleaned):
+            continue
+        low_clean = cleaned.lower()
+        score = 1
+        if any(tok in low_clean for tok in slug_tokens):
+            score += 10
+        if idx < len(parser.h1_list):
+            score += 2
+        if score > best_score:
+            best_score = score
+            best_title = cleaned
+
+    if best_title:
+        return best_title
+    if base_series_title and not _is_generic_heading(base_series_title):
+        return base_series_title
+    return _slug_to_title(base_series_slug) or "Serie"
+
+
 def _parse_catalog_links_from_html(
     page_url: str,
     html_text: str,
@@ -423,10 +520,7 @@ def _parse_catalog_links_from_html(
     parser = _SeriesHTMLParser()
     parser.feed(html_text)
 
-    raw_best_title = parser.h1_text.strip() or parser.og_title.strip() or parser.title_text.strip()
-    display_title = _clean_series_display_title(raw_best_title, fallback_slug=base_series_slug)
-    if len(display_title) < 2 and base_series_title:
-        display_title = base_series_title
+    display_title = _pick_best_series_title(parser, base_series_slug, base_series_title)
 
     cur_host = urlparse(page_url).hostname or ""
     norm_page_url = page_url.split("#", 1)[0].rstrip("/") + "/"

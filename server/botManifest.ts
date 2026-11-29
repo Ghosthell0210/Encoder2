@@ -323,7 +323,7 @@ const MANIFEST_SPECS: ManifestSpec[] = [
       'Cambia pestañas de reproductores/servidores (.TPlayerNv, .player-tabs, etc.), decodifica embeds atob() y extrae embed_urls + page_html.',
       'Inspecciona iframes, respuestas MIME y JSON/JS embeds con stealth anti-detección y exporta cookies Netscape.',
       'Prioriza m3u8 > mpd > mp4/webm con verify_playwright_readiness() antes de lanzar.',
-      'Lanza Chromium con env seguro, downloads_path, --user-data-dir, --disk-cache-dir y --disable-crash-reporter en disco.',
+      'Lanza Chromium mediante launch_persistent_context() en disco real (sin --user-data-dir ni uso de /tmp), con downloads_path, --disk-cache-dir y --disable-crash-reporter.',
     ],
   },
   {
