@@ -164,9 +164,10 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Core',
     description: 'Auto-instalación rootless de ffmpeg, yt-dlp, 7zz, curl-cffi, libtorrent y Playwright.',
     fixesApplied: [
-      'build_disk_safe_env() redirige TMPDIR, XDG_* y PLAYWRIGHT_BROWSERS_PATH al disco real con PLAYWRIGHT_SKIP_BROWSER_GC=1.',
+      'build_disk_safe_env() redirige TMPDIR, XDG_*, PLAYWRIGHT_BROWSERS_PATH y añade .pw_libs al LD_LIBRARY_PATH fuera de /tmp con PLAYWRIGHT_SKIP_BROWSER_GC=1.',
+      '_ensure_chromium_shared_libs() descarga y extrae paquetes .deb faltantes (libnss3, libgbm1, etc.) en .pw_libs/ sin root ni /tmp mediante dpkg-deb/7zz y verifica con ldd + _smoke_test_chromium().',
       '_run_streamed_cmd() muestra progreso en tiempo real en consola durante pip y descarga de Chromium.',
-      'verify_playwright_readiness() y ensure_playwright_chromium() validan la ruta física del binario Chromium fuera de /tmp.',
+      'verify_playwright_readiness() y ensure_playwright_chromium() validan la ruta física del binario Chromium y sus librerías compartidas fuera de /tmp.',
     ],
   },
   {
@@ -197,7 +198,9 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     path: 'telegram-bot/core/job_log_capture.py',
     category: 'Core',
     description: 'Sistema Auto-Log contextual por trabajo con filtrado de advertencias benignas.',
-    fixesApplied: [],
+    fixesApplied: [
+      'JobIssueCollector.add() amplía la retención de errores a 1200 caracteres preservando inicio y cola (joined[-700:]) para no truncar trazas [err] de Playwright tras las flags de arranque.',
+    ],
   },
   {
     id: 'core-live-monitor',
@@ -275,8 +278,9 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     category: 'Core',
     description: 'Extractor de series y donghuas (donghualife, seriesdonghua, anime): detecta temporadas, capítulos y genera nombres Serie - T02E14.mp4.',
     fixesApplied: [
-      'Parsea slugs complejos (p.ej. alquimia-suprema-2-episodio-x1 y doupo-cangqiong-7-episodio-114) a formato Serie - TXXEYY.mp4.',
-      'Descubre páginas padre y hermanas de otras temporadas en paralelo controlado con respaldo Playwright.',
+      'Parsea slugs complejos (p.ej. alquimia-suprema-2-episodio-x1, 2x1 y doupo-cangqiong-7-episodio-114) a formato Serie - TXXEYY.mp4 ignorando encabezados genéricos como "Temporadas".',
+      'Filtra encabezados de sidebar ajenos (_EXPLICIT_SEASON_HEADING_RE), extrae atributos data-href/onclick y recorre paginación (/page/N/, ?page=N) para contar todos los capítulos.',
+      'Infiere URLs padre (/anime/<slug>/, /<slug>/) cuando la página del episodio omite breadcrumbs y descubre temporadas hermanas en paralelo con respaldo Playwright.',
     ],
   },
   {
@@ -322,8 +326,8 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     fixesApplied: [
       'Cambia pestañas de reproductores/servidores (.TPlayerNv, .player-tabs, etc.), decodifica embeds atob() y extrae embed_urls + page_html.',
       'Inspecciona iframes, respuestas MIME y JSON/JS embeds con stealth anti-detección y exporta cookies Netscape.',
-      'Prioriza m3u8 > mpd > mp4/webm con verify_playwright_readiness() antes de lanzar.',
-      'Lanza Chromium mediante launch_persistent_context() en disco real (sin --user-data-dir ni uso de /tmp), con downloads_path, --disk-cache-dir y --disable-crash-reporter.',
+      'Prioriza m3u8 > mpd > mp4/webm con verify_playwright_readiness(), comprobación pre-arranque de librerías ldd y auto-instalación .pw_libs si faltan dependencias.',
+      'Lanza Chromium mediante launch_persistent_context() en disco real con --no-zygote, --mute-audio, downloads_path, --disk-cache-dir y diagnóstico detallado de fallos de arranque.',
     ],
   },
   {

@@ -22,6 +22,7 @@ from core.ffmpeg_bootstrap import (
     _register_local_site_packages,
     build_disk_safe_env,
     ensure_playwright_chromium,
+    find_missing_shared_libs,
     find_playwright_chromium_executable,
 )
 
@@ -262,13 +263,23 @@ async def sniff_web_media(
         "npm_config_cache",
     ):
         os.environ[k] = safe_env[k]
+    if safe_env.get("LD_LIBRARY_PATH"):
+        os.environ["LD_LIBRARY_PATH"] = safe_env["LD_LIBRARY_PATH"]
     tempfile.tempdir = safe_env["TMPDIR"]
     _register_local_site_packages(_disk_base_dir(bin_dir))
 
-    if not is_playwright_available() or find_playwright_chromium_executable(bin_dir) is None:
+    exe_check = find_playwright_chromium_executable(bin_dir)
+    if (
+        not is_playwright_available()
+        or exe_check is None
+        or bool(find_missing_shared_libs(exe_check, safe_env))
+    ):
         ok, msg = await asyncio.to_thread(ensure_playwright_chromium, bin_dir)
         if not ok:
             raise RuntimeError(f"Playwright/Chromium no disponible: {msg}")
+        safe_env = build_disk_safe_env(bin_dir)
+        if safe_env.get("LD_LIBRARY_PATH"):
+            os.environ["LD_LIBRARY_PATH"] = safe_env["LD_LIBRARY_PATH"]
 
     from playwright.async_api import async_playwright
 
@@ -377,6 +388,8 @@ async def sniff_web_media(
                     "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
+                    "--no-zygote",
+                    "--mute-audio",
                     "--disable-crash-reporter",
                     "--disable-blink-features=AutomationControlled",
                     "--no-first-run",
@@ -387,10 +400,22 @@ async def sniff_web_media(
             if exe_path is not None and os.path.exists(exe_path):
                 launch_kwargs["executable_path"] = str(exe_path)
 
-            context = await p.chromium.launch_persistent_context(
-                str(user_data_dir),
-                **launch_kwargs,
-            )
+            try:
+                context = await p.chromium.launch_persistent_context(
+                    str(user_data_dir),
+                    **launch_kwargs,
+                )
+            except Exception as launch_exc:
+                err_lines = [
+                    ln.strip()
+                    for ln in str(launch_exc).splitlines()
+                    if ln.strip() and not ln.strip().startswith("<launching>")
+                ]
+                missing_libs = find_missing_shared_libs(exe_path, safe_env) if exe_path else []
+                diag = " | ".join(err_lines[-4:]) or str(launch_exc)[-320:]
+                if missing_libs:
+                    diag = f"{diag} | libs_faltantes={','.join(missing_libs[:8])}"
+                raise RuntimeError(f"Error lanzando Chromium: {diag[:420]}") from launch_exc
             try:
                 await context.add_init_script(
                     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"

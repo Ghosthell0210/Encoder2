@@ -80,7 +80,8 @@ class JobIssueCollector:
             return
 
         ts = datetime.now().strftime("%H:%M:%S")
-        clean_msg = " ".join(message.strip().splitlines())[:420]
+        joined = " ".join(message.strip().splitlines())
+        clean_msg = joined if len(joined) <= 1200 else f"{joined[:450]} ... {joined[-700:]}"
         self.entries.append(f"[{ts}] {lvl:<7} | {source} | {clean_msg}")
 
     def add_ffmpeg_line(self, line: str) -> None:
