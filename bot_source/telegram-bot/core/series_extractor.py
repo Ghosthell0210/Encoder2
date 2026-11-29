@@ -334,6 +334,16 @@ class _SeriesHTMLParser(HTMLParser):
             self.options.append((self._cur_opt_val, txt))
 
 
+_CF_BLOCK_MARKERS = (
+    "cf-browser-verification",
+    "just a moment",
+    "_cf_chl_opt",
+    "challenge-platform",
+    "attention required",
+    "verify you are human",
+)
+
+
 async def _fetch_page_html(
     url: str,
     bin_dir: Path | None = None,
@@ -351,7 +361,8 @@ async def _fetch_page_html(
             async with AsyncSession(impersonate="chrome", timeout=22) as sess:
                 resp = await sess.get(url, headers=hdrs, allow_redirects=True)
                 txt = resp.text or ""
-                if resp.status_code < 400 and len(txt) > 500 and "cf-browser-verification" not in txt.lower():
+                low_txt = txt.lower()
+                if resp.status_code < 400 and len(txt) > 500 and not any(m in low_txt for m in _CF_BLOCK_MARKERS):
                     cookies = [
                         {"name": k, "value": v, "domain": urlparse(url).hostname or "", "path": "/"}
                         for k, v in resp.cookies.items()
@@ -365,7 +376,8 @@ async def _fetch_page_html(
         async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
             async with sess.get(url, allow_redirects=True) as resp:
                 txt = await resp.text(errors="replace")
-                if resp.status < 400 and len(txt) > 500 and "just a moment" not in txt.lower():
+                low_txt = txt.lower()
+                if resp.status < 400 and len(txt) > 500 and not any(m in low_txt for m in _CF_BLOCK_MARKERS):
                     return txt, {**hdrs, "Referer": str(resp.url)}, []
     except Exception as exc:
         logger.debug("aiohttp fetch series falló en %s: %s", url[:60], exc)
@@ -467,7 +479,12 @@ def _parse_catalog_links_from_html(
             continue
 
         # Detectar si es enlace a página padre o a otra temporada de la misma serie
-        if c_ep is None and _slug_similarity_match(base_series_slug, c_slug):
+        low_u = abs_u.lower()
+        if (
+            c_ep is None
+            and _slug_similarity_match(base_series_slug, c_slug)
+            and not any(tok in low_u for tok in ("/episode/", "-episodio-", "-capitulo-"))
+        ):
             norm_s = abs_u.rstrip("/") + "/"
             if norm_s not in seen_season_urls and norm_s != norm_page_url:
                 seen_season_urls.add(norm_s)

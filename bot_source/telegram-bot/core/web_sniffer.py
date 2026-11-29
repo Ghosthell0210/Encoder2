@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import importlib.util
 import logging
 import os
@@ -189,6 +190,10 @@ _MEDIA_URL_IN_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_IFRAME_SRC_RE = re.compile(
+    r"""<iframe[^>]+src\s*=\s*\\?['"](https?:\\?/\\?/[^'"\\]+(?:\\/[^'"\\]*)*)\\?['"]""",
+    re.IGNORECASE,
+)
 
 _EMBED_SKIP_RE = re.compile(
     r"(?:recaptcha|hcaptcha|cloudflare|doubleclick|googlesyndication|googletagmanager|google-analytics|"
@@ -390,6 +395,26 @@ async def sniff_web_media(
                     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
                 page = await context.new_page()
+                pending_tasks: set[asyncio.Task[Any]] = set()
+
+                def _track_task(coro: Any) -> None:
+                    t = asyncio.create_task(coro)
+                    pending_tasks.add(t)
+                    t.add_done_callback(pending_tasks.discard)
+
+                context.on("page", lambda np: _track_task(np.close()) if np != page else None)
+
+                def _scan_text_for_sources(body: str) -> None:
+                    for match in _MEDIA_URL_IN_TEXT_RE.findall(body):
+                        unescaped = match.replace("\\/", "/")
+                        if _is_candidate_media_url(unescaped):
+                            _add_media(unescaped)
+                    for imatch in _IFRAME_SRC_RE.findall(body):
+                        unescaped = imatch.replace("\\/", "/")
+                        if _is_candidate_media_url(unescaped):
+                            _add_media(unescaped)
+                        else:
+                            _add_embed(unescaped)
 
                 def _on_req(req: Any) -> None:
                     r_url = str(req.url)
@@ -413,15 +438,12 @@ async def sniff_web_media(
                             try:
                                 body = await resp.text()
                                 if len(body) <= 300_000:
-                                    for match in _MEDIA_URL_IN_TEXT_RE.findall(body):
-                                        unescaped = match.replace("\\/", "/")
-                                        if _is_candidate_media_url(unescaped):
-                                            _add_media(unescaped)
+                                    _scan_text_for_sources(body)
                             except Exception:
                                 pass
 
                 page.on("request", _on_req)
-                page.on("response", lambda resp: asyncio.create_task(_on_resp(resp)))
+                page.on("response", lambda resp: _track_task(_on_resp(resp)))
 
                 await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
                 await asyncio.sleep(3.5)
@@ -449,7 +471,7 @@ async def sniff_web_media(
                     try:
                         loc = page.locator(sel)
                         cnt = min(await loc.count(), 6)
-                        if cnt <= 1:
+                        if cnt == 0:
                             continue
                         for i in range(cnt):
                             if captured_media or clicked_tabs >= 6:
@@ -464,7 +486,7 @@ async def sniff_web_media(
                     except Exception:
                         continue
 
-                # Pulsa controles de reproducción en la página principal e iframes incrustados (ej. RumbleEmbed, Dailymotion)
+                # Pulsa controles de reproducción en la página principal e iframes incrustados (2 intentos por overlays)
                 if not captured_media:
                     selectors = (
                         "video",
@@ -483,7 +505,11 @@ async def sniff_web_media(
                                 loc = target_frame.locator(selector).first
                                 if await loc.count() > 0:
                                     await loc.click(timeout=1500, force=True)
-                                    await asyncio.sleep(2.0)
+                                    await asyncio.sleep(1.5)
+                                    if not captured_media:
+                                        with contextlib.suppress(Exception):
+                                            await loc.click(timeout=1200, force=True)
+                                        await asyncio.sleep(1.5)
                                     if captured_media:
                                         break
                             except Exception:
@@ -494,6 +520,8 @@ async def sniff_web_media(
                     page_html = await page.content()
                 except Exception:
                     page_html = ""
+                if page_html:
+                    _scan_text_for_sources(page_html[:350_000])
                 await _collect_dom_from_frames()
 
                 # Decodificar embeds ofuscados con base64 (atob(...)) presentes en el HTML
@@ -513,6 +541,8 @@ async def sniff_web_media(
                     except Exception:
                         continue
 
+                if pending_tasks:
+                    await asyncio.gather(*list(pending_tasks), return_exceptions=True)
                 captured_cookies = await context.cookies()
             finally:
                 await browser.close()

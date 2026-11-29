@@ -611,6 +611,7 @@ async def download_from_url(
         cand: str,
         cand_headers: dict[str, str],
         cand_cookies: Path | None,
+        allow_ffmpeg_any: bool = False,
     ) -> Path | None:
         nonlocal last_err
         low = cand.lower()
@@ -658,7 +659,7 @@ async def download_from_url(
                 if err_pw2 and "no such option" not in err_pw2.lower():
                     last_err = err_pw2
 
-        if any(ext in low for ext in (".m3u8", ".mpd", ".mp4", ".webm", "master.txt", "playlist")):
+        if allow_ffmpeg_any or any(ext in low for ext in (".m3u8", ".mpd", ".mp4", ".webm", "master.txt", "playlist")):
             ff_out = await _ffmpeg_stream_copy_download(
                 cand, dest_dir / f"{Path(safe_name).stem}.mp4", cand_headers, cancel_event
             )
@@ -667,7 +668,7 @@ async def download_from_url(
         return None
 
     for cand in sniff.media_urls[:5]:
-        res = await _try_download_candidate(cand, merged_headers, rescued_cookies)
+        res = await _try_download_candidate(cand, merged_headers, rescued_cookies, allow_ffmpeg_any=True)
         if res is not None:
             return res
 
@@ -684,7 +685,7 @@ async def download_from_url(
             inner_hdrs = {**emb_headers, **inner.headers, "Referer": embed_u}
             inner_cookies = write_netscape_cookies(inner.cookies, dest_dir / f"cookies_emb_{idx}.txt") or rescued_cookies
             for inner_cand in inner.media_urls[:3]:
-                res_inner = await _try_download_candidate(inner_cand, inner_hdrs, inner_cookies)
+                res_inner = await _try_download_candidate(inner_cand, inner_hdrs, inner_cookies, allow_ffmpeg_any=True)
                 if res_inner is not None:
                     return res_inner
         except JobCancelledError:
