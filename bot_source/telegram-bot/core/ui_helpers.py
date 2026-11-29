@@ -1,0 +1,382 @@
+"""Utilidades de interfaz Telegram: barras de progreso, formateadores y teclados inline."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from typing import TYPE_CHECKING, Any
+
+from hydrogram.errors import FloodWait, MessageNotModified
+from hydrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+if TYPE_CHECKING:
+    from core.archive_tools import WorkspaceEntry
+    from core.database import WatchedChannelRecord
+    from core.ffmpeg_engine import CompressionOptions
+    from core.uploader import UrlQualityOption
+    from core.web_sniffer import DetectedChapter
+
+DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
+
+
+def human_size(num_bytes: float | int) -> str:
+    val = max(0.0, float(num_bytes or 0))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def human_duration(seconds: float | int) -> str:
+    total = max(0, int(round(float(seconds or 0))))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h:d}h {m:02d}m {s:02d}s"
+    if m > 0:
+        return f"{m:d}m {s:02d}s"
+    return f"{s:d}s"
+
+
+def render_progress_bar(percent: float, width: int = 12) -> str:
+    pct = max(0.0, min(100.0, float(percent)))
+    filled = int(round((pct / 100.0) * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+class ProgressUpdater:
+    """Actualiza un mensaje de estado en Telegram respetando FloodWait e intervalo mínimo."""
+
+    def __init__(self, message: Any, min_interval_sec: float = 3.5) -> None:
+        self.message = message
+        self.min_interval_sec = max(2.0, float(min_interval_sec))
+        self._last_edit_at = 0.0
+        self._last_text = ""
+        self._lock = asyncio.Lock()
+
+    async def update(
+        self,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        force: bool = False,
+    ) -> None:
+        if self.message is None:
+            return
+        async with self._lock:
+            now = time.monotonic()
+            if not force and (now - self._last_edit_at) < self.min_interval_sec:
+                return
+            if text == self._last_text and not force:
+                return
+            try:
+                await self.message.edit_text(
+                    text,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+                self._last_edit_at = time.monotonic()
+                self._last_text = text
+            except MessageNotModified:
+                self._last_edit_at = time.monotonic()
+                self._last_text = text
+            except FloodWait as fw:
+                wait_s = min(float(getattr(fw, "value", 5) or 5) + 0.5, 25.0)
+                self._last_edit_at = time.monotonic() + wait_s
+            except Exception:
+                with contextlib.suppress(Exception):
+                    self._last_edit_at = time.monotonic()
+
+
+def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineKeyboardMarkup:
+    auto_lbl = "⚡ Modo Lotes: ON" if auto_mode else "⚡ Modo Lotes: OFF"
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("📊 Estadísticas", callback_data="menu:stats"),
+            InlineKeyboardButton("📋 Cola", callback_data="menu:queue"),
+        ],
+        [
+            InlineKeyboardButton(auto_lbl, callback_data="menu:toggle_auto"),
+            InlineKeyboardButton("📁 Explorador /ls", callback_data="ls:open:"),
+        ],
+        [
+            InlineKeyboardButton("📡 Canales en Vivo", callback_data="ch:list"),
+            InlineKeyboardButton("❓ Ayuda", callback_data="menu:help"),
+        ],
+    ]
+    if is_owner:
+        rows.append(
+            [
+                InlineKeyboardButton("🛠️ Panel Admin", callback_data="adm:refresh"),
+                InlineKeyboardButton("🧪 Auditoría /audit", callback_data="adm:audit"),
+            ]
+        )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_job_cancel_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🛑 Cancelar trabajo", callback_data=f"job:cancel:{job_id}")]]
+    )
+
+
+def build_live_recording_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("⏹️ Finalizar y Procesar", callback_data=f"job:stop_dvr:{job_id}"),
+                InlineKeyboardButton("🛑 Cancelar DVR", callback_data=f"job:cancel:{job_id}"),
+            ]
+        ]
+    )
+
+
+def build_compress_options_keyboard(job_id: str, opts: CompressionOptions) -> InlineKeyboardMarkup:
+    codec_lbl = {"x265": "H.265", "x264": "H.264", "av1": "AV1 10-bit"}.get(opts.codec, opts.codec)
+    res_lbl = "Original" if opts.resolution == "original" else f"{opts.resolution}p"
+    rate_lbl = f"{opts.target_mb} MB (2-Pass)" if opts.target_mb > 0 else f"CRF {opts.crf}"
+    audio_lbl = {
+        "aac_128": "AAC 128k",
+        "aac_96": "AAC 96k",
+        "opus_96": "Opus 96k",
+        "copy": "Copiar",
+        "mute": "Sin audio",
+    }.get(opts.audio_mode, opts.audio_mode)
+    fps_lbl = "Orig FPS" if opts.fps_limit == 0 else f"{opts.fps_limit} FPS"
+    send_lbl = "📄 Documento" if opts.send_as_document else "🎬 Video"
+
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("▶️ COMPRIMIR AHORA", callback_data=f"opt:go:{job_id}"),
+                InlineKeyboardButton("🎞️ Muestra 15s", callback_data=f"opt:sample:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(f"Códec: {codec_lbl}", callback_data=f"opt:codec:{job_id}"),
+                InlineKeyboardButton(f"Calidad: {rate_lbl}", callback_data=f"opt:crf:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(f"Resolución: {res_lbl}", callback_data=f"opt:res:{job_id}"),
+                InlineKeyboardButton(f"Preset: {opts.preset}", callback_data=f"opt:preset:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(f"Audio: {audio_lbl}", callback_data=f"opt:audio:{job_id}"),
+                InlineKeyboardButton(f"Contenedor: {opts.container.upper()}", callback_data=f"opt:cont:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(f"FPS: {fps_lbl}", callback_data=f"opt:fps:{job_id}"),
+                InlineKeyboardButton(f"Envío: {send_lbl}", callback_data=f"opt:doc:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton(
+                    f"{'✅' if opts.hdr_to_sdr else '⬜'} HDR→SDR",
+                    callback_data=f"opt:hdr:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    f"{'✅' if opts.auto_crop else '⬜'} AutoCrop",
+                    callback_data=f"opt:crop:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    f"{'✅' if opts.burn_subtitles else '⬜'} Subs",
+                    callback_data=f"opt:subs:{job_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    f"{'✅' if opts.loudnorm else '⬜'} Loudnorm",
+                    callback_data=f"opt:loud:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    f"{'✅' if opts.deband else '⬜'} Deband",
+                    callback_data=f"opt:deband:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    f"{'✅' if opts.anti_bloat else '⬜'} Anti-Engorde",
+                    callback_data=f"opt:bloat:{job_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton("⚡ Solo Remux MP4", callback_data=f"opt:remux_mp4:{job_id}"),
+                InlineKeyboardButton("🎵 Extraer Audio", callback_data=f"opt:audio_mp3:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton("💾 Guardar como Preset", callback_data=f"opt:save:{job_id}"),
+                InlineKeyboardButton("❌ Cancelar", callback_data=f"opt:cancel:{job_id}"),
+            ],
+        ]
+    )
+
+
+def build_url_quality_keyboard(
+    job_id: str,
+    qualities: list[UrlQualityOption],
+    has_chapters: bool = False,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for q in qualities[:6]:
+        size_txt = f" (~{human_size(q.estimated_bytes)})" if q.estimated_bytes > 0 else ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🎬 {q.label}{size_txt} → Comprimir",
+                    callback_data=f"urlq:comp:{job_id}:{q.height}",
+                ),
+                InlineKeyboardButton(
+                    f"📥 {q.label} Leech",
+                    callback_data=f"urlq:raw:{job_id}:{q.height}",
+                ),
+            ]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton("🎬 Mejor → Comprimir", callback_data=f"urlq:comp:{job_id}:0"),
+            InlineKeyboardButton("📥 Mejor → Leech", callback_data=f"urlq:raw:{job_id}:0"),
+        ]
+    )
+    if has_chapters:
+        rows.append([InlineKeyboardButton("📚 Ver Capítulos Detectados", callback_data=f"chap:list:{job_id}")])
+    rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"urlq:cancel:{job_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_sniffer_chapters_keyboard(
+    job_id: str,
+    chapters: list[DetectedChapter],
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    chunk: list[InlineKeyboardButton] = []
+    for ch in chapters[:16]:
+        chunk.append(
+            InlineKeyboardButton(
+                f"Cap {ch.number}",
+                callback_data=f"chap:one:{job_id}:{ch.index}",
+            )
+        )
+        if len(chunk) == 4:
+            rows.append(chunk)
+            chunk = []
+    if chunk:
+        rows.append(chunk)
+
+    rows.append(
+        [
+            InlineKeyboardButton("📥 Todos (Leech)", callback_data=f"chap:all_raw:{job_id}"),
+            InlineKeyboardButton("🎬 Todos (Comprimir)", callback_data=f"chap:all_comp:{job_id}"),
+        ]
+    )
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"chap:cancel:{job_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_admin_keyboard(
+    access_mode: str,
+    max_jobs: int,
+    threads: int,
+    uploader: str,
+    error_alerts: bool,
+) -> InlineKeyboardMarkup:
+    mode_lbl = "🔓 Público" if access_mode == "public" else "🔒 Privado"
+    alert_lbl = "🔔 Alertas: ON" if error_alerts else "🔕 Alertas: OFF"
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"Acceso: {mode_lbl}", callback_data="adm:access"),
+                InlineKeyboardButton(f"Concurrencia: {max_jobs}", callback_data="adm:jobs"),
+            ],
+            [
+                InlineKeyboardButton(f"Hilos FFmpeg: {threads}", callback_data="adm:threads"),
+                InlineKeyboardButton(f"Subida >2GB: {uploader}", callback_data="adm:uploader"),
+            ],
+            [
+                InlineKeyboardButton(alert_lbl, callback_data="adm:alerts"),
+                InlineKeyboardButton("🧪 Auditar Módulos", callback_data="adm:audit"),
+            ],
+            [
+                InlineKeyboardButton("🌐 Instalar Playwright", callback_data="adm:pw_install"),
+                InlineKeyboardButton("🧹 Purgar Temps", callback_data="adm:purge"),
+            ],
+            [
+                InlineKeyboardButton("🔄 Actualizar GitHub", callback_data="adm:update"),
+                InlineKeyboardButton("🔁 Refrescar", callback_data="adm:refresh"),
+            ],
+        ]
+    )
+
+
+def build_channels_keyboard(channels: list[WatchedChannelRecord]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for ch in channels[:12]:
+        state_icon = "🟢" if ch.enabled else "⏸️"
+        act_icon = "🎬" if ch.post_action == "compress" else "📤"
+        name = (ch.channel_name or ch.channel_url)[:22]
+        rows.append(
+            [
+                InlineKeyboardButton(f"{state_icon} {name}", callback_data=f"ch:tog:{ch.id}"),
+                InlineKeyboardButton(f"{act_icon} Acción", callback_data=f"ch:act:{ch.id}"),
+                InlineKeyboardButton("🔎 Probar", callback_data=f"ch:chk:{ch.id}"),
+                InlineKeyboardButton("🗑️", callback_data=f"ch:del:{ch.id}"),
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 Comprobar Todos Ahora", callback_data="ch:check_all"),
+            InlineKeyboardButton("🧹 Limpiar Historial", callback_data="ch:clear_hist"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_ls_keyboard(entries: list[WorkspaceEntry], rel_path: str) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if rel_path:
+        parent = str(rel_path).rsplit("/", 1)[0] if "/" in rel_path else ""
+        rows.append([InlineKeyboardButton("⬆️ Subir nivel", callback_data=f"ls:open:{parent}")])
+
+    for idx, entry in enumerate(entries[:18]):
+        if entry.is_dir:
+            rows.append(
+                [
+                    InlineKeyboardButton(f"📁 {entry.name[:32]}", callback_data=f"ls:open:{entry.rel_path}"),
+                ]
+            )
+        elif entry.is_archive:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"🗜️ {entry.name[:24]} ({human_size(entry.size)})",
+                        callback_data=f"ls:extract:{idx}",
+                    ),
+                    InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
+                ]
+            )
+        elif entry.is_video:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"🎬 Comprimir {entry.name[:18]}",
+                        callback_data=f"ls:comp:{idx}",
+                    ),
+                    InlineKeyboardButton(
+                        f"📤 Enviar ({human_size(entry.size)})",
+                        callback_data=f"ls:send:{idx}",
+                    ),
+                    InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"📄 Enviar {entry.name[:22]} ({human_size(entry.size)})",
+                        callback_data=f"ls:send:{idx}",
+                    ),
+                    InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
+                ]
+            )
+
+    rows.append([InlineKeyboardButton("🔄 Refrescar /ls", callback_data=f"ls:open:{rel_path}")])
+    return InlineKeyboardMarkup(rows)

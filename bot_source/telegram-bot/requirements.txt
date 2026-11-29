@@ -1,0 +1,10 @@
+# Dependencias ligeras base (~10 MB) para instalación inicial segura en /tmp reducido.
+# curl-cffi (14 MB), libtorrent (8 MB) y playwright (53.5 MB) se auto-instalan
+# fuera de /tmp en /home/container/tmp mediante core/ffmpeg_bootstrap.py.
+hydrogram>=0.1.4
+tgcrypto>=1.2.5; python_version < "3.12"
+aiohttp>=3.10.5
+aiosqlite>=0.20.0
+python-dotenv>=1.0.1
+psutil>=6.0.0
+yt-dlp>=2024.12.1

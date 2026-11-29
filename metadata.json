@@ -1,0 +1,6 @@
+{
+  "name": "HydroCompress Bot Studio",
+  "description": "Complete codebase explorer, interactive configuration builder, and management dashboard for the HydroCompress Telegram Video Compression Bot.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
