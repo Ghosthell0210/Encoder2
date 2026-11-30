@@ -90,24 +90,36 @@ def _sync_source_tree_to_app_dir(src_root: Path, app_dir: Path) -> int:
     """Sincroniza código fuente desde src_root hacia app_dir preservando .env y datos del usuario."""
     src_resolved = src_root.resolve()
     app_resolved = app_dir.resolve()
-    if src_resolved == app_resolved:
-        return 0
-
     updated_files = 0
-    for root, dirs, files in os.walk(src_resolved):
-        dirs[:] = [d for d in dirs if d not in _SYNC_SKIP_DIRS]
-        rel_dir = Path(root).relative_to(src_resolved)
-        dest_dir = app_resolved / rel_dir
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        for fn in files:
-            if fn == ".env" or fn.endswith((".pyc", ".pyo", ".db", ".session", ".session-journal")):
-                continue
-            src_file = Path(root) / fn
-            dst_file = dest_dir / fn
-            if dst_file.is_file() and _file_sha256(src_file) == _file_sha256(dst_file):
-                continue
-            shutil.copy2(src_file, dst_file)
-            updated_files += 1
+
+    if src_resolved != app_resolved:
+        for root, dirs, files in os.walk(src_resolved):
+            dirs[:] = [d for d in dirs if d not in _SYNC_SKIP_DIRS]
+            rel_dir = Path(root).relative_to(src_resolved)
+            dest_dir = app_resolved / rel_dir
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for fn in files:
+                if fn == ".env" or fn.endswith((".pyc", ".pyo", ".db", ".session", ".session-journal")):
+                    continue
+                src_file = Path(root) / fn
+                dst_file = dest_dir / fn
+                if dst_file.is_file() and _file_sha256(src_file) == _file_sha256(dst_file):
+                    continue
+                shutil.copy2(src_file, dst_file)
+                updated_files += 1
+
+    # También sincronizar los lanzadores raíz (bot.py, login_account.py, requirements.txt) si src_root tiene un padre con ellos
+    parent_src = src_resolved.parent
+    parent_app = app_resolved.parent
+    if parent_src != parent_app and parent_app.is_dir():
+        for root_fn in ("bot.py", "login_account.py", "requirements.txt"):
+            s_fn = parent_src / root_fn
+            d_fn = parent_app / root_fn
+            if s_fn.is_file():
+                if not d_fn.is_file() or _file_sha256(s_fn) != _file_sha256(d_fn):
+                    shutil.copy2(s_fn, d_fn)
+                    updated_files += 1
+
     return updated_files
 
 

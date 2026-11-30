@@ -145,6 +145,25 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     ],
   },
   {
+    id: 'core-compucalitv',
+    path: 'telegram-bot/core/compucalitv.py',
+    category: 'Core',
+    description: 'Cliente CompucaliTV (búsqueda, películas, series y extracción directa sin recomendados).',
+    fixesApplied: [
+      'Extracción exacta de enlaces directos, embeds y resolución sin confundirse con artículos recomendados.',
+      'Soporte de caché TTL y conexión segura con reintentos.',
+    ],
+  },
+  {
+    id: 'core-animeyt',
+    path: 'telegram-bot/core/animeyt.py',
+    category: 'Core',
+    description: 'Cliente AnimeYT (búsqueda y descarga de anime, temporadas y episodios desde animeyt.cc).',
+    fixesApplied: [
+      'Búsqueda por título, listado interactivo con paginación y extracción de fuentes de reproducción y descarga.',
+    ],
+  },
+  {
     id: 'core-database',
     path: 'telegram-bot/core/database.py',
     category: 'Core',

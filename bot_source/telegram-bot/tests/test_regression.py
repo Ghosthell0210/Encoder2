@@ -632,6 +632,26 @@ class TestRegression(unittest.TestCase):
         self.assertIn("ccv:pick:s1:2", flat_cbs_m)
         self.assertNotIn("ccv:pick:s1:1", flat_cbs_m)
 
+    def test_animeyt_url_and_keyboard(self) -> None:
+        from core import animeyt
+        ayt_url = "https://animeyt.cc/47683/anime/kusuriya-no-hitorigoto-capitulo-1/"
+        self.assertTrue(animeyt.is_animeyt_url(ayt_url))
+        self.assertFalse(animeyt.is_animeyt_url("https://example.com/anime"))
+
+        sample = [
+            animeyt.AnimeYTSearchResult(
+                post_id=str(i),
+                title=f"Anime {i}",
+                slug=f"anime-{i}",
+                url=f"https://animeyt.cc/anime/anime-{i}",
+            )
+            for i in range(1, 9)
+        ]
+        kb = ui_helpers.build_animeyt_search_keyboard("ayt1", sample, page=0, per_page=6)
+        flat = [getattr(b, "callback_data", "") for row in kb.inline_keyboard for b in row]
+        self.assertIn("ayt:pg:ayt1:1", flat)
+        self.assertIn("ayt:pick:ayt1:1", flat)
+
 
 if __name__ == "__main__":
     unittest.main()

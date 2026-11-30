@@ -24,8 +24,21 @@ from core.archive_tools import (
     list_workspace_dir,
     resolve_workspace_path,
 )
-from core.compucalitv import CompucaliSearchResult, search_compucalitv, is_compucalitv_url
-from core.animeyt import AnimeYTSearchResult, search_animeyt, is_animeyt_url
+try:
+    from core.compucalitv import CompucaliSearchResult, search_compucalitv, is_compucalitv_url
+except ImportError:
+    CompucaliSearchResult = Any  # type: ignore
+    search_compucalitv = None  # type: ignore
+    def is_compucalitv_url(url: str) -> bool:  # type: ignore
+        return False
+
+try:
+    from core.animeyt import AnimeYTSearchResult, search_animeyt, is_animeyt_url
+except ImportError:
+    AnimeYTSearchResult = Any  # type: ignore
+    search_animeyt = None  # type: ignore
+    def is_animeyt_url(url: str) -> bool:  # type: ignore
+        return False
 from core.database import Database, make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.media_probe import format_mediainfo_report, probe_media

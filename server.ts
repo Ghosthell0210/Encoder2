@@ -77,11 +77,37 @@ async function startServer() {
 
   async function buildZipBuffer(customEnvContent?: string): Promise<Buffer> {
     const zip = new JSZip();
-    const files = getAllBotFiles();
-    for (const file of files) {
-      const isShell = file.path.endsWith('.sh');
-      zip.file(file.path, file.code, isShell ? { unixPermissions: '755' } : undefined);
+    const botSourceDir = path.resolve(process.cwd(), 'bot_source');
+
+    function addDirRecursive(currentDir: string, zipPrefix: string) {
+      if (!fs.existsSync(currentDir)) return;
+      const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.name === '__pycache__' || entry.name === '.git' || entry.name.endsWith('.pyc')) {
+          continue;
+        }
+        const fullPath = path.join(currentDir, entry.name);
+        const relPath = zipPrefix ? `${zipPrefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          addDirRecursive(fullPath, relPath);
+        } else if (entry.isFile()) {
+          const content = fs.readFileSync(fullPath);
+          const isShell = entry.name.endsWith('.sh');
+          zip.file(relPath, content, isShell ? { unixPermissions: '755' } : undefined);
+        }
+      }
     }
+
+    addDirRecursive(botSourceDir, '');
+
+    const manifestFiles = getAllBotFiles();
+    for (const file of manifestFiles) {
+      if (!zip.file(file.path)) {
+        const isShell = file.path.endsWith('.sh');
+        zip.file(file.path, file.code, isShell ? { unixPermissions: '755' } : undefined);
+      }
+    }
+
     if (customEnvContent && customEnvContent.trim().length > 0) {
       zip.file('telegram-bot/.env', customEnvContent.trimEnd() + '\n');
     }

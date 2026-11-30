@@ -21,16 +21,31 @@ import aiohttp
 from aiohttp import web
 
 from config import BotConfig
-from core.compucalitv import (
-    fetch_compucalitv_post,
-    is_compucalitv_url,
-    rank_compucalitv_sources,
-)
-from core.animeyt import (
-    fetch_animeyt_post,
-    is_animeyt_url,
-    rank_animeyt_sources,
-)
+try:
+    from core.compucalitv import (
+        fetch_compucalitv_post,
+        is_compucalitv_url,
+        rank_compucalitv_sources,
+    )
+except ImportError:
+    fetch_compucalitv_post = None  # type: ignore
+    def is_compucalitv_url(url: str) -> bool:  # type: ignore
+        return False
+    def rank_compucalitv_sources(*args: Any, **kwargs: Any) -> tuple[list[str], list[str], list[str]]:  # type: ignore
+        return [], [], []
+
+try:
+    from core.animeyt import (
+        fetch_animeyt_post,
+        is_animeyt_url,
+        rank_animeyt_sources,
+    )
+except ImportError:
+    fetch_animeyt_post = None  # type: ignore
+    def is_animeyt_url(url: str) -> bool:  # type: ignore
+        return False
+    def rank_animeyt_sources(*args: Any, **kwargs: Any) -> tuple[list[str], list[str], list[str]]:  # type: ignore
+        return [], [], []
 from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_curl_cffi, ensure_ytdlp, has_curl_cffi
 from core.ffmpeg_engine import JobCancelledError
 from core.host_extractors import identify_file_host, resolve_host_link
