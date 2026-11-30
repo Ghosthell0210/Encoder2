@@ -13,10 +13,12 @@ from hydrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 if TYPE_CHECKING:
     from core.archive_tools import WorkspaceEntry
+    from core.compucalitv import CompucaliSearchResult
     from core.database import WatchedChannelRecord
     from core.ffmpeg_engine import CompressionOptions
+    from core.resource_monitor import OwnerTelemetry
     from core.series_extractor import SeasonInfo, SeriesCatalog
-    from core.uploader import UrlQualityOption
+    from core.uploader import AudioTrackOption, UrlQualityOption
     from core.web_sniffer import DetectedChapter
 
 DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
@@ -157,12 +159,108 @@ class ProgressUpdater:
                     self._last_edit_at = time.monotonic()
 
 
+class TransferProgressTracker:
+    """Calcula velocidad suavizada (EMA) en B/s y tiempo restante estimado (ETA)."""
+
+    def __init__(self) -> None:
+        now = time.monotonic()
+        self._start_ts = now
+        self._last_ts = now
+        self._last_bytes = 0
+        self._ema_bps = 0.0
+
+    def update(
+        self,
+        done: int,
+        total: int,
+        reported_speed: float = 0.0,
+    ) -> tuple[float, float]:
+        now = time.monotonic()
+        done_i = max(0, int(done))
+        dt = now - self._last_ts
+        inst_bps = 0.0
+        if reported_speed > 0:
+            inst_bps = float(reported_speed)
+        elif dt >= 0.35 and done_i > self._last_bytes:
+            inst_bps = (done_i - self._last_bytes) / dt
+        elif now - self._start_ts >= 0.5 and done_i > 0:
+            inst_bps = done_i / (now - self._start_ts)
+
+        if inst_bps > 0:
+            self._ema_bps = inst_bps if self._ema_bps <= 0 else (0.35 * inst_bps + 0.65 * self._ema_bps)
+        if dt >= 0.35:
+            self._last_ts = now
+            self._last_bytes = done_i
+
+        speed = self._ema_bps
+        eta = 0.0
+        if speed > 64.0 and total > done_i:
+            eta = (total - done_i) / speed
+        return speed, eta
+
+
+def format_progress_card(
+    *,
+    title: str,
+    filename: str = "",
+    percent: float | None = None,
+    done_bytes: int = 0,
+    total_bytes: int = 0,
+    speed_text: str = "",
+    eta_sec: float = 0.0,
+    resolution: str = "",
+    extra_line: str = "",
+    job_id: str = "",
+    owner_telemetry: OwnerTelemetry | None = None,
+) -> str:
+    """Formatea una tarjeta de progreso clara para todos los usuarios + telemetría extra para el dueño."""
+    lines: list[str] = [title, f"`{DIVIDER}`"]
+    if filename:
+        lines.append(f"├ **Archivo:** `{safe_code(filename, 46)}`")
+    if percent is not None:
+        pct = max(0.0, min(100.0, float(percent)))
+        lines.append(f"├ `{render_progress_bar(pct)}` `{pct:.1f}%`")
+    if total_bytes > 0 or done_bytes > 0:
+        if total_bytes > 0:
+            lines.append(f"├ **Datos:** `{human_size(done_bytes)} / {human_size(total_bytes)}`")
+        else:
+            lines.append(f"├ **Datos:** `{human_size(done_bytes)}`")
+
+    spd_lbl = speed_text.strip() or "Calculando..."
+    eta_lbl = human_duration(eta_sec) if eta_sec > 0.5 else "Calculando..."
+    res_lbl = resolution.strip() or "Auto"
+    lines.append(f"├ **Vel:** `{spd_lbl}` · **ETA:** `{eta_lbl}`")
+    lines.append(f"├ **Resolución:** `{safe_code(res_lbl, 28)}`")
+    if extra_line:
+        lines.append(f"├ {extra_line}")
+
+    if owner_telemetry is not None:
+        ram_used = human_size(owner_telemetry.ram_used_bytes)
+        ram_tot = human_size(owner_telemetry.ram_total_bytes)
+        disk_free = human_size(owner_telemetry.disk_free_bytes)
+        lines.append(
+            f"├ **Sistema:** CPU `{owner_telemetry.cpu_pct:.1f}%` · RAM `{ram_used}/{ram_tot}`"
+        )
+        lines.append(
+            f"├ **Disco Libre:** `{disk_free}` · **Hilos:** `{owner_telemetry.active_threads}`"
+        )
+
+    if job_id:
+        lines.append(f"└ **Trabajo:** `{safe_code(job_id, 24)}`")
+    elif len(lines) > 2 and lines[-1].startswith("├ "):
+        lines[-1] = "└ " + lines[-1][2:]
+    return "\n".join(lines)
+
+
 def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineKeyboardMarkup:
     auto_lbl = "⚡ Modo Lotes: ON" if auto_mode else "⚡ Modo Lotes: OFF"
     rows: list[list[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton("📊 Estadísticas", callback_data="menu:stats"),
-            InlineKeyboardButton("📋 Cola", callback_data="menu:queue"),
+            InlineKeyboardButton("🔎 Buscar en CompucaliTV", callback_data="menu:buscar"),
+        ],
+        [
+            InlineKeyboardButton("📊 Mis Estadísticas", callback_data="menu:stats"),
+            InlineKeyboardButton("📋 Cola Activa", callback_data="menu:queue"),
         ],
         [
             InlineKeyboardButton(auto_lbl, callback_data="menu:toggle_auto"),
@@ -170,14 +268,20 @@ def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineK
         ],
         [
             InlineKeyboardButton("📡 Canales en Vivo", callback_data="ch:list"),
-            InlineKeyboardButton("❓ Ayuda", callback_data="menu:help"),
+            InlineKeyboardButton("❓ Guía y Comandos", callback_data="menu:help"),
         ],
     ]
     if is_owner:
         rows.append(
             [
                 InlineKeyboardButton("🛠️ Panel Admin", callback_data="adm:refresh"),
+                InlineKeyboardButton("📈 Monitor /live", callback_data="adm:live"),
+            ]
+        )
+        rows.append(
+            [
                 InlineKeyboardButton("🧪 Auditoría /audit", callback_data="adm:audit"),
+                InlineKeyboardButton("🔄 Actualizar GitHub", callback_data="adm:update"),
             ]
         )
     return InlineKeyboardMarkup(rows)
@@ -280,8 +384,27 @@ def build_url_quality_keyboard(
     job_id: str,
     qualities: list[UrlQualityOption],
     has_chapters: bool = False,
+    audio_tracks: list[AudioTrackOption] | None = None,
+    selected_audio_lang: str = "",
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
+    if audio_tracks and len(audio_tracks) > 1:
+        audio_row: list[InlineKeyboardButton] = []
+        for tr in audio_tracks[:6]:
+            is_sel = (selected_audio_lang == tr.lang_code) or (not selected_audio_lang and tr == audio_tracks[0])
+            prefix = "✅" if is_sel else "🔊"
+            audio_row.append(
+                InlineKeyboardButton(
+                    f"{prefix} {tr.label[:14]}",
+                    callback_data=f"urlq:alang:{job_id}:{tr.lang_code[:12]}",
+                )
+            )
+            if len(audio_row) == 3:
+                rows.append(audio_row)
+                audio_row = []
+        if audio_row:
+            rows.append(audio_row)
+
     for q in qualities[:6]:
         size_txt = f" (~{human_size(q.estimated_bytes)})" if q.estimated_bytes > 0 else ""
         rows.append(
@@ -580,4 +703,63 @@ def build_ls_keyboard(entries: list[WorkspaceEntry], rel_path: str) -> InlineKey
             )
 
     rows.append([InlineKeyboardButton("🔄 Refrescar /ls", callback_data=f"ls:open:{rel_path}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_compucali_search_keyboard(
+    search_id: str,
+    results: list[CompucaliSearchResult],
+    active_filter: str = "all",
+    page: int = 0,
+    per_page: int = 6,
+) -> InlineKeyboardMarkup:
+    """Construye teclado interactivo para resultados de búsqueda en CompucaliTV."""
+    filtered = (
+        results
+        if active_filter == "all"
+        else [r for r in results if r.post_type == active_filter]
+    )
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = filtered[start : start + per_page]
+
+    def _flt_lbl(code: str, lbl: str) -> str:
+        return f"✅ {lbl}" if active_filter == code else lbl
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(_flt_lbl("all", "Todo"), callback_data=f"ccv:flt:{search_id}:all"),
+            InlineKeyboardButton(_flt_lbl("movies", "Pelis"), callback_data=f"ccv:flt:{search_id}:movies"),
+            InlineKeyboardButton(_flt_lbl("tvshows", "Series"), callback_data=f"ccv:flt:{search_id}:tvshows"),
+            InlineKeyboardButton(_flt_lbl("animes", "Animes"), callback_data=f"ccv:flt:{search_id}:animes"),
+        ]
+    ]
+
+    icon_map = {"movies": "🎬", "tvshows": "📺", "animes": "🌸"}
+    for item in slice_items:
+        icon = icon_map.get(item.post_type, "🎬")
+        lbl = f"{icon} {item.title}"
+        if item.year and item.year not in item.title:
+            lbl = f"{lbl} ({item.year})"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"ccv:pick:{search_id}:{item.post_id}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"ccv:pg:{search_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"ccv:noop:{search_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"ccv:pg:{search_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"ccv:cancel:{search_id}")])
     return InlineKeyboardMarkup(rows)

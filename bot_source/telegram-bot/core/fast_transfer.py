@@ -157,11 +157,12 @@ class FastTransferPool:
     ) -> InputFileBig | InputFile:
         """Sube un archivo al servidor MTProto en partes paralelas de 512 KiB."""
         total_size = file_path.stat().st_size
-        is_big = total_size > 10 * 1024 * 1024
+        is_big = total_size > 50 * 1024 * 1024
         part_size = UPLOAD_PART_SIZE
         part_count = max(1, math.ceil(total_size / part_size))
         file_id = int.from_bytes(secrets.token_bytes(8), "big", signed=True)
 
+        self.workers = max(2, int(self.workers))
         sem = asyncio.Semaphore(self.workers)
         uploaded = 0
         prog_lock = asyncio.Lock()
@@ -192,23 +193,47 @@ class FastTransferPool:
                                 file_part=part_idx,
                                 bytes=chunk,
                             )
-                        await self.client.invoke(req, sleep_threshold=30)
+                        await asyncio.wait_for(self.client.invoke(req, sleep_threshold=30), timeout=60)
                         async with prog_lock:
                             uploaded += len(chunk)
                             if on_progress:
                                 await on_progress(uploaded, total_size)
                         return
                     except FloodWait as fw:
+                        logger.warning(
+                            "FloodWait subiendo parte %d (intento %d/4) [%s]: %s",
+                            part_idx, attempt + 1, type(fw).__name__, fw,
+                        )
                         await asyncio.sleep(min(float(fw.value) + 1.0, 35.0))
-                    except Exception:
+                    except Exception as exc:
+                        logger.warning(
+                            "Error subiendo parte %d (intento %d/4) [%s]: %s",
+                            part_idx, attempt + 1, type(exc).__name__, exc,
+                        )
                         if attempt == 3:
                             raise
                         await asyncio.sleep(0.8 * (attempt + 1))
 
-        await asyncio.gather(*(_send_part(i) for i in range(part_count)))
-        if is_big:
-            return InputFileBig(id=file_id, parts=part_count, name=file_path.name)
-        return InputFile(id=file_id, parts=part_count, name=file_path.name, md5_checksum="")
+        try:
+            await asyncio.gather(*(_send_part(i) for i in range(part_count)))
+            if is_big:
+                return InputFileBig(id=file_id, parts=part_count, name=file_path.name)
+            return InputFile(id=file_id, parts=part_count, name=file_path.name, md5_checksum="")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Pool paralelo falló [%s]: %s; usando subida estándar.",
+                type(exc).__name__, exc,
+                exc_info=True,
+            )
+            self.workers = max(2, int(self.workers))
+            if hasattr(self.client, "save_file"):
+                return await self.client.save_file(
+                    str(file_path),
+                    progress=_wrap_hydro_cb(on_progress, cancel_event),
+                )
+            raise
 
 
 def _wrap_hydro_cb(

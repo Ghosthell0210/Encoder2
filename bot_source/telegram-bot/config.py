@@ -220,6 +220,7 @@ class BotConfig:
     max_ram_gb: float = 4.0
     max_disk_gb: float = 30.0
     disk_reserve_gb: float = 2.0
+    max_extract_gb: float = 20.0
     max_concurrent_jobs: int = 1
     fast_transfer_workers: int = 6
     cpu_auto_detected: bool = False
@@ -342,6 +343,7 @@ class BotConfig:
             max_ram_gb=max_ram_gb,
             max_disk_gb=max_disk_gb,
             disk_reserve_gb=max(0.5, _env_float("DISK_RESERVE_GB", 2.0)),
+            max_extract_gb=max(1.0, _env_float("MAX_EXTRACT_GB", 20.0)),
             max_concurrent_jobs=max_concurrent,
             fast_transfer_workers=max(2, min(12, _env_int("FAST_TRANSFER_WORKERS", 6))),
             cpu_auto_detected=cpu_auto,

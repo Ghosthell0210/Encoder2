@@ -196,4 +196,4 @@ async def download_torrent_or_magnet(
             try:
                 session.remove_torrent(handle)
             except Exception:
-                pass
+                logger.warning("Error removiendo torrent de la sesión libtorrent", exc_info=True)

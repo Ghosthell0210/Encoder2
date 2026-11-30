@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import math
 from pathlib import Path
 
@@ -211,3 +212,65 @@ def compute_sha256(file_path: Path) -> str:
         for chunk in iter(lambda: fp.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+async def verify_video_segment(segment_path: Path) -> tuple[bool, str]:
+    """Verifica que un segmento comprimido es legible, tiene video y no está truncado/corrupto."""
+    if not segment_path.is_file():
+        return False, "El archivo del segmento no existe."
+    try:
+        sz = segment_path.stat().st_size
+    except OSError as exc:
+        return False, f"No se pudo leer el tamaño del segmento ({exc})."
+    if sz < 1024:
+        return False, f"Segmento demasiado pequeño ({sz} bytes)."
+
+    probe_cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-print_format", "json",
+        "-show_entries", "stream=codec_type,width,height:format=duration",
+        str(segment_path),
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *probe_cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=20)
+        if proc.returncode != 0:
+            tail = err.decode("utf-8", errors="replace").strip()[:160]
+            return False, f"ffprobe rechazó el segmento ({tail or proc.returncode})."
+        data = json.loads(out.decode("utf-8", errors="replace"))
+        streams = data.get("streams") or []
+        v_streams = [s for s in streams if s.get("codec_type") == "video"]
+        if not v_streams:
+            return False, "El segmento no contiene pista de video."
+        if int(v_streams[0].get("width") or 0) <= 0 or int(v_streams[0].get("height") or 0) <= 0:
+            return False, "Dimensiones de video inválidas en el segmento."
+        dur = float((data.get("format") or {}).get("duration") or 0.0)
+        if dur <= 0.2:
+            return False, "Duración nula o corrupta en el segmento."
+    except Exception as exc:
+        return False, f"Error inspeccionando segmento ({exc})."
+
+    # Comprobación rápida de cabecera y cola de frames para detectar moov/tramas corruptas
+    for args in (
+        ["ffmpeg", "-v", "error", "-t", "1.0", "-i", str(segment_path), "-f", "null", "-"],
+        ["ffmpeg", "-v", "error", "-sseof", "-1.5", "-i", str(segment_path), "-f", "null", "-"],
+    ):
+        try:
+            dproc = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, derr = await asyncio.wait_for(dproc.communicate(), timeout=25)
+            if dproc.returncode != 0:
+                msg = derr.decode("utf-8", errors="replace").strip()[:160]
+                return False, f"Trama corrupta detectada ({msg or dproc.returncode})."
+        except Exception as exc:
+            return False, f"Fallo verificando tramas ({exc})."
+
+    return True, ""

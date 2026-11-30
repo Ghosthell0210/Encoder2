@@ -9,21 +9,34 @@ import logging
 import re
 import secrets
 import shlex
+import shutil
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import aiohttp
 from aiohttp import web
 
 from config import BotConfig
+from core.compucalitv import (
+    fetch_compucalitv_post,
+    is_compucalitv_url,
+    rank_compucalitv_sources,
+)
 from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_curl_cffi, ensure_ytdlp, has_curl_cffi
 from core.ffmpeg_engine import JobCancelledError
 from core.host_extractors import identify_file_host, resolve_host_link
-from core.web_sniffer import parse_hls_master_text, sniff_web_media, write_netscape_cookies
+from core.torrent_downloader import download_torrent_or_magnet
+from core.web_sniffer import (
+    _validate_external_url,
+    extract_media_resolution_hint,
+    parse_hls_master_text,
+    sniff_web_media,
+    write_netscape_cookies,
+)
 
 logger = logging.getLogger("hydrocompress.uploader")
 
@@ -45,6 +58,13 @@ class UrlQualityOption:
 
 
 @dataclass(slots=True)
+class AudioTrackOption:
+    lang_code: str
+    label: str
+    format_selector: str = ""
+
+
+@dataclass(slots=True)
 class UrlProbeResult:
     url: str
     title: str
@@ -56,6 +76,7 @@ class UrlProbeResult:
     extractor_key: str = ""
     media_id: str = ""
     qualities: list[UrlQualityOption] = field(default_factory=list)
+    audio_tracks: list[AudioTrackOption] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
     cookies: list[dict[str, Any]] = field(default_factory=list)
     rescued_by_playwright: bool = False
@@ -100,27 +121,40 @@ def _estimate_stream_bytes(fmt: dict[str, Any], duration_sec: float, height: int
 
 
 async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> tuple[bool, int, str]:
+    url = _validate_external_url(url)
     hdrs = {"User-Agent": _UA, **(headers or {})}
     timeout = aiohttp.ClientTimeout(total=15)
     try:
+        cur_url = url
         async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
-            async with sess.head(url, allow_redirects=True) as resp:
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                clen = int(resp.headers.get("Content-Length") or 0)
-                disp = resp.headers.get("Content-Disposition") or ""
-                fname = ""
-                m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\n]+)', disp, re.IGNORECASE)
-                if m:
-                    fname = unquote(m.group(1).strip())
-                if not fname:
-                    fname = unquote(urlparse(str(resp.url)).path.rsplit("/", 1)[-1])
-                is_media = (
-                    ctype.startswith(("video/", "audio/", "application/octet-stream"))
-                    or any(fname.lower().endswith(ext) for ext in (".mp4", ".mkv", ".webm", ".avi", ".mov", ".zip", ".rar", ".7z"))
-                )
-                return is_media and resp.status < 400, clen, fname
+            for _hop in range(8):
+                cur_url = _validate_external_url(cur_url)
+                async with sess.head(cur_url, allow_redirects=False) as resp:
+                    if resp.status in {301, 302, 303, 307, 308}:
+                        loc = resp.headers.get("Location")
+                        if not loc:
+                            break
+                        cur_url = _validate_external_url(urljoin(cur_url, loc))
+                        continue
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    clen = int(resp.headers.get("Content-Length") or 0)
+                    disp = resp.headers.get("Content-Disposition") or ""
+                    fname = ""
+                    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\n]+)', disp, re.IGNORECASE)
+                    if m:
+                        fname = unquote(m.group(1).strip())
+                    if not fname:
+                        fname = unquote(urlparse(cur_url).path.rsplit("/", 1)[-1])
+                    is_media = (
+                        ctype.startswith(("video/", "audio/", "application/octet-stream"))
+                        or any(fname.lower().endswith(ext) for ext in (".mp4", ".mkv", ".webm", ".avi", ".mov", ".zip", ".rar", ".7z"))
+                    )
+                    return is_media and resp.status < 400, clen, fname
+    except ValueError:
+        raise
     except Exception:
         return False, 0, ""
+    return False, 0, ""
 
 
 def _split_ytdlp_cmd(ytdlp_cmd: str) -> list[str]:
@@ -128,24 +162,49 @@ def _split_ytdlp_cmd(ytdlp_cmd: str) -> list[str]:
 
 
 async def _fetch_text_resilient(url: str, headers: dict[str, str] | None = None) -> str:
+    url = _validate_external_url(url)
     hdrs = {"User-Agent": _UA, **(headers or {})}
     if has_curl_cffi():
         try:
             from curl_cffi.requests import AsyncSession
 
+            cur_url = url
             async with AsyncSession(impersonate="chrome", timeout=20) as sess:
-                resp = await sess.get(url, headers=hdrs, allow_redirects=True)
-                if resp.status_code < 400:
-                    return resp.text
+                for _hop in range(8):
+                    cur_url = _validate_external_url(cur_url)
+                    resp = await sess.get(cur_url, headers=hdrs, allow_redirects=False)
+                    if resp.status_code in {301, 302, 303, 307, 308}:
+                        loc = resp.headers.get("location") or resp.headers.get("Location")
+                        if not loc:
+                            break
+                        cur_url = _validate_external_url(urljoin(cur_url, loc))
+                        continue
+                    if resp.status_code < 400:
+                        return resp.text
+                    break
+        except ValueError:
+            raise
         except Exception:
-            pass
+            logger.warning("Error en _fetch_text_resilient con curl_cffi", exc_info=True)
     try:
+        cur_url = url
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), headers=hdrs) as sess:
-            async with sess.get(url, allow_redirects=True) as resp:
-                if resp.status < 400:
-                    return await resp.text(errors="replace")
+            for _hop in range(8):
+                cur_url = _validate_external_url(cur_url)
+                async with sess.get(cur_url, allow_redirects=False) as resp:
+                    if resp.status in {301, 302, 303, 307, 308}:
+                        loc = resp.headers.get("Location")
+                        if not loc:
+                            break
+                        cur_url = _validate_external_url(urljoin(cur_url, loc))
+                        continue
+                    if resp.status < 400:
+                        return await resp.text(errors="replace")
+                    break
+    except ValueError:
+        raise
     except Exception:
-        pass
+        logger.warning("Error en _fetch_text_resilient con aiohttp", exc_info=True)
     return ""
 
 
@@ -186,6 +245,84 @@ async def _run_ytdlp_json_probe(
         return 1, None, err_txt
 
 
+_AUDIO_LANG_LABELS: dict[str, str] = {
+    "es": "Español",
+    "spa": "Español",
+    "en": "Inglés",
+    "eng": "Inglés",
+    "ja": "Japonés",
+    "jpn": "Japonés",
+    "pt": "Portugués",
+    "por": "Portugués",
+    "fr": "Francés",
+    "fra": "Francés",
+    "fre": "Francés",
+    "de": "Alemán",
+    "deu": "Alemán",
+    "ger": "Alemán",
+    "it": "Italiano",
+    "ita": "Italiano",
+    "zh": "Chino",
+    "zho": "Chino",
+    "chi": "Chino",
+    "ko": "Coreano",
+    "kor": "Coreano",
+    "ru": "Ruso",
+    "rus": "Ruso",
+}
+
+
+def _extract_audio_tracks_from_formats(formats: list[dict[str, Any]]) -> list[AudioTrackOption]:
+    by_lang: dict[str, AudioTrackOption] = {}
+    for fmt in formats:
+        acodec = fmt.get("acodec")
+        if acodec in (None, "none"):
+            continue
+        raw_lang = str(fmt.get("language") or "").strip()
+        if not raw_lang or raw_lang.lower() in {"und", "unknown", "none"}:
+            continue
+        clean_code = re.sub(r"[^a-zA-Z0-9_-]", "", raw_lang.lower())[:12]
+        if not clean_code or clean_code in by_lang:
+            continue
+        base_code = clean_code.split("-", 1)[0].split("_", 1)[0]
+        label = _AUDIO_LANG_LABELS.get(clean_code) or _AUDIO_LANG_LABELS.get(base_code) or clean_code.upper()
+        by_lang[clean_code] = AudioTrackOption(
+            lang_code=clean_code,
+            label=label,
+            format_selector=f"ba[language^={clean_code}]",
+        )
+    tracks = list(by_lang.values())
+    return tracks if len(tracks) > 1 else []
+
+
+def _extract_audio_tracks_from_hls(master_text: str) -> list[AudioTrackOption]:
+    by_lang: dict[str, AudioTrackOption] = {}
+    for line in (master_text or "").splitlines():
+        if "TYPE=AUDIO" not in line.upper():
+            continue
+        m_lang = re.search(r'LANGUAGE="([^"]+)"', line, re.IGNORECASE)
+        m_name = re.search(r'NAME="([^"]+)"', line, re.IGNORECASE)
+        raw_lang = (m_lang.group(1) if m_lang else "").strip()
+        if not raw_lang or raw_lang.lower() in {"und", "unknown"}:
+            continue
+        clean_code = re.sub(r"[^a-zA-Z0-9_-]", "", raw_lang.lower())[:12]
+        if not clean_code or clean_code in by_lang:
+            continue
+        base_code = clean_code.split("-", 1)[0].split("_", 1)[0]
+        label = (
+            _AUDIO_LANG_LABELS.get(clean_code)
+            or _AUDIO_LANG_LABELS.get(base_code)
+            or (m_name.group(1).strip()[:16] if m_name else clean_code.upper())
+        )
+        by_lang[clean_code] = AudioTrackOption(
+            lang_code=clean_code,
+            label=label,
+            format_selector=f"ba[language^={clean_code}]",
+        )
+    tracks = list(by_lang.values())
+    return tracks if len(tracks) > 1 else []
+
+
 def _probe_from_ytdlp_json(
     url: str,
     data: dict[str, Any],
@@ -199,9 +336,17 @@ def _probe_from_ytdlp_json(
     extractor_key = str(data.get("extractor_key") or "").lower()
     media_id = str(data.get("id") or "")
 
+    formats = list(data.get("formats") or [])
     by_height: dict[int, UrlQualityOption] = {}
-    for fmt in data.get("formats") or []:
-        if fmt.get("vcodec") in (None, "none"):
+    for fmt in formats:
+        if fmt.get("vcodec") == "none":
+            continue
+        fmt_id = str(fmt.get("format_id") or "").strip().lower()
+        fmt_note = str(fmt.get("format_note") or "").strip().lower()
+        fmt_ext = str(fmt.get("ext") or "").strip().lower()
+        if fmt_note == "timeline" or fmt_id.startswith("timeline"):
+            continue
+        if fmt_ext in {"jpg", "jpeg", "png", "webp", "mhtml", "vtt"}:
             continue
         h = int(fmt.get("height") or 0)
         if h <= 0:
@@ -210,7 +355,11 @@ def _probe_from_ytdlp_json(
         prev = by_height.get(h)
         if prev is None or (est > 0 and (prev.estimated_bytes == 0 or est < prev.estimated_bytes)):
             by_height[h] = UrlQualityOption(
-                format_id=f"bv*[height<={h}]+ba/b[height<={h}]/best",
+                format_id=(
+                    f"bv*[format_id!^=timeline][format_note!=Timeline][height<={h}]+ba/"
+                    f"b[format_id!^=timeline][format_note!=Timeline][height<={h}]/"
+                    "best[format_id!^=timeline][format_note!=Timeline]"
+                ),
                 height=h,
                 label=f"{h}p",
                 estimated_bytes=est,
@@ -222,6 +371,8 @@ def _probe_from_ytdlp_json(
         if qualities[i - 1].estimated_bytes > 0 and qualities[i].estimated_bytes > qualities[i - 1].estimated_bytes:
             qualities[i].estimated_bytes = int(qualities[i - 1].estimated_bytes * 0.72)
 
+    audio_tracks = _extract_audio_tracks_from_formats(formats)
+
     return UrlProbeResult(
         url=url,
         title=title,
@@ -230,6 +381,7 @@ def _probe_from_ytdlp_json(
         extractor_key=extractor_key,
         media_id=media_id,
         qualities=qualities[:6],
+        audio_tracks=audio_tracks,
         headers=dict(headers or {}),
         cookies=list(cookies or []),
         rescued_by_playwright=rescued_by_playwright,
@@ -238,13 +390,54 @@ def _probe_from_ytdlp_json(
 
 async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
     """Inspecciona enlace vía extractores, HTTP HEAD, yt-dlp (+curl-cffi) y rescate Playwright Chromium."""
+    url = _validate_external_url(url)
+    if is_compucalitv_url(url):
+        try:
+            ccv_post = await fetch_compucalitv_post(url)
+            if ccv_post is not None:
+                by_height: dict[int, UrlQualityOption] = {}
+                for dl in ccv_post.downloads:
+                    if dl.height <= 0:
+                        continue
+                    prev = by_height.get(dl.height)
+                    if prev is None or (dl.size_bytes > 0 and (prev.estimated_bytes == 0 or dl.size_bytes < prev.estimated_bytes)):
+                        by_height[dl.height] = UrlQualityOption(
+                            format_id=dl.url,
+                            height=dl.height,
+                            label=f"{dl.height}p",
+                            estimated_bytes=dl.size_bytes,
+                        )
+                for ps in ccv_post.player_sources:
+                    h = ps.height or 1080
+                    if h > 0 and h not in by_height:
+                        by_height[h] = UrlQualityOption(
+                            format_id=ps.url,
+                            height=h,
+                            label=f"{h}p",
+                        )
+                qualities = sorted(by_height.values(), key=lambda q: q.height, reverse=True)[:6]
+                return UrlProbeResult(
+                    url=ccv_post.url,
+                    title=ccv_post.title or "CompucaliTV",
+                    duration=float(ccv_post.runtime_min * 60) if ccv_post.runtime_min > 0 else 0.0,
+                    extractor_key="compucalitv",
+                    media_id=str(ccv_post.post_id),
+                    qualities=qualities,
+                    rescued_by_playwright=True,
+                )
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.debug("Probe dedicado CompucaliTV falló (%s): %s", url[:60], exc)
+
     host = identify_file_host(url)
     if host:
         try:
             ext_res = await resolve_host_link(url)
             if ext_res:
+                ext_direct = _validate_external_url(ext_res.direct_url)
                 return UrlProbeResult(
-                    url=ext_res.direct_url,
+                    url=ext_direct,
                     title=ext_res.filename or host,
                     is_direct_file=True,
                     direct_size=ext_res.size_bytes,
@@ -252,6 +445,8 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     extractor_key=host,
                     headers=ext_res.headers,
                 )
+        except ValueError:
+            raise
         except Exception as exc:
             logger.debug("Extractor %s falló, probando yt-dlp/HEAD (%s)", host, exc)
 
@@ -288,10 +483,12 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
     try:
         sniff = await sniff_web_media(url, bin_dir=bin_dir)
         if sniff.media_urls:
-            stream_url = sniff.media_urls[0]
+            stream_url = _validate_external_url(sniff.media_urls[0])
             qualities: list[UrlQualityOption] = []
+            audio_tracks: list[AudioTrackOption] = []
             if ".m3u8" in stream_url.lower():
                 m3u8_txt = await _fetch_text_resilient(stream_url, sniff.headers)
+                audio_tracks = _extract_audio_tracks_from_hls(m3u8_txt)
                 for v in parse_hls_master_text(m3u8_txt, stream_url)[:6]:
                     if v.height > 0:
                         qualities.append(
@@ -301,10 +498,24 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                                 label=v.label,
                             )
                         )
+            if not qualities and len(sniff.media_urls) > 1:
+                by_h: dict[int, UrlQualityOption] = {}
+                for m_u in sniff.media_urls:
+                    h = extract_media_resolution_hint(m_u)
+                    if h > 0 and h not in by_h:
+                        by_h[h] = UrlQualityOption(
+                            format_id=m_u,
+                            height=h,
+                            label=f"{h}p",
+                        )
+                if by_h:
+                    qualities = sorted(by_h.values(), key=lambda q: q.height, reverse=True)[:6]
+
             return UrlProbeResult(
                 url=stream_url,
                 title=sniff.title or "video_url",
                 qualities=qualities,
+                audio_tracks=audio_tracks,
                 headers=sniff.headers,
                 cookies=sniff.cookies,
                 rescued_by_playwright=True,
@@ -317,6 +528,8 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                 cookies=sniff.cookies,
                 rescued_by_playwright=True,
             )
+    except ValueError:
+        raise
     except Exception as exc:
         logger.debug("Rescate Playwright en probe falló: %s", exc)
 
@@ -370,57 +583,141 @@ async def _stream_direct_http_or_curl(
     expected_size: int = 0,
     on_progress: DownloadProgressCb | None = None,
 ) -> Path:
-    done = 0
-    t0 = time.monotonic()
-    last_cb = 0.0
+    url = _validate_external_url(url)
+
+    def _parse_total(hdrs: Any, status_code: int, resume_offset: int) -> int:
+        cr = str(hdrs.get("Content-Range") or hdrs.get("content-range") or "")
+        m_cr = re.search(r"/(\d+)\s*$", cr)
+        if m_cr:
+            return int(m_cr.group(1))
+        raw_clen = hdrs.get("Content-Length") or hdrs.get("content-length") or 0
+        clen = int(raw_clen) if str(raw_clen).isdigit() else 0
+        if status_code == 206 and resume_offset > 0 and clen > 0:
+            return resume_offset + clen
+        return clen or expected_size or 0
 
     if has_curl_cffi():
         try:
             from curl_cffi.requests import AsyncSession
 
             async with AsyncSession(impersonate="chrome", timeout=180) as sess:
-                async with sess.stream("GET", url, headers=headers, allow_redirects=True) as resp:
-                    if resp.status_code < 400:
-                        total = int(resp.headers.get("content-length") or expected_size or 0)
-                        with out_path.open("wb") as fp:
-                            async for chunk in resp.aiter_content(chunk_size=256 * 1024):
-                                if cancel_event.is_set():
-                                    raise JobCancelledError("Descarga cancelada por el usuario.")
-                                if not chunk:
-                                    continue
-                                fp.write(chunk)
-                                done += len(chunk)
-                                now = time.monotonic()
-                                if on_progress and (now - last_cb >= 1.5 or (total > 0 and done >= total)):
-                                    last_cb = now
-                                    await on_progress(done, total, done / max(0.2, now - t0))
-                        if out_path.is_file() and out_path.stat().st_size > 0:
-                            return out_path
-        except JobCancelledError:
+                for attempt in range(4):
+                    resume_from = out_path.stat().st_size if out_path.is_file() else 0
+                    req_headers = dict(headers)
+                    if resume_from > 0:
+                        req_headers["Range"] = f"bytes={resume_from}-"
+                    cur_url = _validate_external_url(url)
+                    for _hop in range(8):
+                        async with sess.stream("GET", cur_url, headers=req_headers, allow_redirects=False) as resp:
+                            if resp.status_code in (301, 302, 303, 307, 308):
+                                loc = resp.headers.get("Location") or resp.headers.get("location")
+                                if not loc:
+                                    break
+                                cur_url = _validate_external_url(urljoin(cur_url, str(loc)))
+                                continue
+                            if resp.status_code >= 400:
+                                cur_url = ""
+                                break
+                            if resp.status_code == 200:
+                                mode = "wb"
+                                done = 0
+                            else:
+                                mode = "ab" if resume_from > 0 else "wb"
+                                done = resume_from if mode == "ab" else 0
+                            total = _parse_total(resp.headers, resp.status_code, done)
+                            t0 = time.monotonic()
+                            last_cb = 0.0
+                            with out_path.open(mode) as fp:
+                                async for chunk in resp.aiter_content(chunk_size=256 * 1024):
+                                    if cancel_event.is_set():
+                                        raise JobCancelledError("Descarga cancelada por el usuario.")
+                                    if not chunk:
+                                        continue
+                                    fp.write(chunk)
+                                    done += len(chunk)
+                                    now = time.monotonic()
+                                    if on_progress and (now - last_cb >= 1.5 or (total > 0 and done >= total)):
+                                        last_cb = now
+                                        await on_progress(done, total, done / max(0.2, now - t0))
+                            if total > 0 and done < total:
+                                if attempt < 3:
+                                    logger.warning(
+                                        "Descarga curl_cffi incompleta (%d de %d), reintentando (%d/3)...",
+                                        done, total, attempt + 1,
+                                    )
+                                    cur_url = "__RETRY__"
+                                    break
+                                raise RuntimeError(f"descarga incompleta: {done} de {total}")
+                            if out_path.is_file() and out_path.stat().st_size > 0:
+                                return out_path
+                            cur_url = ""
+                            break
+                    if cur_url == "__RETRY__":
+                        continue
+                    if not cur_url:
+                        break
+        except (JobCancelledError, ValueError):
             raise
         except Exception as exc:
             logger.debug("curl_cffi stream fallback a aiohttp (%s)", exc)
 
     timeout = aiohttp.ClientTimeout(total=None, sock_read=120)
-    done = 0
-    t0 = time.monotonic()
-    last_cb = 0.0
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
-        async with sess.get(url, allow_redirects=True) as resp:
-            if resp.status >= 400:
-                raise RuntimeError(f"Error HTTP {resp.status} al descargar enlace.")
-            total = int(resp.headers.get("Content-Length") or expected_size or 0)
-            with out_path.open("wb") as fp:
-                async for chunk in resp.content.iter_chunked(256 * 1024):
-                    if cancel_event.is_set():
-                        raise JobCancelledError("Descarga cancelada por el usuario.")
-                    fp.write(chunk)
-                    done += len(chunk)
-                    now = time.monotonic()
-                    if on_progress and (now - last_cb >= 1.5 or (total > 0 and done >= total)):
-                        last_cb = now
-                        speed = done / max(0.2, now - t0)
-                        await on_progress(done, total, speed)
+        for attempt in range(4):
+            resume_from = out_path.stat().st_size if out_path.is_file() else 0
+            req_headers = dict(headers)
+            if resume_from > 0:
+                req_headers["Range"] = f"bytes={resume_from}-"
+            cur_url = _validate_external_url(url)
+            retry_attempt = False
+            for _hop in range(8):
+                async with sess.get(cur_url, headers=req_headers, allow_redirects=False) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("Location") or resp.headers.get("location")
+                        if not loc:
+                            raise RuntimeError("Redirección HTTP sin cabecera Location.")
+                        cur_url = _validate_external_url(urljoin(cur_url, str(loc)))
+                        continue
+                    if resp.status >= 400:
+                        raise RuntimeError(f"Error HTTP {resp.status} al descargar enlace.")
+                    if resp.status == 200:
+                        mode = "wb"
+                        done = 0
+                    elif resp.status == 206:
+                        mode = "ab" if resume_from > 0 else "wb"
+                        done = resume_from if mode == "ab" else 0
+                    else:
+                        mode = "wb"
+                        done = 0
+                    total = _parse_total(resp.headers, resp.status, done)
+                    t0 = time.monotonic()
+                    last_cb = 0.0
+                    with out_path.open(mode) as fp:
+                        async for chunk in resp.content.iter_chunked(256 * 1024):
+                            if cancel_event.is_set():
+                                raise JobCancelledError("Descarga cancelada por el usuario.")
+                            if not chunk:
+                                continue
+                            fp.write(chunk)
+                            done += len(chunk)
+                            now = time.monotonic()
+                            if on_progress and (now - last_cb >= 1.5 or (total > 0 and done >= total)):
+                                last_cb = now
+                                speed = done / max(0.2, now - t0)
+                                await on_progress(done, total, speed)
+                    if total > 0 and done < total:
+                        if attempt < 3:
+                            logger.warning(
+                                "Descarga HTTP incompleta (%d de %d), reintentando con Range (%d/3)...",
+                                done, total, attempt + 1,
+                            )
+                            retry_attempt = True
+                            break
+                        raise RuntimeError(f"descarga incompleta: {done} de {total}")
+                    return out_path
+            if retry_attempt:
+                continue
+            raise RuntimeError("Demasiadas redirecciones HTTP al descargar enlace.")
     return out_path
 
 
@@ -434,17 +731,31 @@ async def _run_ytdlp_download(
     cookies_file: Path | None = None,
     impersonate: bool = False,
     on_progress: DownloadProgressCb | None = None,
+    audio_lang: str | None = None,
 ) -> tuple[int, Path | None, str]:
-    fmt_arg = (
-        f"bv*[height<={max_height}]+ba/b[height<={max_height}]/best"
-        if max_height
-        else "bv*+ba/best"
-    )
+    url = _validate_external_url(url)
+    safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", audio_lang or "")
+    h_filt = f"[height<={max_height}]" if max_height else ""
+    base_filt = f"[format_id!^=timeline][format_note!=Timeline]{h_filt}"
+    if safe_lang:
+        fmt_arg = (
+            f"bv*{base_filt}+ba[language^={safe_lang}]/"
+            f"bv*{base_filt}+ba/"
+            f"b{base_filt}/"
+            "best[format_id!^=timeline][format_note!=Timeline]"
+        )
+    else:
+        fmt_arg = (
+            f"bv*{base_filt}+ba/"
+            f"b{base_filt}/"
+            "best[format_id!^=timeline][format_note!=Timeline]"
+        )
     out_tpl = str(dest_dir / "%(title).80s.%(ext)s")
     cmd = [
         *_split_ytdlp_cmd(ytdlp),
         "-f", fmt_arg,
-        "--merge-output-format", "mp4",
+        "-S", "res,fps,vcodec:vp9",
+        "--merge-output-format", "webm/mp4",
         "--newline",
         "--no-playlist",
         "-o", out_tpl,
@@ -508,24 +819,35 @@ async def _resolve_hls_variant_for_height(
     max_height: int | None,
 ) -> str:
     """Selecciona la variante HLS nativa <= max_height o la mejor nativa disponible sin recodificar."""
-    if not max_height or max_height <= 0 or ".m3u8" not in stream_url.lower():
+    if ".m3u8" not in stream_url.lower():
         return stream_url
     try:
         m3u8_txt = await _fetch_text_resilient(stream_url, headers)
         variants = parse_hls_master_text(m3u8_txt, stream_url)
         with_height = [v for v in variants if v.height > 0]
         if not with_height:
+            if variants:
+                best_bw = max(variants, key=lambda v: v.bandwidth)
+                logger.info("Variante HLS sin etiqueta de altura, seleccionada por ancho de banda (%d kbps): %s", best_bw.bandwidth // 1000, best_bw.url[:80])
+                return best_bw.url
             return stream_url
-        fitting = [v for v in with_height if v.height <= max_height]
-        if fitting:
-            chosen = max(fitting, key=lambda v: (v.height, v.bandwidth))
-            logger.info("Variante HLS seleccionada (%dp para tope %dp): %s", chosen.height, max_height, chosen.url[:80])
-            return chosen.url
-        best_native = max(with_height, key=lambda v: (v.height, v.bandwidth))
-        logger.info("Sin variante <=%dp en HLS; usando mejor nativa (%dp) sin recodificar.", max_height, best_native.height)
-        return best_native.url
+
+        if max_height and max_height > 0:
+            fitting = [v for v in with_height if v.height <= max_height]
+            if fitting:
+                chosen = max(fitting, key=lambda v: (v.height, v.bandwidth))
+                logger.info("Variante HLS seleccionada (%dp para tope %dp): %s", chosen.height, max_height, chosen.url[:80])
+                return chosen.url
+            best_native = max(with_height, key=lambda v: (v.height, v.bandwidth))
+            logger.info("Sin variante <=%dp en HLS; usando mejor nativa (%dp) sin recodificar.", max_height, best_native.height)
+            return best_native.url
+        else:
+            # max_height <= 0 o None -> Selección de MÁXIMA resolución nativa
+            best_native = max(with_height, key=lambda v: (v.height, v.bandwidth))
+            logger.info("Máxima resolución HLS seleccionada (%dp, %d kbps): %s", best_native.height, best_native.bandwidth // 1000, best_native.url[:80])
+            return best_native.url
     except Exception as exc:
-        logger.debug("No se pudo seleccionar variante HLS para %dp: %s", max_height, exc)
+        logger.debug("No se pudo seleccionar variante HLS para %s: %s", max_height, exc)
         return stream_url
 
 
@@ -558,6 +880,83 @@ async def _ffmpeg_stream_copy_download(
     return None
 
 
+async def _sort_candidates_by_resolution_and_size(
+    candidates: list[str],
+    max_height: int | None,
+    headers: dict[str, str],
+) -> list[str]:
+    """Ordena los candidatos multimedia priorizando la mayor resolución permitida (o máxima nativa) y mayor bitrate/tamaño."""
+    if not candidates:
+        return []
+    if len(candidates) == 1:
+        return list(candidates)
+
+    meta: list[dict[str, Any]] = []
+    head_tasks = []
+
+    async def _probe_len(cand_url: str, idx: int) -> tuple[int, int]:
+        low = cand_url.lower()
+        if any(ext in low for ext in (".mp4", ".webm", ".mkv", ".mov")):
+            try:
+                ok, clen, _ = await asyncio.wait_for(_head_direct_url(cand_url, headers), timeout=3.5)
+                if ok and clen > 0:
+                    return (idx, clen)
+            except Exception:
+                pass
+        return (idx, 0)
+
+    for i, c in enumerate(candidates):
+        low = c.lower()
+        is_m3u8 = ".m3u8" in low
+        is_master = is_m3u8 and ("master" in low or "playlist" in low)
+        h_hint = extract_media_resolution_hint(c)
+        meta.append({
+            "url": c,
+            "is_m3u8": is_m3u8,
+            "is_master": is_master,
+            "height": h_hint,
+            "size": 0,
+        })
+        head_tasks.append(_probe_len(c, i))
+
+    try:
+        results = await asyncio.gather(*head_tasks, return_exceptions=True)
+        for res in results:
+            if isinstance(res, tuple):
+                idx, clen = res
+                meta[idx]["size"] = clen
+    except Exception:
+        pass
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, int]:
+        is_master = item["is_master"]
+        is_m3u8 = item["is_m3u8"]
+        h = item["height"]
+        sz = item["size"]
+
+        if not max_height or max_height <= 0:
+            if is_master:
+                return (0, 0, 0)
+            if h > 0:
+                return (1, -h, -sz)
+            if is_m3u8:
+                return (2, 0, 0)
+            return (3, 0, -sz)
+        else:
+            if is_master:
+                return (0, 0, 0)
+            if 0 < h <= max_height:
+                return (1, -h, -sz)
+            if is_m3u8:
+                return (2, 0, 0)
+            if h > max_height:
+                return (4, h, -sz)
+            return (3, 0, -sz)
+
+    meta.sort(key=_sort_key)
+    return [m["url"] for m in meta]
+
+
 async def download_from_url(
     url: str,
     dest_dir: Path,
@@ -568,16 +967,151 @@ async def download_from_url(
     headers: dict[str, str] | None = None,
     cookies: list[dict[str, Any]] | None = None,
     on_progress: DownloadProgressCb | None = None,
+    audio_lang: str | None = None,
 ) -> Path:
     """Descarga archivo directo o vía yt-dlp con rescate automático curl-cffi + Playwright Chromium."""
+    url = _validate_external_url(url)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    host = identify_file_host(url)
     extra_headers = {"User-Agent": _UA, **(headers or {})}
+
+    if is_compucalitv_url(url):
+        ccv_post = await fetch_compucalitv_post(url)
+        if ccv_post is not None:
+            filename_hint = filename_hint or f"{ccv_post.title}.mp4"
+            embeds, host_urls, magnet_urls = rank_compucalitv_sources(ccv_post, max_height=max_height)
+            ytdlp_ccv = await asyncio.to_thread(ensure_ytdlp, bin_dir)
+            ccv_errs: list[str] = []
+
+            async def _try_ccv_embed(embed_u: str) -> Path | None:
+                emb_hdrs = {**extra_headers, "Referer": ccv_post.url}
+                if ytdlp_ccv:
+                    for imp in (False, True) if has_curl_cffi() else (False,):
+                        rc_e, f_e, err_e = await _run_ytdlp_download(
+                            ytdlp_ccv,
+                            embed_u,
+                            dest_dir,
+                            cancel_event,
+                            max_height,
+                            emb_hdrs,
+                            impersonate=imp,
+                            on_progress=on_progress,
+                            audio_lang=audio_lang,
+                        )
+                        if rc_e == 0 and f_e is not None:
+                            return f_e
+                        if err_e:
+                            ccv_errs.append(err_e.splitlines()[-1][:120])
+                try:
+                    inner = await sniff_web_media(embed_u, bin_dir=bin_dir, timeout_sec=26.0)
+                    inner_hdrs = {**emb_hdrs, **inner.headers, "Referer": embed_u}
+                    inner_ck = write_netscape_cookies(inner.cookies, dest_dir / "cookies_ccv.txt")
+                    sorted_inner = await _sort_candidates_by_resolution_and_size(
+                        inner.media_urls, max_height=max_height, headers=inner_hdrs
+                    )
+                    for m_u in sorted_inner[:4]:
+                        m_u = _validate_external_url(m_u)
+                        if ytdlp_ccv:
+                            rc_m, f_m, _ = await _run_ytdlp_download(
+                                ytdlp_ccv,
+                                m_u,
+                                dest_dir,
+                                cancel_event,
+                                max_height,
+                                inner_hdrs,
+                                cookies_file=inner_ck,
+                                on_progress=on_progress,
+                                audio_lang=audio_lang,
+                            )
+                            if rc_m == 0 and f_m is not None:
+                                return f_m
+                        resolved_m = _validate_external_url(
+                            await _resolve_hls_variant_for_height(m_u, inner_hdrs, max_height)
+                        )
+                        ff_m = await _ffmpeg_stream_copy_download(
+                            resolved_m,
+                            dest_dir / f"{Path(filename_hint).stem or 'pelicula'}.mp4",
+                            inner_hdrs,
+                            cancel_event,
+                        )
+                        if ff_m is not None:
+                            return ff_m
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception as exc:
+                    ccv_errs.append(str(exc)[:120])
+                return None
+
+            async def _try_ccv_host(host_u: str) -> Path | None:
+                try:
+                    resolved = await resolve_host_link(_validate_external_url(host_u))
+                    if not resolved:
+                        return None
+                    direct = _validate_external_url(resolved.direct_url)
+                    h_hdrs = {**extra_headers, **resolved.headers}
+                    out_fn = resolved.filename or filename_hint or "compucalitv.mkv"
+                    out_fn = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in out_fn).strip(" .") or "compucalitv.mkv"
+                    return await _stream_direct_http_or_curl(
+                        direct, dest_dir / out_fn, h_hdrs, cancel_event, resolved.size_bytes, on_progress
+                    )
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception as exc:
+                    ccv_errs.append(str(exc)[:120])
+                    return None
+
+            async def _try_ccv_magnet(mag_u: str) -> Path | None:
+                try:
+                    def _free_b() -> int:
+                        return max(0, int(shutil.disk_usage(dest_dir).free) - 512 * 1024 * 1024)
+
+                    tor_res = await download_torrent_or_magnet(
+                        mag_u,
+                        dest_dir / "torrent_ccv",
+                        _free_b,
+                        cancel_event=cancel_event,
+                    )
+                    if tor_res.files:
+                        return tor_res.files[0]
+                except JobCancelledError:
+                    raise
+                except Exception as exc:
+                    ccv_errs.append(str(exc)[:120])
+                return None
+
+            prefer_high_dl = bool((max_height and max_height >= 1440) or not embeds)
+            if prefer_high_dl:
+                for h_u in host_urls[:4]:
+                    res = await _try_ccv_host(h_u)
+                    if res is not None:
+                        return res
+                for e_u in embeds[:4]:
+                    res = await _try_ccv_embed(e_u)
+                    if res is not None:
+                        return res
+            else:
+                for e_u in embeds[:4]:
+                    res = await _try_ccv_embed(e_u)
+                    if res is not None:
+                        return res
+                for h_u in host_urls[:4]:
+                    res = await _try_ccv_host(h_u)
+                    if res is not None:
+                        return res
+
+            for mag_u in magnet_urls[:2]:
+                res = await _try_ccv_magnet(mag_u)
+                if res is not None:
+                    return res
+
+            tail_ccv = ccv_errs[-1] if ccv_errs else "sin fuentes disponibles"
+            raise RuntimeError(f"No se pudo descargar '{ccv_post.title}' desde CompucaliTV ({tail_ccv}).")
+
+    host = identify_file_host(url)
 
     if host:
         ext_res = await resolve_host_link(url)
         if ext_res:
-            url = ext_res.direct_url
+            url = _validate_external_url(ext_res.direct_url)
             filename_hint = ext_res.filename or filename_hint
             extra_headers.update(ext_res.headers)
 
@@ -604,6 +1138,7 @@ async def download_from_url(
             cookies_file=cookies_file,
             impersonate=False,
             on_progress=on_progress,
+            audio_lang=audio_lang,
         )
         if rc == 0 and file_out is not None:
             return file_out
@@ -622,6 +1157,7 @@ async def download_from_url(
                 cookies_file=cookies_file,
                 impersonate=True,
                 on_progress=on_progress,
+                audio_lang=audio_lang,
             )
             if rc_imp == 0 and file_imp is not None:
                 return file_imp
@@ -641,6 +1177,7 @@ async def download_from_url(
         allow_ffmpeg_any: bool = False,
     ) -> Path | None:
         nonlocal last_err
+        cand = _validate_external_url(cand)
         low = cand.lower()
         if any(ext in low for ext in (".mp4", ".webm")) and ".m3u8" not in low:
             try:
@@ -648,7 +1185,7 @@ async def download_from_url(
                 return await _stream_direct_http_or_curl(
                     cand, dest_dir / cand_name, cand_headers, cancel_event, 0, on_progress
                 )
-            except JobCancelledError:
+            except (JobCancelledError, ValueError):
                 raise
             except Exception as exc:
                 logger.debug("Descarga directa Playwright falló en %s: %s", cand[:60], exc)
@@ -664,6 +1201,7 @@ async def download_from_url(
                 cookies_file=cand_cookies,
                 impersonate=False,
                 on_progress=on_progress,
+                audio_lang=audio_lang,
             )
             if rc_pw == 0 and file_pw is not None:
                 return file_pw
@@ -680,6 +1218,7 @@ async def download_from_url(
                     cookies_file=cand_cookies,
                     impersonate=True,
                     on_progress=on_progress,
+                    audio_lang=audio_lang,
                 )
                 if rc_pw2 == 0 and file_pw2 is not None:
                     return file_pw2
@@ -687,7 +1226,9 @@ async def download_from_url(
                     last_err = err_pw2
 
         if allow_ffmpeg_any or any(ext in low for ext in (".m3u8", ".mpd", ".mp4", ".webm", "master.txt", "playlist")):
-            resolved_stream = await _resolve_hls_variant_for_height(cand, cand_headers, max_height)
+            resolved_stream = _validate_external_url(
+                await _resolve_hls_variant_for_height(cand, cand_headers, max_height)
+            )
             ff_out = await _ffmpeg_stream_copy_download(
                 resolved_stream, dest_dir / f"{Path(safe_name).stem}.mp4", cand_headers, cancel_event
             )
@@ -695,7 +1236,12 @@ async def download_from_url(
                 return ff_out
         return None
 
-    for cand in sniff.media_urls[:5]:
+    sorted_media = await _sort_candidates_by_resolution_and_size(
+        sniff.media_urls,
+        max_height=max_height,
+        headers=merged_headers,
+    )
+    for cand in sorted_media[:6]:
         res = await _try_download_candidate(cand, merged_headers, rescued_cookies, allow_ffmpeg_any=True)
         if res is not None:
             return res
@@ -712,7 +1258,12 @@ async def download_from_url(
             inner = await sniff_web_media(embed_u, bin_dir=bin_dir, timeout_sec=24.0)
             inner_hdrs = {**emb_headers, **inner.headers, "Referer": embed_u}
             inner_cookies = write_netscape_cookies(inner.cookies, dest_dir / f"cookies_emb_{idx}.txt") or rescued_cookies
-            for inner_cand in inner.media_urls[:3]:
+            sorted_inner = await _sort_candidates_by_resolution_and_size(
+                inner.media_urls,
+                max_height=max_height,
+                headers=inner_hdrs,
+            )
+            for inner_cand in sorted_inner[:4]:
                 res_inner = await _try_download_candidate(inner_cand, inner_hdrs, inner_cookies, allow_ffmpeg_any=True)
                 if res_inner is not None:
                     return res_inner

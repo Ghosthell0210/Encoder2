@@ -58,6 +58,26 @@ def identify_file_host(url: str) -> str | None:
         "bunkr.cr": "bunkr",
         "bunkr.la": "bunkr",
         "bunkr.ru": "bunkr",
+        "bunkr.ac": "bunkr",
+        "bunkr.black": "bunkr",
+        "bunkr.cat": "bunkr",
+        "bunkr.media": "bunkr",
+        "bunkr.red": "bunkr",
+        "bunkr.site": "bunkr",
+        "bunkr.ws": "bunkr",
+        "bunkr.fi": "bunkr",
+        "bunkr.sk": "bunkr",
+        "bunkr.pk": "bunkr",
+        "bunkr.is": "bunkr",
+        "bunkr.to": "bunkr",
+        "bunkr.ax": "bunkr",
+        "bunkr.ci": "bunkr",
+        "bunkr.ph": "bunkr",
+        "bunkr.se": "bunkr",
+        "bunkr.su": "bunkr",
+        "bunkr.org": "bunkr",
+        "bunkrr.su": "bunkr",
+        "bunkrr.ru": "bunkr",
     }
     for domain, label in mapping.items():
         if host == domain or host.endswith(f".{domain}"):
@@ -220,6 +240,126 @@ async def _extract_krakenfiles(url: str) -> ExtractedHostLink:
             return ExtractedHostLink(host="krakenfiles", direct_url=direct, filename="kraken_video.mp4")
 
 
+async def _extract_1fichier(url: str) -> ExtractedHostLink:
+    status, html, _, final_url = await _http_get_text(url)
+    if status >= 400:
+        raise RuntimeError(f"1Fichier devolvió HTTP {status}.")
+    low = html.lower()
+    if "the requested file could not be found" in low or "le fichier demandé n'existe pas" in low:
+        raise RuntimeError("El archivo solicitado no existe en 1Fichier.")
+    if "password" in low and 'name="pass"' in low:
+        raise RuntimeError("El enlace de 1Fichier está protegido con contraseña.")
+
+    direct_re = re.compile(r'href="(https?://[a-z0-9-]+\.1fichier\.com/[^"]+)"', re.IGNORECASE)
+    m_direct = direct_re.search(html)
+    fname = ""
+    m_name = re.search(r'<td[^>]*class="normal"[^>]*>([^<]{2,180})</td>', html)
+    if m_name:
+        fname = m_name.group(1).strip()
+
+    if m_direct:
+        direct = m_direct.group(1)
+        fname = fname or unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "1fichier_file"
+        return ExtractedHostLink(host="1fichier", direct_url=direct, filename=fname, headers={"Referer": final_url})
+
+    m_form = re.search(r'<form[^>]+method="post"[^>]*>(.*?)</form>', html, re.IGNORECASE | re.DOTALL)
+    form_data: dict[str, str] = {}
+    if m_form:
+        for inp in re.finditer(r'<input[^>]+name="([^"]+)"[^>]*value="([^"]*)"', m_form.group(1), re.IGNORECASE):
+            form_data[inp.group(1)] = inp.group(2)
+    form_data.setdefault("dl_no_ssl", "on")
+    form_data.setdefault("dlinline", "on")
+
+    m_action = re.search(r'<form[^>]+action="([^"]+)"', html, re.IGNORECASE)
+    post_url = urljoin(final_url, m_action.group(1)) if m_action else final_url
+    timeout = aiohttp.ClientTimeout(total=25)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": _UA, "Referer": final_url}) as sess:
+        async with sess.post(post_url, data=form_data, allow_redirects=False) as resp:
+            loc = resp.headers.get("Location")
+            if loc and "1fichier.com" in loc:
+                direct = urljoin(final_url, loc)
+                fname = fname or unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "1fichier_file"
+                return ExtractedHostLink(host="1fichier", direct_url=direct, filename=fname, headers={"Referer": final_url})
+            post_html = await resp.text(errors="replace")
+            m_post = direct_re.search(post_html) or re.search(
+                r'class="ok\s+btn-general[^"]*"[^>]+href="([^"]+)"', post_html, re.IGNORECASE
+            )
+            if m_post:
+                direct = urljoin(final_url, m_post.group(1))
+                fname = fname or unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "1fichier_file"
+                return ExtractedHostLink(host="1fichier", direct_url=direct, filename=fname, headers={"Referer": final_url})
+
+    raise RuntimeError("No se encontró el enlace directo en 1Fichier (puede requerir espera o captcha).")
+
+
+def _decode_bunkr_xor_url(enc_b64: str, timestamp: int) -> str:
+    import base64
+
+    raw = base64.b64decode(enc_b64)
+    key = f"SECRET_KEY_{int(timestamp) // 3600}".encode("utf-8")
+    return bytes(b ^ key[i % len(key)] for i, b in enumerate(raw)).decode("utf-8", errors="replace")
+
+
+async def _extract_bunkr(url: str, _depth: int = 0) -> ExtractedHostLink:
+    status, html, _, final_url = await _http_get_text(url)
+    if status >= 400:
+        raise RuntimeError(f"Bunkr devolvió HTTP {status}.")
+
+    parsed = urlparse(final_url)
+    base_origin = f"{parsed.scheme}://{parsed.netloc}"
+
+    # Si es un álbum (/a/...), resolver el primer elemento multimedia encontrado
+    if "/a/" in parsed.path and _depth == 0:
+        m_item = re.search(r'href="(/(?:f|v|d|i)/[A-Za-z0-9_-]+)"', html)
+        if m_item:
+            return await _extract_bunkr(urljoin(base_origin, m_item.group(1)), _depth=1)
+
+    # 1. Endpoint API /api/vs para enlaces con slug (/f/<slug>, /v/<slug>, /d/<slug>)
+    m_slug = re.search(r"/(?:f|v|d|i)/([A-Za-z0-9_-]+)", parsed.path)
+    if m_slug:
+        slug = m_slug.group(1)
+        try:
+            timeout = aiohttp.ClientTimeout(total=20)
+            async with aiohttp.ClientSession(
+                timeout=timeout,
+                headers={"User-Agent": _UA, "Referer": final_url, "Content-Type": "application/json"},
+            ) as sess:
+                async with sess.post(f"{base_origin}/api/vs", json={"slug": slug}) as resp:
+                    if resp.status < 400:
+                        data = await resp.json(content_type=None)
+                        raw_u = str(data.get("url") or "")
+                        if raw_u:
+                            if data.get("encrypted") and data.get("timestamp"):
+                                direct = _decode_bunkr_xor_url(raw_u, int(data["timestamp"]))
+                            else:
+                                direct = raw_u
+                            if direct.startswith(("http://", "https://")):
+                                fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or f"bunkr_{slug}.mp4"
+                                return ExtractedHostLink(
+                                    host="bunkr",
+                                    direct_url=direct,
+                                    filename=fname,
+                                    headers={"Referer": final_url},
+                                )
+        except Exception as exc:
+            logger.debug("Bunkr /api/vs fallback a HTML para %s: %s", slug, exc)
+
+    # 2. Enlace directo en etiqueta <video>, <source> o botón de descarga CDN
+    for pat in (
+        r'<source[^>]+src="(https?://[^"]+)"',
+        r'<video[^>]+src="(https?://[^"]+)"',
+        r'href="(https?://(?:get|cdn\d*|media-files\d*|taurus|burger|pizza|milkshake)[^"]*\.bunkr[^"]+)"',
+        r'href="(https?://[^"]+\.(?:mp4|mkv|webm|mov|zip|rar|7z)[^"]*)"',
+    ):
+        m = re.search(pat, html, re.IGNORECASE)
+        if m:
+            direct = m.group(1)
+            fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "bunkr_video.mp4"
+            return ExtractedHostLink(host="bunkr", direct_url=direct, filename=fname, headers={"Referer": final_url})
+
+    raise RuntimeError("No se encontró el enlace directo en la página de Bunkr.")
+
+
 async def _extract_generic_host(url: str, host_name: str) -> ExtractedHostLink:
     status, html, _, final_url = await _http_get_text(url)
     if status >= 400:
@@ -251,4 +391,8 @@ async def resolve_host_link(url: str) -> ExtractedHostLink | None:
         return await _extract_dropbox(url)
     if host == "krakenfiles":
         return await _extract_krakenfiles(url)
+    if host == "1fichier":
+        return await _extract_1fichier(url)
+    if host == "bunkr":
+        return await _extract_bunkr(url)
     return await _extract_generic_host(url, host)

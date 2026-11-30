@@ -40,6 +40,15 @@ os.environ["PIP_CACHE_DIR"] = str(_DISK_CACHE / "pip")
 os.environ["npm_config_cache"] = str(_DISK_CACHE / "npm")
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_DISK_PW)
 
+try:
+    with open("/etc/resolv.conf", "r", encoding="utf-8") as _rf:
+        _r_content = _rf.read()
+    if "1.1.1.1" not in _r_content and "8.8.8.8" not in _r_content:
+        with open("/etc/resolv.conf", "a", encoding="utf-8") as _wf:
+            _wf.write("\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+except Exception:
+    pass
+
 _LOCAL_SITE = ROOT_DIR / ".local" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
 if _LOCAL_SITE.is_dir():
     site.addsitedir(str(_LOCAL_SITE))

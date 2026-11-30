@@ -265,6 +265,7 @@ def ensure_ytdlp(bin_dir: Path) -> str | None:
                 _register_local_site_packages(base)
                 return _detect_ytdlp(bin_dir)
         except Exception:
+            logger.warning("Error instalando yt-dlp con pip", exc_info=True)
             continue
     return _detect_ytdlp(bin_dir)
 
@@ -288,6 +289,7 @@ def ensure_curl_cffi(bin_dir: Path | None = None) -> bool:
                 if has_curl_cffi():
                     return True
         except Exception:
+            logger.warning("Error instalando curl-cffi con pip", exc_info=True)
             continue
     return has_curl_cffi()
 
@@ -362,6 +364,7 @@ def ensure_libtorrent(bin_dir: Path | None = None) -> bool:
                 if has_libtorrent():
                     return True
         except Exception:
+            logger.warning("Error instalando libtorrent con pip", exc_info=True)
             continue
     return has_libtorrent()
 

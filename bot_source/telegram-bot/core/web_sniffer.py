@@ -6,12 +6,17 @@ import asyncio
 import base64
 import contextlib
 import importlib.util
+import ipaddress
+import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import socket
+import ssl
 import tempfile
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -60,27 +65,6 @@ class WebSniffResult:
     page_html: str = ""
 
 
-def _get_domain_fallbacks(orig_url: str) -> list[str]:
-    p = urlparse(orig_url)
-    host = p.hostname or ""
-    cands = [orig_url]
-    if "seriesdonghua" in host.lower():
-        for tld in (".net", ".gg", ".org", ".io", ".la"):
-            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
-            if alt_host != host:
-                alt_url = orig_url.replace(host, alt_host)
-                if alt_url not in cands:
-                    cands.append(alt_url)
-    elif "donghualife" in host.lower():
-        for tld in (".net", ".gg", ".org", ".la"):
-            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
-            if alt_host != host:
-                alt_url = orig_url.replace(host, alt_host)
-                if alt_url not in cands:
-                    cands.append(alt_url)
-    return cands
-
-
 def write_netscape_cookies(cookies: list[dict[str, Any]], dest: Path) -> Path | None:
     """Exporta cookies capturadas por Playwright al formato Netscape cookies.txt para yt-dlp."""
     if not cookies:
@@ -110,6 +94,36 @@ def is_playwright_available() -> bool:
     _register_local_site_packages(_disk_base_dir(None))
     return importlib.util.find_spec("playwright") is not None
 
+_DIM_RE = re.compile(r"(?:^|[^\d])(\d{3,4})x(\d{3,4})(?:[^\d]|$)", re.IGNORECASE)
+_P_RE = re.compile(r"(?:^|[^\d])(2160|1440|1080|720|540|480|360|240)p(?:[^\w]|$)", re.IGNORECASE)
+_QUAL_PARAM_RE = re.compile(r"(?:quality|res|height|h|q|name)[=/_-]?(2160|1440|1080|720|540|480|360|240)\b", re.IGNORECASE)
+_PATH_NUM_RE = re.compile(r"/(2160|1440|1080|720|540|480|360|240)(?:/|[._-])", re.IGNORECASE)
+
+
+def extract_media_resolution_hint(u: str) -> int:
+    """Extrae una estimación de altura de video (ej. 1080, 720, 592, 392, 216) desde la URL."""
+    low = (u or "").lower()
+    # 1. Patrón WIDTHxHEIGHT (ej. 1280x592 -> 592, 848x392 -> 392, 512x216 -> 216)
+    m_dim = _DIM_RE.search(low)
+    if m_dim:
+        w, h = int(m_dim.group(1)), int(m_dim.group(2))
+        res = min(w, h)
+        if 140 <= res <= 4320:
+            return res
+    # 2. Patrón 1080p, 720p, etc.
+    m_p = _P_RE.search(low)
+    if m_p:
+        return int(m_p.group(1))
+    # 3. Parámetro tipo quality=720, res=720, name=720
+    m_param = _QUAL_PARAM_RE.search(low)
+    if m_param:
+        return int(m_param.group(1))
+    # 4. Segmentos en la ruta /720/ o /720.mp4
+    m_path = _PATH_NUM_RE.search(low)
+    if m_path:
+        return int(m_path.group(1))
+    return 0
+
 
 def parse_hls_master_text(master_text: str, base_url: str) -> list[SniffedStreamVariant]:
     """Analiza un manifiesto HLS #EXTM3U maestro y extrae calidades ordenadas."""
@@ -129,9 +143,18 @@ def parse_hls_master_text(master_text: str, base_url: str) -> list[SniffedStream
             m_bw = re.search(r"BANDWIDTH=(\d+)", pending_inf)
             if m_bw:
                 bw = int(m_bw.group(1))
-            m_res = re.search(r"RESOLUTION=\d+x(\d+)", pending_inf)
+            m_res = re.search(r"RESOLUTION=(\d+)x(\d+)", pending_inf, re.IGNORECASE)
             if m_res:
-                height = int(m_res.group(1))
+                w, h = int(m_res.group(1)), int(m_res.group(2))
+                # En videos panorámicos (1280x592, 848x392, 512x216), la altura efectiva es min(w, h)
+                height = min(w, h) if w > h else h
+            if height == 0:
+                m_name = re.search(r'NAME="?(\d{3,4})p?"?', pending_inf, re.IGNORECASE)
+                if m_name:
+                    height = int(m_name.group(1))
+            if height == 0:
+                height = extract_media_resolution_hint(line)
+
             abs_url = urljoin(base_url, line)
             lbl = f"{height}p" if height > 0 else f"{max(1, bw // 1000)} kbps"
             variants.append(SniffedStreamVariant(url=abs_url, height=height, bandwidth=bw, label=lbl))
@@ -158,6 +181,10 @@ def detect_chapters_from_candidates(
     seen: set[str] = set()
     chapters: list[DetectedChapter] = []
 
+    def _is_movie_only_path(path_str: str) -> bool:
+        low_p = (path_str or "").lower()
+        return any(seg in low_p for seg in ("/pelicula/", "/peliculas/", "/movie/", "/movies/", "/film/"))
+
     all_items = [(current_url, current_title), *candidates]
     for idx, (raw_url, raw_title) in enumerate(all_items, start=1):
         abs_url = urljoin(current_url, (raw_url or "").strip())
@@ -174,7 +201,19 @@ def detect_chapters_from_candidates(
         m = _EPISODE_RE.search(hint_text)
         if not m:
             continue
-        num = int(m.group(1) or m.group(2))
+        explicit_num = m.group(1)
+        trailing_num = m.group(2)
+        num = int(explicit_num or trailing_num)
+        # Evitar confundir años de estreno (-2026, -1999) o rutas /peliculas/ con capítulos
+        if not explicit_num:
+            if num >= 1900:
+                continue
+            if _is_movie_only_path(parsed.path) or _is_movie_only_path(cur_parsed.path):
+                continue
+        try:
+            _validate_external_url(norm)
+        except ValueError:
+            continue
         seen.add(norm)
         title = (raw_title or f"Capítulo {num}").strip()[:80]
         chapters.append(DetectedChapter(index=len(chapters) + 1, number=num, title=title, url=norm))
@@ -236,43 +275,197 @@ def _is_video_embed_url(u: str, page_url: str = "") -> bool:
     if page_url and clean.rstrip("/") == page_url.rstrip("/"):
         return False
     low = clean.lower()
+    page_low = (page_url or "").lower()
+    if (
+        ("youtube.com/embed/" in low or "youtube-nocookie.com/embed/" in low)
+        and "youtube.com" not in page_low
+        and "youtu.be" not in page_low
+    ):
+        return False
     if any(low.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".css", ".svg", ".ico", ".woff2")):
         return False
     return True
 
 
-def _rank_media_url(u: str) -> tuple[int, int]:
+def _rank_media_url(u: str) -> tuple[int, int, int]:
     low = u.lower()
+    res = extract_media_resolution_hint(u)
     if ".m3u8" in low:
-        return (0, 0 if "master" in low or "playlist" in low else 1)
+        # Master playlist primero (contiene todas las resoluciones), luego variantes de mayor a menor res
+        is_master = 0 if ("master" in low or "playlist" in low) else 1
+        return (0, is_master, -res)
     if ".mpd" in low:
-        return (1, 0)
+        return (1, 0, -res)
     if ".mp4" in low:
-        return (2, 0)
+        return (2, 0, -res)
     if ".webm" in low:
-        return (3, 0)
-    return (4, 0)
+        return (3, 0, -res)
+    return (4, 0, -res)
+
+
+def _has_hd_or_master_media(media_urls: list[str]) -> bool:
+    """Verifica si ya se capturó un flujo maestro HLS/DASH o un video de al menos 720p."""
+    for u in media_urls:
+        low = u.lower()
+        if ".m3u8" in low or ".mpd" in low:
+            return True
+        if extract_media_resolution_hint(u) >= 720:
+            return True
+    return False
 
 
 def _get_domain_fallbacks(orig_url: str) -> list[str]:
+    """Genera URLs alternativas con espejos de dominio y variantes www/no-www para superar caídas y bloqueos de DNS."""
     p = urlparse(orig_url)
     host = p.hostname or ""
     cands = [orig_url]
-    if "seriesdonghua" in host.lower():
-        for tld in (".net", ".gg", ".org", ".io", ".la"):
-            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
-            if alt_host != host:
-                alt_url = orig_url.replace(host, alt_host)
-                if alt_url not in cands:
-                    cands.append(alt_url)
-    elif "donghualife" in host.lower():
-        for tld in (".net", ".gg", ".org", ".la"):
+    if not host:
+        return cands
+
+    # 1. Variantes con www. y sin www.
+    if host.startswith("www."):
+        naked = host[4:]
+        cands.append(orig_url.replace(f"//{host}", f"//{naked}"))
+    else:
+        cands.append(orig_url.replace(f"//{host}", f"//www.{host}"))
+
+    # 2. Espejos y dominios alternativos específicos
+    low_host = host.lower()
+    if "seriesdonghua" in low_host:
+        for alt_d in (
+            "seriesdonghua.com",
+            "www.seriesdonghua.com",
+            "seriesdonghuas.com",
+            "seriesdonghua.top",
+            "seriesdonghua.video",
+            "seriesdonghua.lat",
+            "seriesdonghua.site",
+            "seriesdonghua.tv",
+            "seriesdonghua.org",
+            "seriesdonghua.net",
+            "seriesdonghua.gg",
+            "seriesdonghua.io",
+            "seriesdonghua.la",
+            "seriesdonghua.me",
+        ):
+            alt_url = re.sub(r"://(?:www\.)?seriesdonghua\.[a-z]{2,6}", f"://{alt_d}", orig_url, flags=re.IGNORECASE)
+            if alt_url not in cands:
+                cands.append(alt_url)
+    elif "donghualife" in low_host:
+        for tld in (".com", ".net", ".gg", ".org", ".la", ".top", ".site"):
             alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
             if alt_host != host:
                 alt_url = orig_url.replace(host, alt_host)
                 if alt_url not in cands:
                     cands.append(alt_url)
     return cands
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    clean_ip = (ip_str or "").strip().split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return True
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    )
+
+
+def _validate_external_url(url: str) -> str:
+    """Valida esquema http/https y bloquea direcciones privadas, loopback, link-local y reservadas."""
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("URL vacía no permitida.")
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"Esquema de URL no permitido ({scheme or 'vacío'}).")
+    hostname = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not hostname:
+        raise ValueError("URL sin nombre de host válido.")
+    if hostname in {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"} or hostname.endswith(
+        (".local", ".localhost", ".internal")
+    ):
+        raise ValueError(f"Host interno bloqueado por seguridad ({hostname}).")
+
+    try:
+        ipaddress.ip_address(hostname)
+        is_literal = True
+    except ValueError:
+        is_literal = False
+
+    if is_literal:
+        if _is_blocked_ip(hostname):
+            raise ValueError(f"IP privada o reservada bloqueada por seguridad ({hostname}).")
+        return raw
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return raw
+
+    for ai in addr_infos:
+        resolved_ip = str(ai[4][0])
+        if _is_blocked_ip(resolved_ip):
+            raise ValueError(
+                f"Host {hostname} resuelve a una IP interna o reservada ({resolved_ip})."
+            )
+    return raw
+
+
+def resolve_host_doh_sync(hostname: str) -> list[str]:
+    """Resuelve la IP de un dominio usando DNS-over-HTTPS (Cloudflare 1.1.1.1 / Google 8.8.8.8) directamente por IP numérica."""
+    clean_host = (hostname or "").strip().lower()
+    if not clean_host or clean_host.replace(".", "").isdigit():
+        return [clean_host] if clean_host else []
+
+    try:
+        ais = socket.getaddrinfo(clean_host, 80, family=socket.AF_INET)
+        local_ips = [ai[4][0] for ai in ais if ai[4][0] and not _is_blocked_ip(ai[4][0])]
+        if local_ips:
+            return local_ips
+    except Exception:
+        pass
+
+    ips: list[str] = []
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    providers = (
+        (f"https://1.1.1.1/dns-query?name={clean_host}&type=A", {"Accept": "application/dns-json", "Host": "cloudflare-dns.com"}),
+        (f"https://8.8.8.8/resolve?name={clean_host}&type=A", {"Accept": "application/json", "Host": "dns.google"}),
+        (f"https://1.0.0.1/dns-query?name={clean_host}&type=A", {"Accept": "application/dns-json", "Host": "cloudflare-dns.com"}),
+    )
+
+    for doh_url, hdrs in providers:
+        try:
+            req = urllib.request.Request(doh_url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=3.5, context=ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                for ans in data.get("Answer") or []:
+                    if ans.get("type") == 1 and ans.get("data"):
+                        ip_val = str(ans["data"]).strip()
+                        if ip_val and ip_val not in ips and not _is_blocked_ip(ip_val):
+                            ips.append(ip_val)
+            if ips:
+                logger.info("Host %s resuelto con éxito vía DoH (IPs: %s)", clean_host, ips)
+                return ips
+        except Exception as exc:
+            logger.debug("DoH query en %s falló para %s: %s", doh_url, clean_host, exc)
+            continue
+    return ips
+
+
+async def resolve_host_doh(hostname: str) -> list[str]:
+    return await asyncio.to_thread(resolve_host_doh_sync, hostname)
 
 
 def _is_dns_error(exc: Exception) -> bool:
@@ -296,6 +489,7 @@ async def sniff_web_media(
     timeout_sec: float = 32.0,
 ) -> WebSniffResult:
     """Abre una página web en Chromium headless (sin usar /tmp) y captura flujos de video, iframes y cookies."""
+    url = _validate_external_url(url)
     safe_env = build_disk_safe_env(bin_dir)
     for k in (
         "TMPDIR",
@@ -357,6 +551,10 @@ async def sniff_web_media(
         clean_u = (cand_url or "").strip()
         if not clean_u.startswith(("http://", "https://")):
             return
+        try:
+            clean_u = _validate_external_url(clean_u)
+        except ValueError:
+            return
         if clean_u not in captured_media:
             captured_media.append(clean_u)
         if hdrs:
@@ -371,6 +569,10 @@ async def sniff_web_media(
         clean_u = (cand_url or "").strip()
         if clean_u.startswith("//"):
             clean_u = f"https:{clean_u}"
+        try:
+            clean_u = _validate_external_url(clean_u)
+        except ValueError:
+            return
         if _is_video_embed_url(clean_u, url) and clean_u not in captured_embeds:
             captured_embeds.append(clean_u)
 
@@ -379,13 +581,19 @@ async def sniff_web_media(
             try:
                 dom_sources = await frame.evaluate(
                     """() => {
+                        const ignoreSel = "section.related, aside, nav, footer, ins, .sidebar, #sidebar, [class*='related' i], [class*='recomend' i], [class*='similar' i], [class*='trailer' i], .--t";
+                        const isIgnored = (el) => {
+                            try { return Boolean(el.closest(ignoreSel)); } catch { return false; }
+                        };
                         const urls = [];
                         const embeds = [];
                         document.querySelectorAll('video, video source').forEach(el => {
+                            if (isIgnored(el)) return;
                             const s = el.currentSrc || el.src || el.getAttribute('data-src');
                             if (s) urls.push(s);
                         });
                         document.querySelectorAll('iframe, [data-src], [data-video], [data-embed], [data-player], [data-url]').forEach(el => {
+                            if (isIgnored(el)) return;
                             const tag = (el.tagName || '').toLowerCase();
                             const cands = [
                                 tag === 'iframe' ? el.src : '',
@@ -401,7 +609,9 @@ async def sniff_web_media(
                                 }
                             });
                         });
-                        const anchors = Array.from(document.querySelectorAll('a[href]')).map(a => [a.href, (a.textContent || '').trim()]);
+                        const anchors = Array.from(document.querySelectorAll('a[href]'))
+                            .filter(a => !isIgnored(a))
+                            .map(a => [a.href, (a.textContent || '').trim()]);
                         return { urls, embeds, anchors };
                     }"""
                 )
@@ -417,11 +627,48 @@ async def sniff_web_media(
                 for href, txt in dom_sources.get("anchors") or []:
                     raw_links.append((str(href), str(txt)))
             except Exception:
+                logger.warning("Error recolectando fuentes DOM en frame", exc_info=True)
                 continue
 
     try:
         async with async_playwright() as p:
             exe_path = find_playwright_chromium_executable(bin_dir)
+            target_host = urlparse(url).hostname or ""
+            doh_rules: list[str] = []
+            if target_host:
+                doh_ips = await resolve_host_doh(target_host)
+                if doh_ips:
+                    for ip in doh_ips[:2]:
+                        doh_rules.append(f"MAP {target_host} {ip}")
+                        if not target_host.startswith("www."):
+                            doh_rules.append(f"MAP www.{target_host} {ip}")
+                        else:
+                            doh_rules.append(f"MAP {target_host.removeprefix('www.')} {ip}")
+                        if "seriesdonghua" in target_host.lower():
+                            doh_rules.append(f"MAP seriesdonghua.com {ip}")
+                            doh_rules.append(f"MAP www.seriesdonghua.com {ip}")
+
+            pw_args = [
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--no-zygote",
+                "--mute-audio",
+                "--disable-crash-reporter",
+                "--disable-blink-features=AutomationControlled",
+                "--no-first-run",
+                "--disable-extensions",
+                "--dns-result-order=ipv4first",
+                "--enable-features=DnsOverHttps",
+                "--dns-over-https-mode=automatic",
+                "--dns-over-https-templates=https://1.1.1.1/dns-query{?dns} https://8.8.8.8/dns-query{?dns}",
+                f"--disk-cache-dir={disk_cache_dir}",
+            ]
+            if doh_rules:
+                uniq_rules = list(dict.fromkeys(doh_rules))
+                pw_args.append(f"--host-resolver-rules={','.join(uniq_rules)}")
+
             launch_kwargs: dict[str, Any] = {
                 "headless": True,
                 "env": safe_env,
@@ -430,19 +677,7 @@ async def sniff_web_media(
                 "viewport": {"width": 1280, "height": 720},
                 "extra_http_headers": {"Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7"},
                 "ignore_https_errors": True,
-                "args": [
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--no-zygote",
-                    "--mute-audio",
-                    "--disable-crash-reporter",
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-first-run",
-                    "--disable-extensions",
-                    f"--disk-cache-dir={disk_cache_dir}",
-                ],
+                "args": pw_args,
             }
             if exe_path is not None and os.path.exists(exe_path):
                 launch_kwargs["executable_path"] = str(exe_path)
@@ -464,6 +699,17 @@ async def sniff_web_media(
                     diag = f"{diag} | libs_faltantes={','.join(missing_libs[:8])}"
                 raise RuntimeError(f"Error lanzando Chromium: {diag[:420]}") from launch_exc
             try:
+                async def _ssrf_route_guard(route: Any) -> None:
+                    req_url = str(route.request.url or "")
+                    if req_url.startswith(("http://", "https://")):
+                        try:
+                            _validate_external_url(req_url)
+                        except ValueError:
+                            await route.abort()
+                            return
+                    await route.continue_()
+
+                await context.route("**/*", _ssrf_route_guard)
                 await context.add_init_script(
                     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
@@ -513,7 +759,7 @@ async def sniff_web_media(
                                 if len(body) <= 300_000:
                                     _scan_text_for_sources(body)
                             except Exception:
-                                pass
+                                logger.warning("Error leyendo cuerpo de respuesta en sniffer", exc_info=True)
 
                 page.on("request", _on_req)
                 page.on("response", lambda resp: _track_task(_on_resp(resp)))
@@ -522,17 +768,26 @@ async def sniff_web_media(
                 last_nav_exc = None
                 for cand_u in _get_domain_fallbacks(url):
                     try:
+                        cand_u = _validate_external_url(cand_u)
                         await page.goto(cand_u, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
                         nav_success = True
                         break
+                    except ValueError as ssrf_exc:
+                        last_nav_exc = ssrf_exc
+                        continue
                     except Exception as nav_exc:
                         last_nav_exc = nav_exc
-                        if _is_dns_error(nav_exc):
-                            logger.warning("Dominio no pudo resolverse (%s), probando espejo alternativo...", cand_u[:60])
+                        err_str = str(nav_exc).lower()
+                        if _is_dns_error(nav_exc) or "net::err_" in err_str or "timeout" in err_str:
+                            logger.warning("Fallo al navegar a %s (%s), probando espejo alternativo...", cand_u[:60], nav_exc)
                             continue
                         raise
                 if not nav_success:
-                    raise RuntimeError(f"No se pudo resolver el dominio de {url} (DNS ERR_NAME_NOT_RESOLVED). Es posible que la página esté caída o haya cambiado de dominio.") from last_nav_exc
+                    err_detail = str(last_nav_exc) if last_nav_exc else "sin respuesta"
+                    raise RuntimeError(
+                        f"No se pudo acceder a {url} tras probar espejos alternativos ({err_detail}). "
+                        f"Es posible que la página esté temporalmente caída o requiera DNS alternativo."
+                    ) from last_nav_exc
                 await asyncio.sleep(3.5)
                 with contextlib.suppress(Exception):
                     cur_t = (await page.title() or "").lower()
@@ -557,7 +812,7 @@ async def sniff_web_media(
                 )
                 clicked_tabs = 0
                 for sel in server_selectors:
-                    if clicked_tabs >= 6 or captured_media:
+                    if clicked_tabs >= 6 or _has_hd_or_master_media(captured_media):
                         break
                     try:
                         loc = page.locator(sel)
@@ -565,20 +820,28 @@ async def sniff_web_media(
                         if cnt == 0:
                             continue
                         for i in range(cnt):
-                            if captured_media or clicked_tabs >= 6:
+                            if _has_hd_or_master_media(captured_media) or clicked_tabs >= 6:
                                 break
                             try:
-                                await loc.nth(i).click(timeout=1500, force=True)
+                                tab_el = loc.nth(i)
+                                in_ignored = await tab_el.evaluate(
+                                    "el => Boolean(el.closest(\"section.related, aside, nav, footer, header, .card, [class*='related' i], [class*='recomend' i], [class*='sidebar' i]\"))"
+                                )
+                                if in_ignored:
+                                    continue
+                                await tab_el.click(timeout=1500, force=True)
                                 clicked_tabs += 1
                                 await asyncio.sleep(1.8)
                                 await _collect_dom_from_frames()
                             except Exception:
+                                logger.warning("Error pulsando pestaña de servidor en sniffer", exc_info=True)
                                 continue
                     except Exception:
+                        logger.warning("Error localizando pestañas de servidor en sniffer", exc_info=True)
                         continue
 
-                # Pulsa controles de reproducción en la página principal e iframes incrustados (2 intentos por overlays)
-                if not captured_media:
+                # Pulsa controles de reproducción en la página principal e iframes incrustados si aún no hay stream HD o maestro
+                if not _has_hd_or_master_media(captured_media):
                     selectors = (
                         "video",
                         ".play",
@@ -589,21 +852,27 @@ async def sniff_web_media(
                         "[class*='play' i]",
                     )
                     for target_frame in [page.main_frame, *page.frames]:
-                        if captured_media:
+                        if _has_hd_or_master_media(captured_media):
                             break
                         for selector in selectors:
                             try:
                                 loc = target_frame.locator(selector).first
                                 if await loc.count() > 0:
+                                    in_ignored = await loc.evaluate(
+                                        "el => Boolean(el.closest(\"section.related, aside, nav, footer, header, .card, [class*='related' i], [class*='recomend' i], [class*='sidebar' i], [class*='trailer' i], .--t\"))"
+                                    )
+                                    if in_ignored:
+                                        continue
                                     await loc.click(timeout=1500, force=True)
                                     await asyncio.sleep(1.5)
-                                    if not captured_media:
+                                    if not _has_hd_or_master_media(captured_media):
                                         with contextlib.suppress(Exception):
                                             await loc.click(timeout=1200, force=True)
                                         await asyncio.sleep(1.5)
-                                    if captured_media:
+                                    if _has_hd_or_master_media(captured_media):
                                         break
                             except Exception:
+                                logger.warning("Error pulsando control de reproducción en sniffer", exc_info=True)
                                 continue
 
                 title = (await page.title()) or ""
@@ -630,6 +899,7 @@ async def sniff_web_media(
                             else:
                                 _add_embed(m_inner)
                     except Exception:
+                        logger.warning("Error decodificando embed base64 en sniffer", exc_info=True)
                         continue
 
                 if pending_tasks:

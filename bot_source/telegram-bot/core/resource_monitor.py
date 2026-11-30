@@ -45,6 +45,65 @@ class LiveSnapshot:
     per_job: dict[str, LiveProcUsage] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class OwnerTelemetry:
+    cpu_pct: float
+    ram_used_bytes: int
+    ram_total_bytes: int
+    bot_ram_bytes: int
+    disk_free_bytes: int
+    disk_total_bytes: int
+    active_threads: int = 0
+
+
+_CPU_PRIMED = False
+
+
+def quick_owner_telemetry(work_dir: Path, active_threads: int = 0) -> OwnerTelemetry:
+    """Captura telemetría instantánea y no bloqueante (CPU, RAM, disco, hilos) para tarjetas del dueño."""
+    global _CPU_PRIMED
+    if not _CPU_PRIMED:
+        with contextlib.suppress(Exception):
+            psutil.cpu_percent(interval=None)
+        _CPU_PRIMED = True
+
+    host_cpu = 0.0
+    with contextlib.suppress(Exception):
+        host_cpu = float(psutil.cpu_percent(interval=None))
+
+    vm_used = 0
+    vm_total = 0
+    with contextlib.suppress(Exception):
+        vm = psutil.virtual_memory()
+        vm_used = int(vm.used)
+        vm_total = int(vm.total)
+
+    bot_ram = 0
+    with contextlib.suppress(psutil.Error):
+        root = psutil.Process()
+        bot_ram += int(root.memory_info().rss)
+        for child in root.children(recursive=True):
+            with contextlib.suppress(psutil.Error):
+                bot_ram += int(child.memory_info().rss)
+
+    disk_free = 0
+    disk_total = 0
+    with contextlib.suppress(OSError):
+        du = shutil.disk_usage(work_dir if work_dir.exists() else Path.cwd())
+        disk_free = int(du.free)
+        disk_total = int(du.total)
+
+    return OwnerTelemetry(
+        cpu_pct=round(max(0.0, host_cpu), 1),
+        ram_used_bytes=vm_used,
+        ram_total_bytes=vm_total,
+        bot_ram_bytes=bot_ram,
+        disk_free_bytes=disk_free,
+        disk_total_bytes=disk_total,
+        active_threads=max(0, int(active_threads)),
+    )
+
+
 def fast_dir_bytes(path: Path | None) -> int:
     """Calcula el tamaño de una carpeta/archivo usando os.scandir (bajo overhead)."""
     if path is None:

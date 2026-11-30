@@ -221,6 +221,11 @@ class SeriesCatalog:
 
 def is_likely_series_url(url: str) -> bool:
     """Detecta rápidamente URLs de portales de donghua/anime o páginas con capítulos/temporadas."""
+    from core.compucalitv import is_compucalitv_series_url, is_compucalitv_url
+
+    if is_compucalitv_url(url):
+        return is_compucalitv_series_url(url)
+
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     low = url.lower()
@@ -374,6 +379,13 @@ def parse_series_season_episode(
     return series_slug, season_num, ep_num, clean_title
 
 
+_IGNORED_CONTAINER_TAGS = {"aside", "nav", "footer"}
+_IGNORED_CONTAINER_CLASS_RE = re.compile(
+    r"(?:related|recomend|similar|sidebar|widget|popular|estrenos|te-puede-gustar|carousel|slider)",
+    re.IGNORECASE,
+)
+
+
 class _SeriesHTMLParser(HTMLParser):
     """Parser ligero HTML para extraer título, enlaces, opciones de temporada y encabezados."""
 
@@ -396,17 +408,35 @@ class _SeriesHTMLParser(HTMLParser):
         self._current_season_ctx: int | None = None
         self._in_heading = False
         self._heading_parts: list[str] = []
+        self._tag_stack: list[tuple[str, bool]] = []
+        self._ignored_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         t = tag.lower()
+        cls_id = f"{attr_map.get('class', '')} {attr_map.get('id', '')}".lower()
+        is_ignored_tag = t in _IGNORED_CONTAINER_TAGS or (
+            t in {"section", "div", "ul"} and bool(_IGNORED_CONTAINER_CLASS_RE.search(cls_id))
+        )
+        if t not in {"br", "hr", "img", "input", "meta", "link", "source"}:
+            self._tag_stack.append((t, is_ignored_tag))
+            if is_ignored_tag:
+                self._ignored_depth += 1
+
         if t == "title":
             self._in_title = True
         elif t == "h1":
             self._in_h1 = True
             self._cur_h1_parts.clear()
-        elif t in {"h2", "h3", "h4", "summary", "span", "div", "li", "tr", "button"}:
-            cls = f"{attr_map.get('class', '')} {attr_map.get('id', '')}".lower()
+        elif t == "meta":
+            if attr_map.get("property", "").lower() == "og:title" and attr_map.get("content"):
+                self.og_title = attr_map["content"].strip()
+
+        if self._ignored_depth > 0:
+            return
+
+        if t in {"h2", "h3", "h4", "summary", "span", "div", "li", "tr", "button"}:
+            cls = cls_id
             for attr_k in ("data-season", "data-temporada", "data-se"):
                 raw_s = attr_map.get(attr_k, "").strip()
                 if raw_s.isdigit() and 1 <= int(raw_s) <= 30:
@@ -423,9 +453,6 @@ class _SeriesHTMLParser(HTMLParser):
             if t in {"h2", "h3", "h4"} or any(k in cls for k in ("season", "temporada", "se-t", "se-q")):
                 self._in_heading = True
                 self._heading_parts.clear()
-        elif t == "meta":
-            if attr_map.get("property", "").lower() == "og:title" and attr_map.get("content"):
-                self.og_title = attr_map["content"].strip()
         elif t == "a":
             href = attr_map.get("href", "").strip() or attr_map.get("data-href", "").strip()
             if href and not href.startswith(("#", "javascript:")):
@@ -444,6 +471,8 @@ class _SeriesHTMLParser(HTMLParser):
             self.title_text += data
         if self._in_h1:
             self._cur_h1_parts.append(data)
+        if self._ignored_depth > 0:
+            return
         if self._in_a:
             self._cur_a_parts.append(data)
         if self._in_option:
@@ -473,11 +502,23 @@ class _SeriesHTMLParser(HTMLParser):
         elif t == "a" and self._in_a:
             self._in_a = False
             txt = " ".join("".join(self._cur_a_parts).split())
-            self.links.append((self._cur_href, txt, self._current_season_ctx))
+            if self._ignored_depth == 0:
+                self.links.append((self._cur_href, txt, self._current_season_ctx))
         elif t == "option" and self._in_option:
             self._in_option = False
             txt = " ".join("".join(self._cur_opt_parts).split())
-            self.options.append((self._cur_opt_val, txt))
+            if self._ignored_depth == 0:
+                self.options.append((self._cur_opt_val, txt))
+
+        for i in range(len(self._tag_stack) - 1, -1, -1):
+            st_tag, st_ign = self._tag_stack[i]
+            if st_tag == t:
+                popped = self._tag_stack[i:]
+                del self._tag_stack[i:]
+                for _, was_ign in popped:
+                    if was_ign and self._ignored_depth > 0:
+                        self._ignored_depth -= 1
+                break
 
 
 _CF_BLOCK_MARKERS = (
@@ -491,18 +532,44 @@ _CF_BLOCK_MARKERS = (
 
 
 def _get_domain_fallbacks(orig_url: str) -> list[str]:
+    """Genera URLs alternativas con espejos de dominio y variantes www/no-www para superar caídas y bloqueos de DNS."""
     p = urlparse(orig_url)
     host = p.hostname or ""
     cands = [orig_url]
-    if "seriesdonghua" in host.lower():
-        for tld in (".net", ".gg", ".org", ".io", ".la"):
-            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
-            if alt_host != host:
-                alt_url = orig_url.replace(host, alt_host)
-                if alt_url not in cands:
-                    cands.append(alt_url)
-    elif "donghualife" in host.lower():
-        for tld in (".net", ".gg", ".org", ".la"):
+    if not host:
+        return cands
+
+    # 1. Variantes con www. y sin www.
+    if host.startswith("www."):
+        naked = host[4:]
+        cands.append(orig_url.replace(f"//{host}", f"//{naked}"))
+    else:
+        cands.append(orig_url.replace(f"//{host}", f"//www.{host}"))
+
+    # 2. Espejos y dominios alternativos específicos
+    low_host = host.lower()
+    if "seriesdonghua" in low_host:
+        for alt_d in (
+            "seriesdonghua.com",
+            "www.seriesdonghua.com",
+            "seriesdonghuas.com",
+            "seriesdonghua.top",
+            "seriesdonghua.video",
+            "seriesdonghua.lat",
+            "seriesdonghua.site",
+            "seriesdonghua.tv",
+            "seriesdonghua.org",
+            "seriesdonghua.net",
+            "seriesdonghua.gg",
+            "seriesdonghua.io",
+            "seriesdonghua.la",
+            "seriesdonghua.me",
+        ):
+            alt_url = re.sub(r"://(?:www\.)?seriesdonghua\.[a-z]{2,6}", f"://{alt_d}", orig_url, flags=re.IGNORECASE)
+            if alt_url not in cands:
+                cands.append(alt_url)
+    elif "donghualife" in low_host:
+        for tld in (".com", ".net", ".gg", ".org", ".la", ".top", ".site"):
             alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
             if alt_host != host:
                 alt_url = orig_url.replace(host, alt_host)
@@ -762,6 +829,44 @@ async def extract_series_catalog(
     bin_dir: Path | None = None,
 ) -> SeriesCatalog | None:
     """Analiza una URL de serie o capítulo y devuelve todas las temporadas y episodios disponibles."""
+    from core.compucalitv import fetch_compucalitv_post, is_compucalitv_url, parse_compucalitv_url
+
+    if is_compucalitv_url(url):
+        pt, _ = parse_compucalitv_url(url)
+        if pt in {"movies", "episodes"}:
+            return None
+        post = await fetch_compucalitv_post(url)
+        if not post or not post.episodes:
+            return None
+        by_season: dict[int, list[SeriesEpisode]] = {}
+        for ep in post.episodes:
+            by_season.setdefault(ep.season_number, []).append(
+                SeriesEpisode(
+                    series_title=post.title,
+                    season=ep.season_number,
+                    episode=ep.episode_number,
+                    episode_label=f"E{ep.episode_number:02d}",
+                    title=ep.title,
+                    url=ep.url,
+                )
+            )
+        seasons_ccv: list[SeasonInfo] = []
+        for s_num in sorted(by_season.keys()):
+            eps_sorted = sorted(by_season[s_num], key=lambda e: (e.episode, e.url))
+            seasons_ccv.append(
+                SeasonInfo(
+                    season_number=s_num,
+                    label=f"Temporada {s_num}",
+                    season_url=post.url,
+                    episodes=eps_sorted,
+                )
+            )
+        return SeriesCatalog(
+            series_title=post.title,
+            series_url=post.url,
+            seasons=seasons_ccv,
+        ) if seasons_ccv else None
+
     html_text, headers, cookies = await _fetch_page_html(url, bin_dir=bin_dir)
     if not html_text:
         return None

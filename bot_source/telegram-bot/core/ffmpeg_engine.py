@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
@@ -58,6 +59,7 @@ class CompressionOptions:
     watermark_pos: str = "br"     # tl | tr | bl | br
     send_as_document: bool = False
     anti_bloat: bool = True
+    preferred_audio_lang: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -93,6 +95,7 @@ class CompressionOptions:
             "burn_subtitles",
             "target_mb",
             "anti_bloat",
+            "preferred_audio_lang",
         ):
             if key in raw and raw[key] is not None:
                 setattr(opts, key, raw[key])
@@ -161,7 +164,7 @@ async def detect_crop_filter(input_path: Path, duration_sec: float) -> str | Non
         if crops:
             return f"crop={crops[-1]}"
     except Exception:
-        pass
+        logger.warning("Error detectando bordes negros con cropdetect", exc_info=True)
     return None
 
 
@@ -253,6 +256,38 @@ def _build_audio_args(opts: CompressionOptions, info: MediaInfo) -> list[str]:
     if opts.loudnorm:
         base.extend(["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"])
     return base
+
+
+async def _find_preferred_audio_rel_index(input_path: Path, preferred_lang: str) -> int | None:
+    """Devuelve el índice relativo de pista de audio (0:a:N) que coincide con preferred_lang."""
+    target = re.sub(r"[^a-zA-Z0-9_-]", "", preferred_lang or "").lower()
+    if not target:
+        return None
+    cmd = [
+        "ffprobe",
+        "-v", "quiet",
+        "-print_format", "json",
+        "-select_streams", "a",
+        "-show_entries", "stream=index:stream_tags=language",
+        str(input_path),
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
+        if proc.returncode != 0:
+            return None
+        data = json.loads(out.decode("utf-8", errors="replace"))
+        streams = data.get("streams") or []
+        for idx, st in enumerate(streams):
+            tags = st.get("tags") or {}
+            lang = str(tags.get("language") or "").strip().lower()
+            if lang == target or (len(target) >= 2 and lang.startswith(target[:2])):
+                return idx
+    except Exception:
+        logger.debug("No se pudo inspeccionar idioma de audio preferido (%s)", target)
+    return None
 
 
 async def _run_ffmpeg_process(
@@ -361,13 +396,19 @@ async def compress_video(
     cancel_event: asyncio.Event,
     on_progress: ProgressCallback | None = None,
     on_pid: Callable[[int | None], None] | None = None,
+    segment_start: float | None = None,
+    segment_duration: float | None = None,
 ) -> Path:
     """Comprime el video según CompressionOptions y aplica protección Anti-Engorde."""
     if cancel_event.is_set():
         raise JobCancelledError("Trabajo cancelado antes de iniciar FFmpeg.")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    effective_duration = float(opts.sample_sec) if opts.sample_sec > 0 else max(1.0, info.duration)
+    is_slice = segment_start is not None and segment_duration is not None and segment_duration > 0
+    if is_slice:
+        effective_duration = max(1.0, float(segment_duration or 1.0))
+    else:
+        effective_duration = float(opts.sample_sec) if opts.sample_sec > 0 else max(1.0, info.duration)
 
     crop_filter = None
     if opts.auto_crop and info.duration > 5:
@@ -416,11 +457,25 @@ async def compress_video(
         return args
 
     common_in = ["ffmpeg", "-y", "-hide_banner", "-nostdin"]
-    if opts.sample_sec > 0:
+    if is_slice:
+        common_in.extend([
+            "-ss", f"{max(0.0, float(segment_start or 0.0)):.3f}",
+            "-i", str(input_path),
+            "-t", f"{float(segment_duration or 1.0):.3f}",
+            "-avoid_negative_ts", "make_zero",
+        ])
+    elif opts.sample_sec > 0:
         seek_start = max(0.0, min(info.duration * 0.25, 90.0)) if info.duration > opts.sample_sec + 10 else 0.0
         common_in.extend(["-ss", f"{seek_start:.2f}", "-i", str(input_path), "-t", str(opts.sample_sec)])
     else:
         common_in.extend(["-i", str(input_path)])
+
+    audio_rel_idx = (
+        await _find_preferred_audio_rel_index(input_path, opts.preferred_audio_lang)
+        if opts.preferred_audio_lang and info.has_audio and opts.audio_mode != "mute"
+        else None
+    )
+    audio_map_spec = f"0:a:{audio_rel_idx}?" if audio_rel_idx is not None else "0:a:0?"
 
     vf_args = ["-vf", ",".join(vf_filters)] if vf_filters else []
 
@@ -451,7 +506,7 @@ async def compress_video(
             pass_weight=0.45,
         )
 
-        map_args = ["-map", "0:v:0", "-map", "0:a:0?"]
+        map_args = ["-map", "0:v:0", "-map", audio_map_spec]
         if not opts.burn_subtitles and opts.container == "mkv" and info.has_subtitles:
             map_args.extend(["-map", "0:s?", "-c:s", "copy"])
 
@@ -475,7 +530,7 @@ async def compress_video(
             pass_weight=0.55,
         )
     else:
-        map_args = ["-map", "0:v:0", "-map", "0:a:0?"]
+        map_args = ["-map", "0:v:0", "-map", audio_map_spec]
         if not opts.burn_subtitles and opts.container == "mkv" and info.has_subtitles:
             map_args.extend(["-map", "0:s?", "-c:s", "copy"])
 
@@ -502,7 +557,7 @@ async def compress_video(
 
     out_bytes = output_path.stat().st_size
     in_bytes = info.file_size
-    if opts.anti_bloat and opts.sample_sec == 0 and opts.target_mb == 0 and in_bytes > 0 and out_bytes >= in_bytes:
+    if opts.anti_bloat and opts.sample_sec == 0 and not is_slice and opts.target_mb == 0 and in_bytes > 0 and out_bytes >= in_bytes:
         raise CompressionBloatedError(output_bytes=out_bytes, input_bytes=in_bytes)
 
     return output_path

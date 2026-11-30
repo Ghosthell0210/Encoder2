@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hydrogram import Client, filters
-from hydrogram.types import CallbackQuery, Message
+from hydrogram.enums import ChatType
+from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import BotConfig
 from core.archive_tools import (
@@ -23,17 +24,20 @@ from core.archive_tools import (
     list_workspace_dir,
     resolve_workspace_path,
 )
+from core.compucalitv import CompucaliSearchResult, search_compucalitv
 from core.database import Database, make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.media_probe import format_mediainfo_report, probe_media
 from core.media_tools import generate_hd_frames, generate_screenshot_grid
 from core.queue_manager import ActionKind, CompressionJob, QueueManager
+from core.resource_monitor import quick_owner_telemetry
 from core.series_extractor import SeriesCatalog, extract_series_catalog, is_likely_series_url
 from core.torrent_downloader import is_magnet_link, is_torrent_url
 from core.ui_helpers import (
     DIVIDER,
     SERIES_RESOLUTION_CYCLE,
     build_channels_keyboard,
+    build_compucali_search_keyboard,
     build_compress_options_keyboard,
     build_ls_keyboard,
     build_main_menu_keyboard,
@@ -74,6 +78,8 @@ def register_user_handlers(
     pending_compress: dict[str, dict[str, Any]] = {}
     pending_urls: dict[str, dict[str, Any]] = {}
     pending_series: dict[str, dict[str, Any]] = {}
+    pending_searches: dict[str, dict[str, Any]] = {}
+    awaiting_search_users: set[int] = set()
     pending_ls_state: dict[int, tuple[str, list[WorkspaceEntry]]] = {}
 
     async def _authorized(msg_or_cb: Message | CallbackQuery) -> bool:
@@ -109,16 +115,38 @@ def register_user_handlers(
         u_rec = await db.get_user(user.id)
         is_owner = user.id == config.owner_id
         auto_on = bool(u_rec and u_rec.auto_mode)
+        active_jobs, pending_jobs = queue_mgr.get_queue_snapshot()
+        out_cid, out_title = await db.get_output_channel(user.id)
+        canal_lbl = safe_code(out_title or str(out_cid), 28) if out_cid else "Este chat"
+
+        if is_owner:
+            telem = quick_owner_telemetry(config.work_dir, queue_mgr.threads_per_job())
+            await message.reply_text(
+                f"👑 **HydroCompress Pro · Panel del Dueño**\n"
+                f"`{DIVIDER}`\n"
+                "Control total de compresión H.265/AV1, extracción web multi-pista, "
+                "torrents, `/unzip` y compresión incremental verificada en disco.\n\n"
+                f"├ **CPU Host:** `{telem.cpu_pct:.1f}%` · **Hilos FFmpeg:** `{queue_mgr.threads_per_job()}`\n"
+                f"├ **RAM:** `{human_size(telem.ram_used_bytes)} / {human_size(telem.ram_total_bytes)}` "
+                f"(Bot `{human_size(telem.bot_ram_bytes)}`)\n"
+                f"├ **Disco Libre:** `{human_size(telem.disk_free_bytes)}` · **Límite `/unzip`:** `{config.max_extract_gb:.0f} GB`\n"
+                f"├ **Cola:** `{len(active_jobs)}/{queue_mgr.concurrency_limit}` activos · `{len(pending_jobs)}` en espera\n"
+                f"├ **Cuenta 4 GB:** `{user_session.status_label()}` · **Destino:** `{canal_lbl}`\n"
+                f"└ **Modo Lotes (/auto):** `{'Activado' if auto_on else 'Desactivado'}`",
+                reply_markup=build_main_menu_keyboard(is_owner=True, auto_mode=auto_on),
+            )
+            return
 
         await message.reply_text(
             f"🎬 **HydroCompress Bot**\n"
             f"`{DIVIDER}`\n"
-            "Envíame **videos**, **archivos**, **enlaces directos/yt-dlp**, **páginas web con video** "
-            "o **enlaces `magnet:?` / `.torrent`**.\n\n"
-            f"• **Modo Lotes (/auto):** `{'Activado' if auto_on else 'Desactivado'}`\n"
-            f"• **Cuenta 4 GB:** `{user_session.status_label()}`\n"
-            f"• **Hilos FFmpeg:** `{queue_mgr.threads_per_job()}` · **Cola:** `{queue_mgr.concurrency_limit}`",
-            reply_markup=build_main_menu_keyboard(is_owner=is_owner, auto_mode=auto_on),
+            "Envíame **videos**, **archivos comprimidos**, **enlaces directos/yt-dlp**, "
+            "**páginas web con video** o **enlaces `magnet:?` / `.torrent`**.\n\n"
+            f"├ **Modo Lotes (/auto):** `{'Activado' if auto_on else 'Desactivado'}`\n"
+            f"├ **Cuenta 4 GB:** `{user_session.status_label()}`\n"
+            f"├ **Destino (`/canal`):** `{canal_lbl}`\n"
+            f"└ **Cola en curso:** `{len(active_jobs)}` activos · `{len(pending_jobs)}` en espera",
+            reply_markup=build_main_menu_keyboard(is_owner=False, auto_mode=auto_on),
         )
 
     @app.on_message(filters.command("help"))
@@ -129,12 +157,14 @@ def register_user_handlers(
             "📖 **Guía Rápida de Comandos**\n"
             f"`{DIVIDER}`\n"
             "• Envía un **video** → Panel de compresión (H.265 / AV1 / H.264 / 2-Pass / Sample)\n"
-            "• Envía un **enlace o magnet** → Elegir calidad, comprimir o bajar sin recodificar\n"
-            "• Envía el **enlace de una serie/donghua** → Elegir temporada, capítulo o bajar temporada completa (`Serie - T02E14.mp4`)\n"
+            "• Envía un **enlace o magnet** → Elegir resolución, idioma de audio, comprimir o Leech\n"
+            "• `/buscar <nombre>` → Buscar película, serie o anime en **CompucaliTV** y descargar\n"
+            "• Envía el **enlace de una serie/donghua** → Temporadas y episodios completos\n"
             "• `/leech <url>` → Descargar enlace directo sin recomprimir\n"
-            "• `/ls` y `/extract <url|ruta>` → Explorar workspace y descomprimir `.zip/.rar/.7z`\n"
+            "• `/unzip <ruta|url> [clave]` o `/extract` → Descomprimir `.zip/.rar/.7z` (multiparte y contraseña)\n"
+            "• `/ls` → Explorar workspace del servidor y gestionar archivos\n"
             "• `/auto` → Modo Lotes automático con tu preset guardado\n"
-            "• `/canal <id|@canal>` → Enviar resultados directo a un canal\n"
+            "• `/canal <id|@canal|aqui>` → Enviar resultados directo a un grupo o canal\n"
             "• `/canales [url]` → Seguir canales en vivo con DVR automático\n"
             "• `/mediainfo` y `/ss [hd]` → Ficha técnica y capturas (responde a un video)\n"
             "• `/setthumb` / `/delthumb` · `/setwatermark` / `/delwatermark`\n"
@@ -185,9 +215,13 @@ def register_user_handlers(
         if not await _authorized(message):
             return
         assert message.from_user is not None
+        was_waiting_search = message.from_user.id in awaiting_search_users
+        awaiting_search_users.discard(message.from_user.id)
         cnt = await queue_mgr.cancel_user_jobs(message.from_user.id)
         if cnt > 0:
             await message.reply_text(f"🛑 Se han cancelado `{cnt}` de tus trabajos activos o en cola.")
+        elif was_waiting_search:
+            await message.reply_text("❌ Búsqueda cancelada.")
         else:
             await message.reply_text("ℹ️ No tienes ningún trabajo activo o en cola para cancelar.")
 
@@ -261,26 +295,78 @@ def register_user_handlers(
             return
         assert message.from_user is not None
         parts = (message.text or "").split(maxsplit=1)
-        if len(parts) < 2:
-            cid, ctitle = await db.get_output_channel(message.from_user.id)
-            if cid:
-                await safe_reply_text(
-                    message,
-                    f"📡 Canal de salida actual: `{safe_code(ctitle, 48)}` (`{cid}`).\n"
-                    "Usa `/canal off` para volver a recibirlos en este chat.",
-                )
-            else:
-                await message.reply_text("Uso: `/canal -1001234567890` o `/canal @nombre_canal` (el bot debe ser admin allí).")
-            return
+        in_group = getattr(message.chat, "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL}
 
-        arg = parts[1].strip()
+        if len(parts) < 2:
+            if in_group:
+                arg = "aqui"
+            else:
+                cid, ctitle = await db.get_output_channel(message.from_user.id)
+                if cid:
+                    await safe_reply_text(
+                        message,
+                        f"📡 Canal/Grupo de salida actual: `{safe_code(ctitle, 48)}` (`{cid}`).\n"
+                        "Usa `/canal off` para volver a recibirlos en este chat.",
+                    )
+                else:
+                    await message.reply_text(
+                        "Uso:\n"
+                        "• Dentro del grupo: envía `/canal` o `/canal aqui`\n"
+                        "• Por ID: `/canal -1001234567890` o `/canal @nombre_canal` (el bot debe ser miembro/admin)"
+                    )
+                return
+        else:
+            arg = parts[1].strip()
+
         if arg.lower() in {"off", "0", "none", "quitar"}:
             await db.set_output_channel(message.from_user.id, None)
             await message.reply_text("🔌 Canal de salida desactivado; los resultados llegarán a este chat.")
             return
 
         try:
-            chat = await app.get_chat(int(arg) if arg.lstrip("-").isdigit() else arg)
+            chat = None
+            if arg.lower() in {"aqui", "aquí", "here", "este"}:
+                if not in_group:
+                    await message.reply_text("⚠️ Usa `/canal aqui` dentro del grupo donde quieres recibir los archivos.")
+                    return
+                chat = await app.get_chat(message.chat.id)
+            else:
+                # Extraer ID desde enlace tipo https://t.me/c/1234567890/15
+                m_link = re.search(r"(?:https?://)?t\.me/c/(\d+)", arg, re.IGNORECASE)
+                if m_link:
+                    chat = await app.get_chat(int(f"-100{m_link.group(1)}"))
+                elif arg.isdigit():
+                    # Un entero positivo suele confundir un grupo/canal con ID de usuario o bot (USER_IS_BOT)
+                    for cand_id in (int(f"-100{arg}"), -int(arg), int(arg)):
+                        try:
+                            chat = await app.get_chat(cand_id)
+                            break
+                        except Exception:
+                            continue
+                    if chat is None:
+                        raise RuntimeError("No se encontró ningún grupo/canal accesible con ese ID numérico.")
+                else:
+                    target: int | str = int(arg) if arg.lstrip("-").isdigit() else arg
+                    chat = await app.get_chat(target)
+
+            ctype = getattr(chat, "type", None)
+            is_bot_peer = bool(getattr(chat, "is_bot", False)) or ctype == ChatType.BOT
+            if is_bot_peer:
+                await safe_reply_text(
+                    message,
+                    "⚠️ Ese ID o `@usuario` corresponde a otro **bot** (`USER_IS_BOT`). "
+                    "Telegram no permite que un bot envíe archivos a otro bot.\n\n"
+                    "Para usar tu grupo o canal, envía `/canal aqui` **dentro del grupo** o usa su ID negativo `-100...`.",
+                )
+                return
+
+            if ctype == ChatType.PRIVATE and chat.id != message.from_user.id:
+                await safe_reply_text(
+                    message,
+                    "⚠️ Solo puedes configurar tu propio chat privado, un **grupo** o un **canal** (no otros usuarios).",
+                )
+                return
+
             title = getattr(chat, "title", None) or getattr(chat, "username", None) or str(chat.id)
             await db.set_output_channel(message.from_user.id, chat.id, title)
             await safe_reply_text(
@@ -290,7 +376,7 @@ def register_user_handlers(
         except Exception as exc:
             await safe_reply_text(
                 message,
-                f"⚠️ No pude acceder a ese canal (verifica que el bot sea administrador): `{safe_code(exc, 160)}`",
+                f"⚠️ No pude configurar ese destino (verifica que el bot esté dentro del grupo/canal y tenga permiso de envío): `{safe_code(exc, 160)}`",
             )
 
     @app.on_message(filters.command("canales"))
@@ -419,15 +505,19 @@ def register_user_handlers(
         except PermissionError as exc:
             await safe_reply_text(message, f"⛔ {safe_code(exc, 180)}")
 
-    @app.on_message(filters.command("extract"))
+    @app.on_message(filters.command(["unzip", "extract"]))
     async def cmd_extract(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
         assert message.from_user is not None
-        parts = (message.text or "").split(maxsplit=1)
+        parts = (message.text or "").split(maxsplit=2)
         arg = parts[1].strip() if len(parts) > 1 else ""
+        password = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
         if not arg:
-            await message.reply_text("Uso: `/extract <ruta_en_ls | url_zip_rar_7z>`")
+            await message.reply_text(
+                "Uso: `/unzip <ruta_en_ls | url_zip_rar_7z> [contraseña]`\n"
+                f"*(Límite de extracción configurado: `{config.max_extract_gb:.1f} GB`)*"
+            )
             return
         wait = await message.reply_text("🗜️ **Preparando extracción...**")
         tmp_dl = config.work_dir / f"ext_{secrets.token_hex(3)}"
@@ -438,17 +528,23 @@ def register_user_handlers(
             else:
                 archive_path = resolve_workspace_path(config.workspace_dir, arg)
             if not archive_path.is_file():
-                await safe_edit_text(wait, "⚠️ Archivo no encontrado.")
+                await safe_edit_text(wait, "⚠️ Archivo no encontrado en `/ls`.")
                 return
             dest = config.workspace_dir / archive_path.stem
-            extracted = await extract_archive(archive_path, dest, config.bin_dir)
+            extracted = await extract_archive(
+                archive_path,
+                dest,
+                config.bin_dir,
+                password=password,
+                max_extract_gb=config.max_extract_gb,
+            )
             await safe_edit_text(
                 wait,
                 f"✅ **Extraídos `{len(extracted)}` archivos en `/ls`:** `{safe_code(dest.name, 48)}`\n"
                 "Usa `/ls` para verlos, comprimirlos o enviarlos.",
             )
         except Exception as exc:
-            await safe_edit_text(wait, f"❌ Error extrayendo archivo: `{safe_code(exc, 200)}`")
+            await safe_edit_text(wait, f"❌ Error extrayendo archivo: `{safe_code(exc, 240)}`")
         finally:
             shutil.rmtree(tmp_dl, ignore_errors=True)
 
@@ -565,22 +661,271 @@ def register_user_handlers(
             wait = await safe_reply_text(message, f"🗜️ **Guardando y extrayendo `{safe_code(fname, 40)}` en `/ls`...**")
             dest_arc = config.workspace_dir / fname
             await app.download_media(message, file_name=str(dest_arc))
-            extracted = await extract_archive(dest_arc, config.workspace_dir / Path(fname).stem, config.bin_dir)
-            await safe_edit_text(
-                wait,
-                f"✅ **Archivo descomprimido en `/ls`:** `{len(extracted)}` elementos.\nUsa `/ls` para gestionarlos.",
-            )
+            try:
+                extracted = await extract_archive(
+                    dest_arc,
+                    config.workspace_dir / Path(fname).stem,
+                    config.bin_dir,
+                    max_extract_gb=config.max_extract_gb,
+                )
+                await safe_edit_text(
+                    wait,
+                    f"✅ **Archivo descomprimido en `/ls`:** `{len(extracted)}` elementos.\nUsa `/ls` para gestionarlos.",
+                )
+            except Exception as exc:
+                await safe_edit_text(wait, f"❌ Error descomprimiendo `{safe_code(fname, 40)}`: `{safe_code(exc, 220)}`")
             return
 
         await _present_video_menu(message, media, fname, fsize)
+
+    async def _present_series_catalog(
+        wait_msg: Message,
+        user_id: int,
+        user_label: str,
+        chat_id: int,
+        opts: CompressionOptions,
+        catalog: SeriesCatalog,
+    ) -> None:
+        s_job_id = secrets.token_hex(4)
+        pending_series[s_job_id] = {
+            "user_id": user_id,
+            "user_label": user_label,
+            "chat_id": chat_id,
+            "options": opts,
+            "catalog": catalog,
+            "max_height": 0,
+            "action_kind": "leech",
+        }
+        season_summary = ", ".join(
+            f"T{s.season_number} ({len(s.episodes)})" for s in catalog.seasons[:8]
+        )
+        if len(catalog.seasons) > 8:
+            season_summary += f" (+{len(catalog.seasons) - 8} más)"
+        res_lbl = format_series_res_label(0)
+        await safe_edit_text(
+            wait_msg,
+            f"📺 **Serie Detectada**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
+            f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
+            f"├ **Capítulos:** `{catalog.total_episodes}` · **Resolución:** `{res_lbl}`\n"
+            f"└ **Ajusta resolución/modo o elige una temporada:**",
+            reply_markup=build_series_seasons_keyboard(
+                s_job_id,
+                catalog,
+                max_height=0,
+                action_kind="leech",
+            ),
+            disable_web_page_preview=True,
+        )
+
+    async def _analyze_and_present_url(
+        anchor_msg: Message,
+        url: str,
+        user_id: int,
+        user_label: str,
+        chat_id: int,
+        opts: CompressionOptions,
+        wait_msg: Message | None = None,
+    ) -> None:
+        likely_series = is_likely_series_url(url) and not is_torrent_url(url)
+        if wait_msg is None:
+            wait = await anchor_msg.reply_text(
+                "🔎 **Analizando serie, temporadas y capítulos...**"
+                if likely_series
+                else "🔎 **Analizando enlace multimedia...**"
+            )
+        else:
+            wait = wait_msg
+            await safe_edit_text(
+                wait,
+                "🔎 **Analizando serie, temporadas y capítulos...**"
+                if likely_series
+                else "🔎 **Analizando enlace multimedia...**",
+            )
+
+        if likely_series:
+            with contextlib.suppress(Exception):
+                catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
+                if catalog and catalog.seasons:
+                    await _present_series_catalog(wait, user_id, user_label, chat_id, opts, catalog)
+                    return
+
+        probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
+        chapters: list[DetectedChapter] = []
+        headers: dict[str, str] = dict(probe.headers)
+        cookies: list[dict[str, Any]] = list(probe.cookies)
+        chosen_url = probe.url
+
+        if (
+            not probe.is_direct_file
+            and not probe.qualities
+            and not probe.rescued_by_playwright
+            and not is_torrent_url(url)
+        ):
+            if not likely_series:
+                with contextlib.suppress(Exception):
+                    catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
+                    if catalog and catalog.total_episodes > 1:
+                        await _present_series_catalog(wait, user_id, user_label, chat_id, opts, catalog)
+                        return
+
+            with contextlib.suppress(Exception):
+                sniff = await sniff_web_media(url, bin_dir=config.bin_dir)
+                headers = sniff.headers or headers
+                cookies = sniff.cookies or cookies
+                chapters = sniff.chapters
+                if sniff.media_urls:
+                    chosen_url = sniff.media_urls[0]
+                    re_probe = await probe_url_info(chosen_url, config.bin_dir)
+                    if re_probe.qualities or re_probe.is_direct_file or re_probe.duration > 0:
+                        re_probe.title = sniff.title or re_probe.title or probe.title
+                        probe = re_probe
+                    else:
+                        probe.url = chosen_url
+                        probe.title = sniff.title or probe.title
+                    headers = headers or dict(probe.headers)
+                    cookies = cookies or list(probe.cookies)
+
+        job_id = secrets.token_hex(4)
+        audio_tracks = list(getattr(probe, "audio_tracks", []) or [])
+        default_audio_lang = audio_tracks[0].lang_code if len(audio_tracks) > 1 else ""
+        pending_urls[job_id] = {
+            "user_id": user_id,
+            "user_label": user_label,
+            "chat_id": chat_id,
+            "url": chosen_url,
+            "page_url": url,
+            "title": probe.title or "video_url",
+            "duration": probe.duration,
+            "is_live": probe.is_live,
+            "headers": headers,
+            "cookies": cookies,
+            "chapters": chapters,
+            "audio_tracks": audio_tracks,
+            "audio_lang": default_audio_lang,
+            "options": opts,
+            "dedup_key": make_canonical_item_key(url, probe.media_id, probe.extractor_key),
+        }
+
+        dur_txt = human_duration(probe.duration) if probe.duration > 0 else ("EN DIRECTO 🔴" if probe.is_live else "N/D")
+        size_txt = f" · `{human_size(probe.direct_size)}`" if probe.direct_size > 0 else ""
+        audio_line = (
+            f"├ **Pistas de audio:** `{', '.join(t.label for t in audio_tracks[:6])}`\n"
+            if len(audio_tracks) > 1
+            else ""
+        )
+        await safe_edit_text(
+            wait,
+            f"🌐 **Enlace Detectado**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Título:** `{safe_code(probe.title, 52, fallback='video_url')}`\n"
+            f"├ **Duración:** `{dur_txt}`{size_txt}\n"
+            f"{audio_line}"
+            f"└ **Elige calidad y acción:**",
+            reply_markup=build_url_quality_keyboard(
+                job_id,
+                probe.qualities,
+                has_chapters=bool(chapters),
+                audio_tracks=audio_tracks,
+                selected_audio_lang=default_audio_lang,
+            ),
+            disable_web_page_preview=True,
+        )
+
+    def _format_search_summary(
+        query_text: str,
+        results: list[CompucaliSearchResult],
+        active_filter: str,
+        page: int = 0,
+        per_page: int = 6,
+    ) -> str:
+        filtered = results if active_filter == "all" else [r for r in results if r.post_type == active_filter]
+        total = len(filtered)
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        safe_page = max(0, min(page, total_pages - 1))
+        start = safe_page * per_page
+        page_items = filtered[start : start + per_page]
+        type_lbl = {"all": "Todo", "movies": "Películas", "tvshows": "Series", "animes": "Animes"}.get(active_filter, "Todo")
+        lines = [
+            f"🔎 **Buscador CompucaliTV**",
+            f"`{DIVIDER}`",
+            f"├ **Consulta:** `{safe_code(query_text, 48)}`",
+            f"├ **Filtro:** `{type_lbl}` · **Resultados:** `{total}`",
+            "└ **Selecciona un título para ver calidades y descargar:**",
+        ]
+        for idx, item in enumerate(page_items, start=start + 1):
+            meta_parts = []
+            if item.rating and item.rating != "0":
+                meta_parts.append(f"⭐ {item.rating}")
+            if item.runtime_min > 0:
+                meta_parts.append(f"{item.runtime_min}m")
+            meta_s = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+            lines.append(f"`{idx}.` `{safe_code(item.title, 52)}`{meta_s}")
+        return "\n".join(lines)
+
+    async def _run_compucali_search(message: Message, query_text: str) -> None:
+        assert message.from_user is not None
+        clean_q = " ".join(query_text.split()).strip()
+        if len(clean_q) < 2:
+            await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar en CompucaliTV.")
+            return
+        wait = await safe_reply_text(message, f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV...**")
+        results = await search_compucalitv(clean_q, limit=18)
+        if not results:
+            await safe_edit_text(
+                wait,
+                f"❌ No encontré resultados en CompucaliTV para `{safe_code(clean_q, 48)}`.\n"
+                "Prueba con una palabra clave más corta o el título original.",
+            )
+            return
+        if len(pending_searches) > 80:
+            for old_k in list(pending_searches.keys())[:20]:
+                pending_searches.pop(old_k, None)
+        search_id = secrets.token_hex(4)
+        pending_searches[search_id] = {
+            "user_id": message.from_user.id,
+            "user_label": _user_label(message),
+            "chat_id": message.chat.id,
+            "query": clean_q,
+            "results": results,
+            "filter": "all",
+            "page": 0,
+        }
+        await safe_edit_text(
+            wait,
+            _format_search_summary(clean_q, results, "all"),
+            reply_markup=build_compucali_search_keyboard(search_id, results, active_filter="all", page=0),
+            disable_web_page_preview=True,
+        )
+
+    @app.on_message(filters.command(["buscar", "search", "compucali", "pelicula"]))
+    async def cmd_buscar(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        assert message.from_user is not None
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            awaiting_search_users.add(message.from_user.id)
+            await safe_reply_text(
+                message,
+                "🔎 **Buscador CompucaliTV**\n"
+                f"`{DIVIDER}`\n"
+                "Envíame ahora el **nombre de la película, serie o anime** que quieres buscar "
+                "(o usa `/buscar nombre`, `/cancel` para cancelar).",
+            )
+            return
+        awaiting_search_users.discard(message.from_user.id)
+        await _run_compucali_search(message, parts[1].strip())
 
     @app.on_message(
         filters.text
         & ~filters.command(
             [
                 "start", "help", "id", "stats", "queue", "auto", "canal", "canales",
+                "buscar", "search", "compucali", "pelicula",
                 "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
-                "ls", "extract", "leech", "live", "admin", "usage", "logs", "update",
+                "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "users", "adduser", "deluser", "purge", "cancelall",
                 "login", "cancellogin", "logout", "setdump",
             ]
@@ -594,6 +939,7 @@ def register_user_handlers(
 
         m_mag = MAGNET_IN_TEXT_RE.search(text)
         if m_mag and is_magnet_link(m_mag.group(0)):
+            awaiting_search_users.discard(message.from_user.id)
             magnet = m_mag.group(0)
             opts = await _load_user_opts(message.from_user.id)
             job_id = secrets.token_hex(4)
@@ -615,129 +961,99 @@ def register_user_handlers(
 
         m_url = URL_REGEX.search(text)
         if not m_url:
+            if message.from_user.id in awaiting_search_users:
+                awaiting_search_users.discard(message.from_user.id)
+                await _run_compucali_search(message, text)
+                return
+            if (
+                getattr(message.chat, "type", None) == ChatType.PRIVATE
+                and 2 <= len(text) <= 80
+                and not text.startswith("/")
+                and text.lower() not in {"hola", "ok", "vale", "si", "sí", "no", "gracias", "buenas"}
+            ):
+                await _run_compucali_search(message, text)
             return
+
+        awaiting_search_users.discard(message.from_user.id)
         url = m_url.group(0)
         opts = await _load_user_opts(message.from_user.id)
-        async def _present_series_catalog(
-            wait_msg: Message,
-            catalog: SeriesCatalog,
-        ) -> None:
-            assert message.from_user is not None
-            s_job_id = secrets.token_hex(4)
-            ctx_series: dict[str, Any] = {
-                "user_id": message.from_user.id,
-                "user_label": _user_label(message),
-                "chat_id": message.chat.id,
-                "options": opts,
-                "catalog": catalog,
-                "max_height": 0,
-                "action_kind": "leech",
-            }
-            pending_series[s_job_id] = ctx_series
-            season_summary = ", ".join(
-                f"T{s.season_number} ({len(s.episodes)})" for s in catalog.seasons[:8]
-            )
-            if len(catalog.seasons) > 8:
-                season_summary += f" (+{len(catalog.seasons) - 8} más)"
-            res_lbl = format_series_res_label(0)
-            await safe_edit_text(
-                wait_msg,
-                f"📺 **Serie Detectada**\n"
-                f"`{DIVIDER}`\n"
-                f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
-                f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
-                f"├ **Capítulos:** `{catalog.total_episodes}` · **Resolución:** `{res_lbl}`\n"
-                f"└ **Ajusta resolución/modo o elige una temporada:**",
-                reply_markup=build_series_seasons_keyboard(
-                    s_job_id,
-                    catalog,
-                    max_height=0,
-                    action_kind="leech",
-                ),
-                disable_web_page_preview=True,
-            )
-
-        likely_series = is_likely_series_url(url) and not is_torrent_url(url)
-        wait = await message.reply_text(
-            "🔎 **Analizando serie, temporadas y capítulos...**"
-            if likely_series
-            else "🔎 **Analizando enlace multimedia...**"
-        )
-
-        if likely_series:
-            with contextlib.suppress(Exception):
-                catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
-                if catalog and catalog.seasons:
-                    await _present_series_catalog(wait, catalog)
-                    return
-
-        probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
-        chapters: list[DetectedChapter] = []
-        headers: dict[str, str] = dict(probe.headers)
-        cookies: list[dict[str, Any]] = list(probe.cookies)
-        chosen_url = probe.url
-
-        if (
-            not probe.is_direct_file
-            and not probe.qualities
-            and not probe.rescued_by_playwright
-            and not is_torrent_url(url)
-        ):
-            if not likely_series:
-                with contextlib.suppress(Exception):
-                    catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
-                    if catalog and catalog.total_episodes > 1:
-                        await _present_series_catalog(wait, catalog)
-                        return
-
-            with contextlib.suppress(Exception):
-                sniff = await sniff_web_media(url, bin_dir=config.bin_dir)
-                headers = sniff.headers or headers
-                cookies = sniff.cookies or cookies
-                chapters = sniff.chapters
-                if sniff.media_urls:
-                    chosen_url = sniff.media_urls[0]
-                    re_probe = await probe_url_info(chosen_url, config.bin_dir)
-                    if re_probe.qualities or re_probe.is_direct_file or re_probe.duration > 0:
-                        re_probe.title = sniff.title or re_probe.title or probe.title
-                        probe = re_probe
-                    else:
-                        probe.url = chosen_url
-                        probe.title = sniff.title or probe.title
-                    headers = headers or dict(probe.headers)
-                    cookies = cookies or list(probe.cookies)
-
-        job_id = secrets.token_hex(4)
-        pending_urls[job_id] = {
-            "user_id": message.from_user.id,
-            "user_label": _user_label(message),
-            "chat_id": message.chat.id,
-            "url": chosen_url,
-            "page_url": url,
-            "title": probe.title or "video_url",
-            "duration": probe.duration,
-            "is_live": probe.is_live,
-            "headers": headers,
-            "cookies": cookies,
-            "chapters": chapters,
-            "options": opts,
-            "dedup_key": make_canonical_item_key(url, probe.media_id, probe.extractor_key),
-        }
-
-        dur_txt = human_duration(probe.duration) if probe.duration > 0 else ("EN DIRECTO 🔴" if probe.is_live else "N/D")
-        size_txt = f" · `{human_size(probe.direct_size)}`" if probe.direct_size > 0 else ""
-        await safe_edit_text(
-            wait,
-            f"🌐 **Enlace Detectado**\n"
-            f"`{DIVIDER}`\n"
-            f"├ **Título:** `{safe_code(probe.title, 52, fallback='video_url')}`\n"
-            f"├ **Duración:** `{dur_txt}`{size_txt}\n"
-            f"└ **Elige calidad y acción:**",
-            reply_markup=build_url_quality_keyboard(job_id, probe.qualities, has_chapters=bool(chapters)),
-            disable_web_page_preview=True,
+        await _analyze_and_present_url(
+            message,
+            url,
+            message.from_user.id,
+            _user_label(message),
+            message.chat.id,
+            opts,
         )
 
     # ──────────────────────── CALLBACKS ────────────────────────
+
+    @app.on_callback_query(filters.regex(r"^ccv:"))
+    async def cb_compucali_search(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            return
+        action, search_id = parts[1], parts[2]
+        ctx = pending_searches.get(search_id)
+        if not ctx:
+            await query.answer("Búsqueda expirada. Usa /buscar de nuevo.", show_alert=True)
+            return
+        if action == "noop":
+            await query.answer()
+            return
+        if action == "cancel":
+            pending_searches.pop(search_id, None)
+            await safe_edit_text(query.message, "❌ Búsqueda cerrada.")
+            await query.answer()
+            return
+        results: list[CompucaliSearchResult] = ctx["results"]
+        if action == "flt" and len(parts) > 3:
+            ctx["filter"] = parts[3]
+            ctx["page"] = 0
+            await safe_edit_text(
+                query.message,
+                _format_search_summary(ctx["query"], results, ctx["filter"], page=0),
+                reply_markup=build_compucali_search_keyboard(
+                    search_id, results, active_filter=ctx["filter"], page=0
+                ),
+                disable_web_page_preview=True,
+            )
+            await query.answer()
+            return
+        if action == "pg" and len(parts) > 3 and parts[3].isdigit():
+            ctx["page"] = int(parts[3])
+            await safe_edit_text(
+                query.message,
+                _format_search_summary(ctx["query"], results, ctx["filter"], page=ctx["page"]),
+                reply_markup=build_compucali_search_keyboard(
+                    search_id, results, active_filter=ctx["filter"], page=ctx["page"]
+                ),
+                disable_web_page_preview=True,
+            )
+            await query.answer()
+            return
+        if action == "pick" and len(parts) > 3 and parts[3].isdigit():
+            pid = int(parts[3])
+            chosen = next((r for r in results if r.post_id == pid), None)
+            if chosen is None:
+                await query.answer("Resultado no encontrado.", show_alert=True)
+                return
+            pending_searches.pop(search_id, None)
+            await query.answer(f"Abriendo {chosen.title[:32]}...")
+            opts = await _load_user_opts(ctx["user_id"])
+            await _analyze_and_present_url(
+                query.message,
+                chosen.url,
+                ctx["user_id"],
+                ctx["user_label"],
+                ctx["chat_id"],
+                opts,
+                wait_msg=query.message,
+            )
+            return
 
     @app.on_callback_query(filters.regex(r"^menu:"))
     async def cb_menu(_client: Client, query: CallbackQuery) -> None:
@@ -745,6 +1061,17 @@ def register_user_handlers(
             await query.answer("No autorizado.", show_alert=True)
             return
         act = (query.data or "").split(":", 1)[1]
+        if act == "buscar":
+            awaiting_search_users.add(query.from_user.id)
+            await safe_reply_text(
+                query.message,
+                "🔎 **Buscador CompucaliTV**\n"
+                f"`{DIVIDER}`\n"
+                "Envíame ahora el **nombre de la película, serie o anime** que quieres buscar "
+                "(o usa `/buscar nombre`, `/cancel` para cancelar).",
+            )
+            await query.answer("Escribe el nombre a buscar.")
+            return
         if act == "toggle_auto":
             u = await db.get_user(query.from_user.id)
             nxt = not (u.auto_mode if u else False)
@@ -874,6 +1201,32 @@ def register_user_handlers(
             await query.answer()
             return
 
+        if action == "alang":
+            chosen_lang = parts[3].strip() if len(parts) > 3 else ""
+            ctx["audio_lang"] = chosen_lang
+            audio_tracks = ctx.get("audio_tracks") or []
+            # Reconstruir teclado preservando las calidades originales no hace falta si modificamos solo la fila de audio,
+            # pero si no guardamos qualities, actualizamos los botones de audio in-place desde reply_markup actual:
+            old_kb = getattr(query.message, "reply_markup", None)
+            if old_kb and getattr(old_kb, "inline_keyboard", None) and audio_tracks:
+                new_rows = []
+                for row in old_kb.inline_keyboard:
+                    new_row = []
+                    for btn in row:
+                        cb = getattr(btn, "callback_data", "") or ""
+                        if cb.startswith(f"urlq:alang:{job_id}:"):
+                            b_lang = cb.split(":")[-1]
+                            clean_lbl = btn.text.lstrip("✅🔊 ").strip()
+                            mark = "✅" if b_lang == chosen_lang else "🔊"
+                            new_row.append(InlineKeyboardButton(f"{mark} {clean_lbl}", callback_data=cb))
+                        else:
+                            new_row.append(btn)
+                    new_rows.append(new_row)
+                with contextlib.suppress(Exception):
+                    await query.message.edit_reply_markup(InlineKeyboardMarkup(new_rows))
+            await query.answer(f"Idioma de audio: {chosen_lang or 'Predeterminado'}")
+            return
+
         max_h = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() and int(parts[3]) > 0 else None
         pending_urls.pop(job_id, None)
         is_live = bool(ctx["is_live"])
@@ -883,6 +1236,16 @@ def register_user_handlers(
             else ("compress" if action == "comp" else "leech")
         )
         safe_title = "".join(c if c.isalnum() or c in " -_." else "_" for c in ctx["title"]).strip() or "video"
+        base_opts: CompressionOptions = ctx["options"]
+        job_opts = CompressionOptions.from_saved_dict(
+            base_opts.to_dict(),
+            watermark_text=base_opts.watermark_text,
+            watermark_pos=base_opts.watermark_pos,
+            send_as_document=base_opts.send_as_document,
+        )
+        selected_alang = str(ctx.get("audio_lang") or "")
+        if selected_alang:
+            job_opts.preferred_audio_lang = selected_alang
         job = CompressionJob(
             job_id=job_id,
             user_id=ctx["user_id"],
@@ -890,20 +1253,22 @@ def register_user_handlers(
             chat_id=ctx["chat_id"],
             status_message=query.message,
             filename=f"{safe_title[:64]}.mp4",
-            options=ctx["options"],
+            options=job_opts,
             source_url=ctx["url"],
             download_max_height=max_h,
             download_headers=ctx.get("headers") or {},
             download_cookies=ctx.get("cookies") or [],
+            download_audio_lang=selected_alang,
             action_kind=akind,
             try_dvr=is_live,
             dedup_key=ctx["dedup_key"],
         )
         pos = await queue_mgr.enqueue(job)
         clean_title_lbl = safe_code(safe_title, 44, fallback="video")
+        audio_tag = f" · 🔊 {selected_alang}" if selected_alang else ""
         await safe_edit_text(
             query.message,
-            f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{max_h}p`)" if max_h else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`",
+            f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{max_h}p`{audio_tag})" if max_h else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`{audio_tag}",
         )
         await query.answer("Enlace añadido a la cola.")
 
@@ -1276,8 +1641,16 @@ def register_user_handlers(
             await query.answer("Eliminado.")
         elif act == "extract":
             dest = target.parent / target.stem
-            extracted = await extract_archive(target, dest, config.bin_dir)
-            await query.answer(f"Extraídos {len(extracted)} archivos.", show_alert=True)
+            try:
+                extracted = await extract_archive(
+                    target,
+                    dest,
+                    config.bin_dir,
+                    max_extract_gb=config.max_extract_gb,
+                )
+                await query.answer(f"Extraídos {len(extracted)} archivos.", show_alert=True)
+            except Exception as exc:
+                await query.answer(f"Error: {safe_code(exc, 150)}", show_alert=True)
             await _show_ls(query.message, uid, rel_path=rel_path, edit=True)
         elif act in {"comp", "send"}:
             opts = await _load_user_opts(uid)

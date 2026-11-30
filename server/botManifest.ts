@@ -308,7 +308,8 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     description: 'Sondeo URL, descargas yt-dlp/HTTP, rescate anti-403, DVR en vivo y subidas >2GB.',
     fixesApplied: [
       'Pipeline multi-etapa anti-403 (yt-dlp -> curl-cffi --impersonate chrome -> Playwright Chromium + cookies.txt -> resolución 2-hop de embed_urls -> ffmpeg stream copy).',
-      'Añadido _resolve_hls_variant_for_height() para elegir la variante HLS <= resolución elegida o la mejor nativa disponible sin recodificar.',
+      'Añadido _resolve_hls_variant_for_height() para seleccionar la variante con máxima resolución y bitrate cuando se elige "Máxima resolución" (o tope <= max_height sin recodificar).',
+      'Implementado _sort_candidates_by_resolution_and_size() para priorizar flujos de mayor resolución y tamaño Content-Length en streams directos y segundo salto.',
       'Añadido _estimate_stream_bytes() con tope por resolución y monotonicidad HLS (evita 720p > 1080p).',
     ],
   },
@@ -327,7 +328,8 @@ const MANIFEST_SPECS: ManifestSpec[] = [
     fixesApplied: [
       'Cambia pestañas de reproductores/servidores (.TPlayerNv, .player-tabs, etc.), decodifica embeds atob() y extrae embed_urls + page_html.',
       'Inspecciona iframes, respuestas MIME y JSON/JS embeds con stealth anti-detección y exporta cookies Netscape.',
-      'Prioriza m3u8 > mpd > mp4/webm con verify_playwright_readiness(), comprobación pre-arranque de librerías ldd y auto-instalación .pw_libs si faltan dependencias.',
+      'Prioriza flujos por resolución y tipo con extract_media_resolution_hint() y continúa recorriendo servidores hasta asegurar streams HD (>=720p) o maestros.',
+      'Integra resolución DNS-over-HTTPS (DoH Cloudflare 1.1.1.1 / Google 8.8.8.8) con --host-resolver-rules y espejos automáticos www/tld para evitar net::ERR_NAME_NOT_RESOLVED en servidores con DNS bloqueado.',
       'Lanza Chromium mediante launch_persistent_context() en disco real con --no-zygote, --mute-audio, downloads_path, --disk-cache-dir y diagnóstico detallado de fallos de arranque.',
     ],
   },

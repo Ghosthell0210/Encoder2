@@ -23,7 +23,7 @@ for _stream in (sys.stdout, sys.stderr):
         try:
             _stream.reconfigure(line_buffering=True)
         except Exception:
-            pass
+            logging.getLogger("hydrocompress").warning("Error reconfigurando line_buffering en stream", exc_info=True)
 
 _CONTAINER_BASE = Path("/home/container") if Path("/home/container").exists() else Path(__file__).resolve().parent
 _raw_tmp = os.environ.get("TMPDIR", "").strip()
@@ -47,6 +47,15 @@ os.environ["PIP_CACHE_DIR"] = str(_CONTAINER_CACHE / "pip")
 os.environ["npm_config_cache"] = str(_CONTAINER_CACHE / "npm")
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_CONTAINER_PW)
 tempfile.tempdir = str(_CONTAINER_TMP)
+
+try:
+    with open("/etc/resolv.conf", "r", encoding="utf-8") as _rf:
+        _r_content = _rf.read()
+    if "1.1.1.1" not in _r_content and "8.8.8.8" not in _r_content:
+        with open("/etc/resolv.conf", "a", encoding="utf-8") as _wf:
+            _wf.write("\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+except Exception:
+    pass
 
 _py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
 for _site_cand in (
@@ -96,9 +105,11 @@ logger = logging.getLogger("hydrocompress")
 
 USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("start", "Inicio rápido y menú principal"),
+    BotCommand("buscar", "Buscar película/serie en CompucaliTV y descargar"),
     BotCommand("help", "Guía de uso y lista de comandos"),
     BotCommand("leech", "Modo Leech o /leech <url> (bajar sin comprimir)"),
     BotCommand("ls", "Explorar archivos del servidor y descomprimir"),
+    BotCommand("unzip", "Descomprimir .zip/.rar/.7z en /ls (con o sin clave)"),
     BotCommand("extract", "Descomprimir archivo o enlace .zip/.rar/.7z en /ls"),
     BotCommand("auto", "Activar o desactivar Modo Lotes automático"),
     BotCommand("canal", "Configurar canal donde enviar los resultados"),
@@ -318,7 +329,7 @@ async def main() -> None:
     async def _request_clean_restart() -> None:
         restart_state["requested"] = True
         if sys.platform != "win32":
-            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGINT)
         else:
             raise SystemExit(RESTART_EXIT_CODE)
 

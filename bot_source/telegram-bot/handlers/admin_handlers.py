@@ -21,7 +21,7 @@ from core.git_updater import pull_from_github
 from core.logger_setup import read_last_log_lines
 from core.module_auditor import ModuleAuditor, format_audit_report, pre_restart_validate
 from core.queue_manager import QueueManager
-from core.resource_monitor import recommended_panel_specs, sample_live_resources
+from core.resource_monitor import quick_owner_telemetry, recommended_panel_specs, sample_live_resources
 from core.ui_helpers import (
     DIVIDER,
     build_admin_keyboard,
@@ -64,7 +64,7 @@ def register_admin_handlers(
         alerts = settings.get("error_alerts", "1") == "1"
 
         active, pending = queue_mgr.get_queue_snapshot()
-        disk = shutil.disk_usage(config.work_dir)
+        telem = quick_owner_telemetry(config.work_dir, queue_mgr.threads_per_job())
         heals = self_healer.stats.internal_restarts if self_healer else 0
         restarts = self_healer.stats.process_restarts if self_healer else 0
 
@@ -73,8 +73,9 @@ def register_admin_handlers(
             f"`{DIVIDER}`\n"
             f"├ **Acceso:** `{'Público' if access_mode == 'public' else 'Privado (lista blanca)'}`\n"
             f"├ **Cola:** `{len(active)}/{max_jobs} activos` · `{len(pending)} en espera`\n"
-            f"├ **CPU Presupuesto:** `{threads} hilos` · **RAM:** `{config.max_ram_gb:.1f} GiB`\n"
-            f"├ **Disco Libre:** `{human_size(disk.free)}`\n"
+            f"├ **CPU:** `{telem.cpu_pct:.1f}%` (`{threads} hilos`) · **Bot RAM:** `{human_size(telem.bot_ram_bytes)}`\n"
+            f"├ **RAM Host:** `{human_size(telem.ram_used_bytes)} / {human_size(telem.ram_total_bytes)}`\n"
+            f"├ **Disco Libre:** `{human_size(telem.disk_free_bytes)}`\n"
             f"├ **Subida >2GB:** `{uploader}`\n"
             f"├ **Cuenta Premium:** `{user_session.status_label()}`\n"
             f"└ **Auto-Reparación:** `{heals} internas · {restarts} proceso`"
@@ -191,7 +192,7 @@ def register_admin_handlers(
             return
         wait = await message.reply_text("🔄 **Descargando última versión desde GitHub...**")
         repo_root = Path.cwd()
-        ok, msg, changed = await pull_from_github(repo_root)
+        ok, msg, changed = await pull_from_github(repo_root, app_dir=config.base_dir)
         if not ok:
             await safe_edit_text(wait, f"❌ **Error actualizando:**\n`{safe_code(msg, 300)}`")
             return
@@ -410,6 +411,10 @@ def register_admin_handlers(
                 status_msg,
                 f"{'✅' if ok else '❌'} **Playwright / Chromium:**\n`{safe_code(msg, 300)}`",
             )
+            return
+        elif action == "live":
+            await query.answer("Consultando telemetría en vivo...")
+            await cmd_live(_client, query.message)
             return
         elif action == "update":
             await query.answer("Ejecutando /update...", show_alert=False)

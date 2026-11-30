@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import secrets
 import shutil
 import time
@@ -30,23 +31,25 @@ from core.ffmpeg_engine import (
     compress_video,
 )
 from core.job_log_capture import start_job_capture, stop_job_capture
-from core.media_probe import probe_media
+from core.media_probe import MediaInfo, probe_media
 from core.media_tools import (
     extract_audio_track,
     generate_thumbnail_frame,
     remux_container,
     split_video_parts,
+    verify_video_segment,
 )
-from core.resource_monitor import JobResourceMonitor
+from core.resource_monitor import JobResourceMonitor, OwnerTelemetry, quick_owner_telemetry
 from core.torrent_downloader import download_torrent_or_magnet, is_magnet_link
 from core.ui_helpers import (
     DIVIDER,
     ProgressUpdater,
+    TransferProgressTracker,
     build_job_cancel_keyboard,
     build_live_recording_keyboard,
+    format_progress_card,
     human_duration,
     human_size,
-    render_progress_bar,
     safe_code,
     safe_send_message,
     strip_markdown,
@@ -94,6 +97,7 @@ class CompressionJob:
     download_max_height: int | None = None
     download_headers: dict[str, str] = field(default_factory=dict)
     download_cookies: list[dict[str, Any]] = field(default_factory=list)
+    download_audio_lang: str = ""
     preserve_filename: bool = False
     expected_size: int = 0
     action_kind: ActionKind = "compress"
@@ -297,6 +301,26 @@ class QueueManager:
         with contextlib.suppress(Exception):
             await safe_send_message(self.client, chat_id, text, disable_web_page_preview=True)
 
+    def _owner_telemetry(self, job: CompressionJob) -> OwnerTelemetry | None:
+        if job.user_id != self.config.owner_id:
+            return None
+        return quick_owner_telemetry(self.config.work_dir, self.threads_per_job())
+
+    def _job_res_label(self, job: CompressionJob, info: MediaInfo | None = None) -> str:
+        if info is not None and info.width > 0 and info.height > 0:
+            if (
+                job.action_kind == "compress"
+                and job.options.resolution != "original"
+                and job.options.resolution.isdigit()
+            ):
+                return f"{info.width}×{info.height} → {job.options.resolution}p"
+            return f"{info.width}×{info.height}"
+        if job.download_max_height and job.download_max_height > 0:
+            return f"{job.download_max_height}p"
+        if job.options.resolution != "original":
+            return f"{job.options.resolution}p"
+        return "Máxima"
+
     async def _deliver_raw_stream_parts(
         self,
         job: CompressionJob,
@@ -307,6 +331,9 @@ class QueueManager:
         width: int,
         height: int,
         updater: ProgressUpdater,
+        part_index_override: int | None = None,
+        total_parts_override: int | None = None,
+        notify_dest_summary: bool = True,
     ) -> bool:
         """Entrega archivos resultantes vía Telegram Bot/Premium o enlaces externos."""
         dest_chat_id, dest_title = await self._resolve_destination_chat(job)
@@ -319,13 +346,29 @@ class QueueManager:
         # Determinar destino preferido para archivos que superen 2GB/4GB
         uploader_pref = await self.db.get_setting("large_file_uploader", self.config.large_file_uploader)
         delivered_via_link = False
+        res_txt = f"{width}×{height}" if width > 0 and height > 0 else self._job_res_label(job)
+        total_parts_cnt = total_parts_override or len(files_to_send)
+
+        async def _fallback_to_origin(reason: str) -> None:
+            nonlocal dest_chat_id, dest_title
+            logger.warning("Destino %s rechazó entrega (%s); cayendo a chat origen %s.", dest_chat_id, reason, job.chat_id)
+            dest_chat_id = job.chat_id
+            dest_title = ""
+            await self._send_text_safe(
+                job.chat_id,
+                "⚠️ **No pude enviar al destino configurado en `/canal`** "
+                f"(`{safe_code(reason, 90)}`).\n"
+                "En un grupo ejecuta `/canal aqui`, o indica el ID numérico negativo (`-100...`). "
+                "Entregando el resultado aquí directamente:",
+            )
 
         for idx, part_path in enumerate(files_to_send, start=1):
             if job.cancel_event.is_set():
                 raise JobCancelledError("Entrega cancelada por el usuario.")
 
+            part_num = part_index_override if (part_index_override is not None and len(files_to_send) == 1) else idx
             part_size = part_path.stat().st_size
-            part_caption = caption if len(files_to_send) == 1 else f"{caption}\n📦 Parte `{idx}/{len(files_to_send)}`"
+            part_caption = caption if total_parts_cnt <= 1 else f"{caption}\n📦 **Parte:** `{part_num}/{total_parts_cnt}`"
 
             if part_size <= max_tg_bytes:
                 send_client = (
@@ -333,13 +376,22 @@ class QueueManager:
                     if (part_size > TELEGRAM_MAX_UPLOAD_BYTES and self.user_session.is_connected and self.user_session.client)
                     else self.client
                 )
-                target = "telegram"
-                target_label = "GoFile" if target == "gofile" else "Telegram"
+                target_label = "Telegram"
+                tracker = TransferProgressTracker()
                 await updater.update(
-                    f"📤 **Subiendo a {target_label}...**\n"
-                    f"`{DIVIDER}`\n"
-                    f"├ **Archivo:** `{safe_code(part_path.name, 44)}`\n"
-                    f"└ **Tamaño:** `{human_size(part_size)}`",
+                    format_progress_card(
+                        title=f"📤 **Subiendo a {target_label}...**",
+                        filename=part_path.name,
+                        percent=0.0,
+                        done_bytes=0,
+                        total_bytes=part_size,
+                        speed_text="Iniciando...",
+                        eta_sec=0.0,
+                        resolution=res_txt,
+                        extra_line=f"**Parte:** `{part_num}/{total_parts_cnt}`" if total_parts_cnt > 1 else "",
+                        job_id=job.job_id,
+                        owner_telemetry=self._owner_telemetry(job),
+                    ),
                     reply_markup=build_job_cancel_keyboard(job.job_id),
                     force=True,
                 )
@@ -348,16 +400,27 @@ class QueueManager:
                     if job.cancel_event.is_set():
                         raise JobCancelledError("Subida cancelada.")
                     pct = (current / total * 100.0) if total > 0 else 0.0
+                    spd_bps, eta_s = tracker.update(current, total)
+                    spd_lbl = f"{human_size(spd_bps)}/s" if spd_bps > 0 else "Calculando..."
                     await updater.update(
-                        f"📤 **Subiendo a {target_label}...**\n"
-                        f"`{DIVIDER}`\n"
-                        f"├ `{render_progress_bar(pct)}` `{pct:.1f}%`\n"
-                        f"└ `{human_size(current)} / {human_size(total)}`",
+                        format_progress_card(
+                            title=f"📤 **Subiendo a {target_label}...**",
+                            filename=part_path.name,
+                            percent=pct,
+                            done_bytes=current,
+                            total_bytes=total,
+                            speed_text=spd_lbl,
+                            eta_sec=eta_s,
+                            resolution=res_txt,
+                            extra_line=f"**Parte:** `{part_num}/{total_parts_cnt}`" if total_parts_cnt > 1 else "",
+                            job_id=job.job_id,
+                            owner_telemetry=self._owner_telemetry(job),
+                        ),
                         reply_markup=build_job_cancel_keyboard(job.job_id),
                     )
 
                 use_plain_caption = False
-                for attempt in range(3):
+                for attempt in range(4):
                     cap_to_send = strip_markdown(part_caption)[:1024] if use_plain_caption else part_caption[:1024]
                     extra_kw = {"parse_mode": ParseMode.DISABLED} if use_plain_caption else {}
                     try:
@@ -388,24 +451,37 @@ class QueueManager:
                         await asyncio.sleep(min(float(getattr(fw, "value", 5) or 5) + 1.0, 40.0))
                     except BadRequest as br:
                         err_up = str(br).upper()
+                        if dest_chat_id != job.chat_id and any(
+                            k in err_up
+                            for k in ("USER_IS_BOT", "PEER_ID_INVALID", "CHAT_WRITE_FORBIDDEN", "CHANNEL_PRIVATE", "CHAT_ID_INVALID")
+                        ):
+                            await _fallback_to_origin(str(br))
+                            continue
                         if not use_plain_caption and (
                             "ENTITY" in err_up or "PARSE" in err_up or "TOO_LONG" in err_up
                         ):
                             use_plain_caption = True
                             continue
-                        if attempt == 2:
+                        if attempt >= 3:
                             raise
                         await asyncio.sleep(2.0)
                     except Exception:
-                        if attempt == 2:
+                        if attempt >= 3:
                             raise
                         await asyncio.sleep(2.0)
             else:
                 delivered_via_link = True
                 await updater.update(
-                    f"☁️ **Subiendo archivo >2GB vía `{uploader_pref}`...**\n"
-                    f"`{DIVIDER}`\n"
-                    f"└ `{safe_code(part_path.name, 44)}` (`{human_size(part_size)}`)",
+                    format_progress_card(
+                        title=f"☁️ **Subiendo archivo >2GB vía `{uploader_pref}`...**",
+                        filename=part_path.name,
+                        done_bytes=0,
+                        total_bytes=part_size,
+                        speed_text="Subiendo...",
+                        resolution=res_txt,
+                        job_id=job.job_id,
+                        owner_telemetry=self._owner_telemetry(job),
+                    ),
                     force=True,
                 )
                 if uploader_pref == "direct_http" and self.direct_store.enabled:
@@ -415,17 +491,25 @@ class QueueManager:
                 else:
                     link = await upload_to_gofile(part_path, token=self.config.gofile_token)
 
-                await safe_send_message(
-                    self.client,
-                    dest_chat_id,
+                msg_txt = (
                     f"🔗 **Enlace de Descarga ({safe_code(uploader_pref, 24)})**\n"
                     f"`{DIVIDER}`\n"
                     f"{part_caption}\n\n"
-                    f"🌐 **URL:** {link}",
-                    disable_web_page_preview=True,
+                    f"🌐 **URL:** {link}"
                 )
+                try:
+                    await safe_send_message(self.client, dest_chat_id, msg_txt, disable_web_page_preview=True)
+                except BadRequest as br:
+                    if dest_chat_id != job.chat_id and any(
+                        k in str(br).upper()
+                        for k in ("USER_IS_BOT", "PEER_ID_INVALID", "CHAT_WRITE_FORBIDDEN", "CHANNEL_PRIVATE", "CHAT_ID_INVALID")
+                    ):
+                        await _fallback_to_origin(str(br))
+                        await safe_send_message(self.client, dest_chat_id, msg_txt, disable_web_page_preview=True)
+                    else:
+                        raise
 
-        if dest_chat_id != job.chat_id:
+        if notify_dest_summary and dest_chat_id != job.chat_id:
             await self._send_text_safe(
                 job.chat_id,
                 f"✅ **Entregado en canal destino:** `{safe_code(dest_title, 48)}` (`{safe_code(job.filename, 40)}`)",
@@ -463,11 +547,21 @@ class QueueManager:
                 job.stage = "Preparando archivo local"
             elif job.source_message is not None:
                 job.stage = "Descargando de Telegram"
+                dl_tracker = TransferProgressTracker()
+                res_lbl = self._job_res_label(job)
                 await updater.update(
-                    f"📥 **Descargando archivo desde Telegram...**\n"
-                    f"`{DIVIDER}`\n"
-                    f"├ **Archivo:** `{safe_code(job.filename, 44)}`\n"
-                    f"└ **Trabajo:** `{job.job_id}`",
+                    format_progress_card(
+                        title="📥 **Descargando de Telegram...**",
+                        filename=job.filename,
+                        percent=0.0,
+                        done_bytes=0,
+                        total_bytes=job.expected_size,
+                        speed_text="Conectando...",
+                        eta_sec=0.0,
+                        resolution=res_lbl,
+                        job_id=job.job_id,
+                        owner_telemetry=self._owner_telemetry(job),
+                    ),
                     reply_markup=build_job_cancel_keyboard(job.job_id),
                     force=True,
                 )
@@ -475,11 +569,21 @@ class QueueManager:
 
                 async def _dl_cb(done: int, total: int) -> None:
                     pct = (done / total * 100.0) if total > 0 else 0.0
+                    spd_bps, eta_s = dl_tracker.update(done, total)
+                    spd_txt = f"{human_size(spd_bps)}/s" if spd_bps > 0 else "Calculando..."
                     await updater.update(
-                        f"📥 **Descargando de Telegram...**\n"
-                        f"`{DIVIDER}`\n"
-                        f"├ `{render_progress_bar(pct)}` `{pct:.1f}%`\n"
-                        f"└ `{human_size(done)} / {human_size(total)}`",
+                        format_progress_card(
+                            title="📥 **Descargando de Telegram...**",
+                            filename=job.filename,
+                            percent=pct,
+                            done_bytes=done,
+                            total_bytes=total,
+                            speed_text=spd_txt,
+                            eta_sec=eta_s,
+                            resolution=res_lbl,
+                            job_id=job.job_id,
+                            owner_telemetry=self._owner_telemetry(job),
+                        ),
                         reply_markup=build_job_cancel_keyboard(job.job_id),
                     )
 
@@ -490,23 +594,34 @@ class QueueManager:
                     on_progress=_dl_cb,
                 )
             elif job.source_url:
+                res_lbl = self._job_res_label(job)
                 if job.try_dvr:
                     job.stage = "Grabando Directo (DVR)"
                     await updater.update(
-                        f"🔴 **Grabando Transmisión en Vivo (DVR)...**\n"
-                        f"`{DIVIDER}`\n"
-                        f"├ **Archivo:** `{safe_code(job.filename, 44)}`\n"
-                        f"└ **Trabajo:** `{job.job_id}`",
+                        format_progress_card(
+                            title="🔴 **Grabando Transmisión en Vivo (DVR)...**",
+                            filename=job.filename,
+                            speed_text="En vivo...",
+                            resolution=res_lbl,
+                            job_id=job.job_id,
+                            owner_telemetry=self._owner_telemetry(job),
+                        ),
                         reply_markup=build_live_recording_keyboard(job.job_id),
                         force=True,
                     )
 
                     async def _dvr_prog(done: int, _tot: int, spd: float) -> None:
+                        spd_txt = f"{human_size(spd)}/s" if spd > 0 else "En vivo..."
                         await updater.update(
-                            f"🔴 **Grabando Directo (DVR)...**\n"
-                            f"`{DIVIDER}`\n"
-                            f"├ **Capturado:** `{human_size(done)}`\n"
-                            f"└ **Tasa:** `{human_size(spd)}/s` · Trabajo `{job.job_id}`",
+                            format_progress_card(
+                                title="🔴 **Grabando Directo (DVR)...**",
+                                filename=job.filename,
+                                done_bytes=done,
+                                speed_text=spd_txt,
+                                resolution=res_lbl,
+                                job_id=job.job_id,
+                                owner_telemetry=self._owner_telemetry(job),
+                            ),
                             reply_markup=build_live_recording_keyboard(job.job_id),
                         )
 
@@ -521,22 +636,38 @@ class QueueManager:
                     )
                 elif is_magnet_link(job.source_url) or job.source_url.lower().endswith(".torrent"):
                     job.stage = "Descargando Torrent/Magnet"
+                    tor_tracker = TransferProgressTracker()
                     await updater.update(
-                        f"🧲 **Conectando a red BitTorrent...**\n"
-                        f"`{DIVIDER}`\n"
-                        f"└ **Trabajo:** `{job.job_id}`",
+                        format_progress_card(
+                            title="🧲 **Conectando a red BitTorrent...**",
+                            filename=job.filename,
+                            speed_text="Buscando peers...",
+                            resolution=res_lbl,
+                            job_id=job.job_id,
+                            owner_telemetry=self._owner_telemetry(job),
+                        ),
                         reply_markup=build_job_cancel_keyboard(job.job_id),
                         force=True,
                     )
 
                     async def _tor_prog(done: int, total: int, rate: float, peers: int, seeds: int) -> None:
                         pct = (done / total * 100.0) if total > 0 else 0.0
+                        spd_bps, eta_s = tor_tracker.update(done, total, reported_speed=rate)
+                        spd_txt = f"{human_size(spd_bps)}/s" if spd_bps > 0 else "Calculando..."
                         await updater.update(
-                            f"🧲 **Descargando Torrent...**\n"
-                            f"`{DIVIDER}`\n"
-                            f"├ `{render_progress_bar(pct)}` `{pct:.1f}%`\n"
-                            f"├ `{human_size(done)} / {human_size(total)}` · `{human_size(rate)}/s`\n"
-                            f"└ **Seeds:** `{seeds}` · **Peers:** `{peers}`",
+                            format_progress_card(
+                                title="🧲 **Descargando Torrent...**",
+                                filename=job.filename,
+                                percent=pct,
+                                done_bytes=done,
+                                total_bytes=total,
+                                speed_text=spd_txt,
+                                eta_sec=eta_s,
+                                resolution=res_lbl,
+                                extra_line=f"**Seeds:** `{seeds}` · **Peers:** `{peers}`",
+                                job_id=job.job_id,
+                                owner_telemetry=self._owner_telemetry(job),
+                            ),
                             reply_markup=build_job_cancel_keyboard(job.job_id),
                         )
 
@@ -551,24 +682,41 @@ class QueueManager:
                     job.filename = input_path.name
                 else:
                     job.stage = "Descargando desde URL"
+                    url_tracker = TransferProgressTracker()
                     await updater.update(
-                        f"🌐 **Descargando desde URL...**\n"
-                        f"`{DIVIDER}`\n"
-                        f"├ **Archivo:** `{safe_code(job.filename, 44)}`\n"
-                        f"└ **Trabajo:** `{job.job_id}`",
+                        format_progress_card(
+                            title="🌐 **Descargando desde URL...**",
+                            filename=job.filename,
+                            percent=0.0,
+                            done_bytes=0,
+                            total_bytes=job.expected_size,
+                            speed_text="Iniciando...",
+                            eta_sec=0.0,
+                            resolution=res_lbl,
+                            job_id=job.job_id,
+                            owner_telemetry=self._owner_telemetry(job),
+                        ),
                         reply_markup=build_job_cancel_keyboard(job.job_id),
                         force=True,
                     )
 
                     async def _url_prog(done: int, total: int, spd: float) -> None:
                         pct = (done / total * 100.0) if total > 0 else 0.0
-                        spd_txt = f" · `{human_size(spd)}/s`" if spd > 0 else ""
-                        tot_txt = f" / {human_size(total)}" if total > 0 else ""
+                        spd_bps, eta_s = url_tracker.update(done, total, reported_speed=spd)
+                        spd_txt = f"{human_size(spd_bps)}/s" if spd_bps > 0 else "Calculando..."
                         await updater.update(
-                            f"🌐 **Descargando URL...**\n"
-                            f"`{DIVIDER}`\n"
-                            f"├ `{render_progress_bar(pct)}` `{pct:.1f}%`{spd_txt}\n"
-                            f"└ `{human_size(done)}{tot_txt}`",
+                            format_progress_card(
+                                title="🌐 **Descargando URL...**",
+                                filename=job.filename,
+                                percent=pct,
+                                done_bytes=done,
+                                total_bytes=total,
+                                speed_text=spd_txt,
+                                eta_sec=eta_s,
+                                resolution=res_lbl,
+                                job_id=job.job_id,
+                                owner_telemetry=self._owner_telemetry(job),
+                            ),
                             reply_markup=build_job_cancel_keyboard(job.job_id),
                         )
 
@@ -582,6 +730,7 @@ class QueueManager:
                         headers=job.download_headers,
                         cookies=job.download_cookies,
                         on_progress=_url_prog,
+                        audio_lang=job.download_audio_lang or None,
                     )
                     if job.preserve_filename and job.filename:
                         real_ext = input_path.suffix.lower()
@@ -607,8 +756,19 @@ class QueueManager:
             if info.file_size <= 0:
                 info.file_size = in_size
 
+            res_lbl = self._job_res_label(job, info)
+            max_tg = (
+                TELEGRAM_PREMIUM_MAX_UPLOAD_BYTES
+                if (self.user_session.is_connected and self.user_session.is_premium)
+                else TELEGRAM_MAX_UPLOAD_BYTES
+            )
+            uploader_pref = await self.db.get_setting("large_file_uploader", self.config.large_file_uploader)
+
             # 3) PROCESAMIENTO SEGÚN ACTION_KIND
             stem = Path(job.filename).stem or input_path.stem or "video"
+            incremental_done = False
+            out_size = 0
+
             if job.action_kind in {"leech", "record_live_raw"}:
                 output_path = input_path
                 action_label = "Leech (Sin recodificar)"
@@ -617,7 +777,15 @@ class QueueManager:
                 ext = ".mkv" if job.action_kind == "remux_mkv" else ".mp4"
                 output_path = job_dir / f"{stem}_remux{ext}"
                 await updater.update(
-                    f"⚡ **Remux instantáneo (`-c copy`)...**\n`{DIVIDER}`\n└ `{safe_code(output_path.name, 44)}`",
+                    format_progress_card(
+                        title="⚡ **Remux instantáneo (`-c copy`)...**",
+                        filename=output_path.name,
+                        total_bytes=in_size,
+                        speed_text="Copia directa",
+                        resolution=res_lbl,
+                        job_id=job.job_id,
+                        owner_telemetry=self._owner_telemetry(job),
+                    ),
                     force=True,
                 )
                 output_path = await remux_container(input_path, output_path)
@@ -631,104 +799,256 @@ class QueueManager:
                 output_path = await extract_audio_track(input_path, output_path, codec=codec)
                 action_label = f"Audio {codec.upper()}"
             else:
-                job.stage = "Comprimiendo con FFmpeg"
-                threads = self.threads_per_job()
-                ext = f".{job.options.container}"
-                output_path = job_dir / f"{stem}_compressed{ext}"
-                await updater.update(
-                    f"⚙️ **Iniciando compresión ({job.options.summary_tag()})...**\n"
-                    f"`{DIVIDER}`\n"
-                    f"├ **Original:** `{human_size(in_size)}` · **Hilos:** `{threads}`\n"
-                    f"└ **Trabajo:** `{job.job_id}`",
-                    reply_markup=build_job_cancel_keyboard(job.job_id),
-                    force=True,
+                # Comprobar si el disco libre requiere modo incremental por partes verificadas
+                usable_free = self._free_disk_bytes()
+                needs_incremental = (
+                    job.action_kind == "compress"
+                    and job.options.sample_sec == 0
+                    and job.options.target_mb == 0
+                    and info.duration > 30.0
+                    and usable_free < (int(in_size * 0.90) + 512 * 1024 * 1024)
                 )
 
-                async def _ff_prog(pct: float, speed_x: float, eta_sec: float, _frame: int) -> None:
-                    eta_txt = human_duration(eta_sec) if eta_sec > 0 else "Calculando..."
-                    spd_txt = f"{speed_x:.2f}x" if speed_x > 0 else "..."
-                    await updater.update(
-                        f"🎬 **Comprimiendo Video (`{job.options.summary_tag()}`)**\n"
-                        f"`{DIVIDER}`\n"
-                        f"├ `{render_progress_bar(pct)}` `{pct:.1f}%`\n"
-                        f"├ **Velocidad:** `{spd_txt}` · **ETA:** `{eta_txt}`\n"
-                        f"└ **Trabajo:** `{job.job_id}`",
-                        reply_markup=build_job_cancel_keyboard(job.job_id),
-                    )
+                threads = self.threads_per_job()
+                ext = f".{job.options.container}"
 
                 def _on_pid(pid: int | None) -> None:
                     job.ffmpeg_pid = pid
 
-                try:
-                    output_path = await compress_video(
-                        input_path=input_path,
-                        output_path=output_path,
-                        info=info,
-                        opts=job.options,
-                        threads=threads,
-                        cancel_event=job.cancel_event,
-                        on_progress=_ff_prog,
-                        on_pid=_on_pid,
-                    )
-                    action_label = f"Comprimido ({job.options.summary_tag()})"
-                except CompressionBloatedError as bloat:
+                if needs_incremental:
+                    incremental_done = True
+                    job.stage = "Compresión incremental verificada"
+                    est_total_out = max(128 * 1024 * 1024, int(in_size * 0.55))
+                    # Mantener cada segmento por debajo del espacio libre seguro y del tope Telegram
+                    safe_disk_cap = max(150 * 1024 * 1024, int(usable_free * 0.65))
+                    part_budget = min(int(max_tg * 0.85), safe_disk_cap)
+                    num_chunks = max(2, min(max(2, int(info.duration // 20)), math.ceil(est_total_out / max(1, part_budget))))
+                    chunk_dur = info.duration / num_chunks
+
+                    custom_thumb_id = await self.db.get_custom_thumb(job.user_id)
+                    if custom_thumb_id:
+                        with contextlib.suppress(Exception):
+                            dl_thumb = await self.client.download_media(
+                                custom_thumb_id, file_name=str(job_dir / "custom_thumb.jpg")
+                            )
+                            if dl_thumb:
+                                thumb_path = Path(dl_thumb)
+                    if thumb_path is None:
+                        thumb_path = await generate_thumbnail_frame(
+                            input_path, job_dir / "auto_thumb.jpg", info.duration
+                        )
+
+                    action_label = f"Comprimido Incremental Verificado ({job.options.summary_tag()})"
+                    seg_out_total = 0
+
+                    for part_idx in range(1, num_chunks + 1):
+                        if job.cancel_event.is_set():
+                            raise JobCancelledError("Compresión incremental cancelada.")
+
+                        seg_start = (part_idx - 1) * chunk_dur
+                        seg_len = (info.duration - seg_start) if part_idx == num_chunks else chunk_dur
+                        seg_path = job_dir / f"{stem}_part{part_idx:03d}{ext}"
+
+                        async def _seg_ff_prog(pct: float, speed_x: float, eta_sec: float, _frame: int) -> None:
+                            overall_pct = ((part_idx - 1) + (pct / 100.0)) / num_chunks * 100.0
+                            spd_txt = f"{speed_x:.2f}x" if speed_x > 0 else "Codificando..."
+                            await updater.update(
+                                format_progress_card(
+                                    title=f"🎬 **Comprimiendo Parte {part_idx}/{num_chunks} ({job.options.summary_tag()})**",
+                                    filename=job.filename,
+                                    percent=overall_pct,
+                                    speed_text=spd_txt,
+                                    eta_sec=eta_sec,
+                                    resolution=res_lbl,
+                                    extra_line=f"**Tramo:** `{human_duration(seg_start)} → {human_duration(seg_start + seg_len)}`",
+                                    job_id=job.job_id,
+                                    owner_telemetry=self._owner_telemetry(job),
+                                ),
+                                reply_markup=build_job_cancel_keyboard(job.job_id),
+                            )
+
+                        await updater.update(
+                            format_progress_card(
+                                title=f"⚙️ **Comprimiendo Parte {part_idx}/{num_chunks}...**",
+                                filename=job.filename,
+                                percent=(part_idx - 1) / num_chunks * 100.0,
+                                speed_text="Iniciando FFmpeg...",
+                                resolution=res_lbl,
+                                extra_line="**Modo:** `Ahorro de disco + verificación por parte`",
+                                job_id=job.job_id,
+                                owner_telemetry=self._owner_telemetry(job),
+                            ),
+                            reply_markup=build_job_cancel_keyboard(job.job_id),
+                            force=True,
+                        )
+
+                        verified = False
+                        verify_err = ""
+                        for _v_try in range(2):
+                            seg_path.unlink(missing_ok=True)
+                            await compress_video(
+                                input_path=input_path,
+                                output_path=seg_path,
+                                info=info,
+                                opts=job.options,
+                                threads=threads,
+                                cancel_event=job.cancel_event,
+                                on_progress=_seg_ff_prog,
+                                on_pid=_on_pid,
+                                segment_start=seg_start,
+                                segment_duration=seg_len,
+                            )
+                            verified, verify_err = await verify_video_segment(seg_path)
+                            if verified:
+                                break
+                            logger.warning(
+                                "Segmento %d/%d de %s falló verificación (%s), reintentando...",
+                                part_idx, num_chunks, job.job_id, verify_err,
+                            )
+
+                        if not verified:
+                            seg_path.unlink(missing_ok=True)
+                            raise RuntimeError(f"Segmento {part_idx}/{num_chunks} corrupto: {verify_err}")
+
+                        seg_size = seg_path.stat().st_size
+                        seg_out_total += seg_size
+
+                        seg_cap = (
+                            f"✅ **{safe_code(job.filename, 56)}**\n"
+                            f"• **Acción:** `{safe_code(action_label, 72)}`\n"
+                            f"• **Tamaño parte:** `{human_size(seg_size)}` · **Integridad:** `Verificada ✓`"
+                        )
+                        seg_files = [seg_path]
+                        if seg_size > max_tg and uploader_pref == "split":
+                            seg_files = await split_video_parts(
+                                seg_path, job_dir / f"subparts_{part_idx}", seg_len, max_part_bytes=max_tg - 10 * 1024 * 1024
+                            )
+
+                        via_link = await self._deliver_raw_stream_parts(
+                            job=job,
+                            files_to_send=seg_files,
+                            caption=seg_cap,
+                            thumb_path=thumb_path,
+                            duration_sec=int(seg_len),
+                            width=int(info.width),
+                            height=int(info.height),
+                            updater=updater,
+                            part_index_override=part_idx,
+                            total_parts_override=num_chunks,
+                            notify_dest_summary=(part_idx == num_chunks),
+                        )
+                        delivered_via_link = delivered_via_link or via_link
+                        for sp in seg_files:
+                            if sp != input_path:
+                                sp.unlink(missing_ok=True)
+                        seg_path.unlink(missing_ok=True)
+
+                    out_size = seg_out_total
                     output_path = input_path
-                    action_label = (
-                        f"Original conservado (Anti-Engorde: comprimido pesaba {human_size(bloat.output_bytes)})"
+                else:
+                    job.stage = "Comprimiendo con FFmpeg"
+                    output_path = job_dir / f"{stem}_compressed{ext}"
+                    await updater.update(
+                        format_progress_card(
+                            title=f"⚙️ **Iniciando compresión ({job.options.summary_tag()})**",
+                            filename=job.filename,
+                            percent=0.0,
+                            total_bytes=in_size,
+                            speed_text="Preparando...",
+                            resolution=res_lbl,
+                            extra_line=f"**Hilos:** `{threads}`",
+                            job_id=job.job_id,
+                            owner_telemetry=self._owner_telemetry(job),
+                        ),
+                        reply_markup=build_job_cancel_keyboard(job.job_id),
+                        force=True,
                     )
 
-            assert output_path is not None and output_path.is_file()
-            out_size = output_path.stat().st_size
+                    async def _ff_prog(pct: float, speed_x: float, eta_sec: float, _frame: int) -> None:
+                        spd_txt = f"{speed_x:.2f}x" if speed_x > 0 else "Calculando..."
+                        await updater.update(
+                            format_progress_card(
+                                title=f"🎬 **Comprimiendo Video (`{job.options.summary_tag()}`)**",
+                                filename=job.filename,
+                                percent=pct,
+                                total_bytes=in_size,
+                                speed_text=spd_txt,
+                                eta_sec=eta_sec,
+                                resolution=res_lbl,
+                                job_id=job.job_id,
+                                owner_telemetry=self._owner_telemetry(job),
+                            ),
+                            reply_markup=build_job_cancel_keyboard(job.job_id),
+                        )
 
-            # 4) MINIATURA PERSONALIZADA O EXTRAÍDA
-            custom_thumb_id = await self.db.get_custom_thumb(job.user_id)
-            if custom_thumb_id:
-                with contextlib.suppress(Exception):
-                    dl_thumb = await self.client.download_media(
-                        custom_thumb_id, file_name=str(job_dir / "custom_thumb.jpg")
+                    try:
+                        output_path = await compress_video(
+                            input_path=input_path,
+                            output_path=output_path,
+                            info=info,
+                            opts=job.options,
+                            threads=threads,
+                            cancel_event=job.cancel_event,
+                            on_progress=_ff_prog,
+                            on_pid=_on_pid,
+                        )
+                        action_label = f"Comprimido ({job.options.summary_tag()})"
+                    except CompressionBloatedError as bloat:
+                        output_path = input_path
+                        action_label = (
+                            f"Original conservado (Anti-Engorde: comprimido pesaba {human_size(bloat.output_bytes)})"
+                        )
+
+            if not incremental_done:
+                assert output_path is not None and output_path.is_file()
+                out_size = output_path.stat().st_size
+
+                # 4) MINIATURA PERSONALIZADA O EXTRAÍDA
+                custom_thumb_id = await self.db.get_custom_thumb(job.user_id)
+                if custom_thumb_id:
+                    with contextlib.suppress(Exception):
+                        dl_thumb = await self.client.download_media(
+                            custom_thumb_id, file_name=str(job_dir / "custom_thumb.jpg")
+                        )
+                        if dl_thumb:
+                            thumb_path = Path(dl_thumb)
+                if thumb_path is None and output_path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}:
+                    thumb_path = await generate_thumbnail_frame(
+                        output_path, job_dir / "auto_thumb.jpg", info.duration
                     )
-                    if dl_thumb:
-                        thumb_path = Path(dl_thumb)
-            if thumb_path is None and output_path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}:
-                thumb_path = await generate_thumbnail_frame(
-                    output_path, job_dir / "auto_thumb.jpg", info.duration
+
+                # 5) DIVISIÓN SI EXCEDE LÍMITE Y NO SE USA SUBIDA EXTERNA
+                files_to_send = [output_path]
+                if out_size > max_tg and uploader_pref == "split":
+                    files_to_send = await split_video_parts(
+                        output_path, job_dir / "parts", info.duration, max_part_bytes=max_tg - 10 * 1024 * 1024
+                    )
+
+                # 6) ENTREGA FINAL
+                elapsed = time.monotonic() - t_start
+                saved_pct = ((in_size - out_size) / in_size * 100.0) if in_size > 0 and out_size <= in_size else 0.0
+                caption = (
+                    f"✅ **{safe_code(job.filename, 64)}**\n"
+                    f"• **Acción:** `{safe_code(action_label, 80)}`\n"
+                    f"• **Resolución:** `{safe_code(res_lbl, 28)}`\n"
+                    f"• **Peso:** `{human_size(in_size)}` → `{human_size(out_size)}` "
+                    f"(`-{saved_pct:.1f}%`)\n"
+                    f"• **Tiempo total:** `{human_duration(elapsed)}`"
                 )
 
-            # 5) DIVISIÓN SI EXCEDE LÍMITE Y NO SE USA SUBIDA EXTERNA
-            max_tg = (
-                TELEGRAM_PREMIUM_MAX_UPLOAD_BYTES
-                if (self.user_session.is_connected and self.user_session.is_premium)
-                else TELEGRAM_MAX_UPLOAD_BYTES
-            )
-            files_to_send = [output_path]
-            uploader_pref = await self.db.get_setting("large_file_uploader", self.config.large_file_uploader)
-            if out_size > max_tg and uploader_pref == "split":
-                files_to_send = await split_video_parts(
-                    output_path, job_dir / "parts", info.duration, max_part_bytes=max_tg - 10 * 1024 * 1024
+                job.stage = "Entregando resultado"
+                delivered_via_link = await self._deliver_raw_stream_parts(
+                    job=job,
+                    files_to_send=files_to_send,
+                    caption=caption,
+                    thumb_path=thumb_path,
+                    duration_sec=int(info.duration),
+                    width=int(info.width),
+                    height=int(info.height),
+                    updater=updater,
                 )
-
-            # 6) ENTREGA FINAL
-            elapsed = time.monotonic() - t_start
-            saved_pct = ((in_size - out_size) / in_size * 100.0) if in_size > 0 and out_size <= in_size else 0.0
-            caption = (
-                f"✅ **{safe_code(job.filename, 64)}**\n"
-                f"• **Acción:** `{safe_code(action_label, 80)}`\n"
-                f"• **Peso:** `{human_size(in_size)}` → `{human_size(out_size)}` "
-                f"(`-{saved_pct:.1f}%`)\n"
-                f"• **Tiempo total:** `{human_duration(elapsed)}`"
-            )
-
-            job.stage = "Entregando resultado"
-            delivered_via_link = await self._deliver_raw_stream_parts(
-                job=job,
-                files_to_send=files_to_send,
-                caption=caption,
-                thumb_path=thumb_path,
-                duration_sec=int(info.duration),
-                width=int(info.width),
-                height=int(info.height),
-                updater=updater,
-            )
+            else:
+                elapsed = time.monotonic() - t_start
 
             # 7) MÉTRICAS, HISTORIAL Y AUTO-LOG
             metrics = await monitor.stop()
