@@ -12,6 +12,7 @@ from hydrogram.errors import BadRequest, FloodWait, MessageNotModified
 from hydrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 if TYPE_CHECKING:
+    from core.animeyt import AnimeYTSearchResult
     from core.archive_tools import WorkspaceEntry
     from core.compucalitv import CompucaliSearchResult
     from core.database import WatchedChannelRecord
@@ -257,6 +258,7 @@ def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineK
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton("🔎 Buscar en CompucaliTV", callback_data="menu:buscar"),
+            InlineKeyboardButton("🌸 Buscar en AnimeYT", callback_data="menu:animet"),
         ],
         [
             InlineKeyboardButton("📊 Mis Estadísticas", callback_data="menu:stats"),
@@ -763,3 +765,42 @@ def build_compucali_search_keyboard(
 
     rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"ccv:cancel:{search_id}")])
     return InlineKeyboardMarkup(rows)
+
+
+def build_animeyt_search_keyboard(
+    search_id: str,
+    results: list[AnimeYTSearchResult],
+    page: int = 0,
+    per_page: int = 6,
+) -> InlineKeyboardMarkup:
+    """Construye teclado interactivo para resultados de búsqueda en AnimeYT."""
+    total = len(results)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = results[start : start + per_page]
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in slice_items:
+        lbl = f"🌸 {item.title}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"ayt:pick:{search_id}:{item.post_id}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"ayt:pg:{search_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"ayt:noop:{search_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"ayt:pg:{search_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"ayt:cancel:{search_id}")])
+    return InlineKeyboardMarkup(rows)
+

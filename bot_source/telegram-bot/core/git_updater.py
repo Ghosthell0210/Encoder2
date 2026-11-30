@@ -175,10 +175,7 @@ async def _sync_requirements(repo_root: Path) -> bool:
 
 
 async def pull_from_github(repo_root: Path, app_dir: Path | None = None) -> tuple[bool, str, bool]:
-    """Sincroniza el código con GitHub y actualiza app_dir. Devuelve (exito, mensaje_limpio, hubo_cambios)."""
-    if not shutil.which("git"):
-        return False, "git no está instalado en este contenedor.", False
-
+    """Sincroniza el código con GitHub o ZIP de release y actualiza app_dir. Devuelve (exito, mensaje_limpio, hubo_cambios)."""
     target_app = (app_dir or repo_root).resolve()
     repo_url = (
         os.getenv("GIT_ADDRESS", "").strip()
@@ -189,65 +186,104 @@ async def pull_from_github(repo_root: Path, app_dir: Path | None = None) -> tupl
     username = os.getenv("USERNAME", "").strip()
     token = os.getenv("ACCESS_TOKEN", "").strip()
 
-    # Buscar .git existente en repo_root, target_app o sus padres cercanos
+    git_bin = shutil.which("git")
     resolved_repo = repo_root.resolve()
-    for cand in (target_app, resolved_repo, target_app.parent, resolved_repo.parent, target_app.parent.parent):
-        if (cand / ".git").exists():
-            resolved_repo = cand
-            break
 
-    git_dir = resolved_repo / ".git"
-    if not git_dir.exists():
-        if not repo_url:
-            return (
-                False,
-                "No existe carpeta .git ni variable GIT_ADDRESS en Startup.",
-                False,
-            )
-        remote_url = _build_remote_url(repo_url, username, token)
-        code, _, err = await _run_git(resolved_repo, "init")
-        if code != 0:
-            return False, f"No se pudo inicializar git: {err[:160]}", False
-        await _run_git(resolved_repo, "remote", "remove", "origin")
-        code, _, err = await _run_git(resolved_repo, "remote", "add", "origin", remote_url)
-        if code != 0:
-            return False, f"No se pudo configurar origin: {err[:160]}", False
-    elif repo_url and token:
-        remote_url = _build_remote_url(repo_url, username, token)
-        await _run_git(resolved_repo, "remote", "set-url", "origin", remote_url)
+    if git_bin:
+        for cand in (target_app, resolved_repo, target_app.parent, resolved_repo.parent, target_app.parent.parent):
+            if (cand / ".git").exists():
+                resolved_repo = cand
+                break
 
-    _, before_sha, _ = await _run_git(resolved_repo, "rev-parse", "HEAD")
+        git_dir = resolved_repo / ".git"
+        if not git_dir.exists() and repo_url:
+            remote_url = _build_remote_url(repo_url, username, token)
+            await _run_git(resolved_repo, "init")
+            await _run_git(resolved_repo, "remote", "remove", "origin")
+            await _run_git(resolved_repo, "remote", "add", "origin", remote_url)
+        elif repo_url and token and git_dir.exists():
+            remote_url = _build_remote_url(repo_url, username, token)
+            await _run_git(resolved_repo, "remote", "set-url", "origin", remote_url)
 
-    code, _, err = await _run_git(resolved_repo, "fetch", "--depth", "1", "origin", branch)
-    if code != 0 and branch == "main":
-        code_m, _, _ = await _run_git(resolved_repo, "fetch", "--depth", "1", "origin", "master")
-        if code_m == 0:
-            code = 0
-            branch = "master"
-    if code != 0:
-        safe_err = err.replace(token, "***") if token else err
-        return False, f"Error descargando rama '{branch}' desde GitHub: {safe_err[:200]}", False
+        _, before_sha, _ = await _run_git(resolved_repo, "rev-parse", "HEAD")
 
-    code, _, err = await _run_git(resolved_repo, "checkout", "-B", branch, "FETCH_HEAD")
-    if code != 0:
-        code, _, err = await _run_git(resolved_repo, "reset", "--hard", "FETCH_HEAD")
-        if code != 0:
-            return False, f"Error aplicando actualización: {err[:200]}", False
+        branches_to_try = [branch, "main", "master"]
+        fetched_ok = False
+        used_branch = branch
+        for b in branches_to_try:
+            code, _, _ = await _run_git(resolved_repo, "fetch", "--depth", "1", "origin", b)
+            if code == 0:
+                fetched_ok = True
+                used_branch = b
+                break
 
-    _, after_sha, _ = await _run_git(resolved_repo, "rev-parse", "HEAD")
-    _, commit_msg, _ = await _run_git(resolved_repo, "log", "-1", "--pretty=%h %s")
+        if fetched_ok:
+            code, _, err = await _run_git(resolved_repo, "checkout", "-B", used_branch, "FETCH_HEAD")
+            if code != 0:
+                await _run_git(resolved_repo, "reset", "--hard", "FETCH_HEAD")
 
-    # Si el repositorio en GitHub tiene el bot en un subdirectorio (ej. bot_source/telegram-bot), copiarlo a target_app
-    src_root = _find_bot_source_root(resolved_repo, target_app)
-    copied_count = _sync_source_tree_to_app_dir(src_root, target_app)
-    _clear_pycache(target_app)
+            _, after_sha, _ = await _run_git(resolved_repo, "rev-parse", "HEAD")
+            _, commit_msg, _ = await _run_git(resolved_repo, "log", "-1", "--pretty=%h %s")
 
-    changed = bool((after_sha and after_sha != before_sha) or copied_count > 0)
-    if changed:
-        await _sync_requirements(target_app)
-        extra = f" ({copied_count} archivos sincronizados)" if copied_count > 0 else ""
-        return True, f"Actualizado a `{commit_msg}`{extra}.", True
-    return True, f"Ya estabas en la última versión (`{commit_msg}`).", False
+            src_root = _find_bot_source_root(resolved_repo, target_app)
+            copied_count = _sync_source_tree_to_app_dir(src_root, target_app)
+            _clear_pycache(target_app)
+
+            changed = bool((after_sha and after_sha != before_sha) or copied_count > 0)
+            if changed:
+                await _sync_requirements(target_app)
+                extra = f" ({copied_count} archivos sincronizados)" if copied_count > 0 else ""
+                return True, f"Actualizado a `{commit_msg}`{extra}.", True
+            return True, f"Ya estabas en la última versión (`{commit_msg}`).", False
+
+    # Fallback: Descargar ZIP oficial de GitHub (simulando actualización manual por ZIP) si git no está disponible o falló
+    if repo_url and "github.com" in repo_url.lower():
+        clean_repo = repo_url.rstrip("/").removesuffix(".git")
+        zip_url = f"{clean_repo}/archive/refs/heads/{branch}.zip"
+        tmp_dir = target_app / "temp_git_zip"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        zip_path = tmp_dir / "source.zip"
+        try:
+            import aiohttp
+            hdrs = {"User-Agent": "Mozilla/5.0"}
+            if token:
+                hdrs["Authorization"] = f"token {token}"
+            async with aiohttp.ClientSession() as sess:
+                async with sess.get(zip_url, headers=hdrs) as resp:
+                    if resp.status == 404 and branch == "main":
+                        zip_url = f"{clean_repo}/archive/refs/heads/master.zip"
+                        async with sess.get(zip_url, headers=hdrs) as resp2:
+                            if resp2.status < 400:
+                                zip_path.write_bytes(await resp2.read())
+                            else:
+                                return False, f"No se pudo descargar el ZIP de GitHub (HTTP {resp2.status}).", False
+                    elif resp.status < 400:
+                        zip_path.write_bytes(await resp.read())
+                    else:
+                        return False, f"No se pudo descargar el ZIP de GitHub (HTTP {resp.status}).", False
+
+            import zipfile
+            ext_dir = tmp_dir / "extracted"
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(ext_dir)
+
+            sub_roots = list(ext_dir.iterdir())
+            extracted_root = sub_roots[0] if len(sub_roots) == 1 and sub_roots[0].is_dir() else ext_dir
+            src_root = _find_bot_source_root(extracted_root, target_app)
+            copied_count = _sync_source_tree_to_app_dir(src_root, target_app)
+            _clear_pycache(target_app)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+            if copied_count > 0:
+                await _sync_requirements(target_app)
+                return True, f"Actualizado correctamente vía ZIP de GitHub ({copied_count} archivos sincronizados).", True
+            return True, "Ya estabas en la última versión.", False
+        except Exception as exc:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return False, f"Error actualizando vía ZIP de GitHub: {str(exc)[:160]}", False
+
+    return False, "No se pudo actualizar (git no disponible y GIT_ADDRESS no es un repositorio GitHub válido).", False
 
 
 def restart_process() -> None:

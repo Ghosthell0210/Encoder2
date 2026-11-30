@@ -24,7 +24,8 @@ from core.archive_tools import (
     list_workspace_dir,
     resolve_workspace_path,
 )
-from core.compucalitv import CompucaliSearchResult, search_compucalitv
+from core.compucalitv import CompucaliSearchResult, search_compucalitv, is_compucalitv_url
+from core.animeyt import AnimeYTSearchResult, search_animeyt, is_animeyt_url
 from core.database import Database, make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.media_probe import format_mediainfo_report, probe_media
@@ -37,6 +38,7 @@ from core.ui_helpers import (
     DIVIDER,
     SERIES_RESOLUTION_CYCLE,
     build_channels_keyboard,
+    build_animeyt_search_keyboard,
     build_compucali_search_keyboard,
     build_compress_options_keyboard,
     build_ls_keyboard,
@@ -80,6 +82,8 @@ def register_user_handlers(
     pending_series: dict[str, dict[str, Any]] = {}
     pending_searches: dict[str, dict[str, Any]] = {}
     awaiting_search_users: set[int] = set()
+    pending_anime_searches: dict[str, dict[str, Any]] = {}
+    awaiting_anime_search_users: set[int] = set()
     pending_ls_state: dict[int, tuple[str, list[WorkspaceEntry]]] = {}
 
     async def _authorized(msg_or_cb: Message | CallbackQuery) -> bool:
@@ -728,7 +732,7 @@ def register_user_handlers(
         opts: CompressionOptions,
         wait_msg: Message | None = None,
     ) -> None:
-        likely_series = is_likely_series_url(url) and not is_torrent_url(url)
+        likely_series = is_likely_series_url(url) and not is_torrent_url(url) and not is_compucalitv_url(url) and not is_animeyt_url(url)
         if wait_msg is None:
             wait = await anchor_msg.reply_text(
                 "🔎 **Analizando serie, temporadas y capítulos...**"
@@ -918,12 +922,87 @@ def register_user_handlers(
         awaiting_search_users.discard(message.from_user.id)
         await _run_compucali_search(message, parts[1].strip())
 
+    def _format_anime_search_summary(
+        query_text: str,
+        results: list[AnimeYTSearchResult],
+        page: int = 0,
+        per_page: int = 6,
+    ) -> str:
+        total = len(results)
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        safe_page = max(0, min(page, total_pages - 1))
+        start = safe_page * per_page
+        page_items = results[start : start + per_page]
+        lines = [
+            f"🌸 **Buscador AnimeYT**",
+            f"`{DIVIDER}`",
+            f"├ **Consulta:** `{safe_code(query_text, 48)}`",
+            f"├ **Resultados:** `{total}`",
+            "└ **Selecciona un anime para ver episodios y descargar:**",
+        ]
+        for idx, item in enumerate(page_items, start=start + 1):
+            lines.append(f"`{idx}.` `{safe_code(item.title, 52)}`")
+        return "\n".join(lines)
+
+    async def _run_anime_search(message: Message, query_text: str) -> None:
+        assert message.from_user is not None
+        clean_q = " ".join(query_text.split()).strip()
+        if len(clean_q) < 2:
+            await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar en AnimeYT.")
+            return
+        wait = await safe_reply_text(message, f"🌸 **Buscando `{safe_code(clean_q, 48)}` en AnimeYT...**")
+        results = await search_animeyt(clean_q, limit=18)
+        if not results:
+            await safe_edit_text(
+                wait,
+                f"❌ No encontré resultados en AnimeYT para `{safe_code(clean_q, 48)}`.\n"
+                "Prueba con otra palabra clave o el título original.",
+            )
+            return
+        if len(pending_anime_searches) > 80:
+            for old_k in list(pending_anime_searches.keys())[:20]:
+                pending_anime_searches.pop(old_k, None)
+        search_id = secrets.token_hex(4)
+        pending_anime_searches[search_id] = {
+            "user_id": message.from_user.id,
+            "user_label": _user_label(message),
+            "chat_id": message.chat.id,
+            "query": clean_q,
+            "results": results,
+            "page": 0,
+        }
+        await safe_edit_text(
+            wait,
+            _format_anime_search_summary(clean_q, results, page=0),
+            reply_markup=build_animeyt_search_keyboard(search_id, results, page=0),
+            disable_web_page_preview=True,
+        )
+
+    @app.on_message(filters.command(["anime", "animet", "animeyt"]))
+    async def cmd_anime(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        assert message.from_user is not None
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            awaiting_anime_search_users.add(message.from_user.id)
+            await safe_reply_text(
+                message,
+                "🌸 **Buscador AnimeYT**\n"
+                f"`{DIVIDER}`\n"
+                "Envíame ahora el **nombre del anime** que quieres buscar "
+                "(o usa `/anime nombre`, `/cancel` para cancelar).",
+            )
+            return
+        awaiting_anime_search_users.discard(message.from_user.id)
+        await _run_anime_search(message, parts[1].strip())
+
     @app.on_message(
         filters.text
         & ~filters.command(
             [
                 "start", "help", "id", "stats", "queue", "auto", "canal", "canales",
-                "buscar", "search", "compucali", "pelicula",
+                "buscar", "search", "compucali", "pelicula", "anime", "animet", "animeyt",
                 "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "users", "adduser", "deluser", "purge", "cancelall",
@@ -961,6 +1040,10 @@ def register_user_handlers(
 
         m_url = URL_REGEX.search(text)
         if not m_url:
+            if message.from_user.id in awaiting_anime_search_users:
+                awaiting_anime_search_users.discard(message.from_user.id)
+                await _run_anime_search(message, text)
+                return
             if message.from_user.id in awaiting_search_users:
                 awaiting_search_users.discard(message.from_user.id)
                 await _run_compucali_search(message, text)
@@ -975,6 +1058,7 @@ def register_user_handlers(
             return
 
         awaiting_search_users.discard(message.from_user.id)
+        awaiting_anime_search_users.discard(message.from_user.id)
         url = m_url.group(0)
         opts = await _load_user_opts(message.from_user.id)
         await _analyze_and_present_url(
@@ -1055,6 +1139,60 @@ def register_user_handlers(
             )
             return
 
+    @app.on_callback_query(filters.regex(r"^ayt:"))
+    async def cb_animeyt_search(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            return
+        action, search_id = parts[1], parts[2]
+        ctx = pending_anime_searches.get(search_id)
+        if not ctx:
+            await query.answer("Búsqueda expirada. Usa /anime de nuevo.", show_alert=True)
+            return
+        if action == "noop":
+            await query.answer()
+            return
+        if action == "cancel":
+            pending_anime_searches.pop(search_id, None)
+            await safe_edit_text(query.message, "❌ Búsqueda cerrada.")
+            await query.answer()
+            return
+        results: list[AnimeYTSearchResult] = ctx["results"]
+        if action == "pg" and len(parts) > 3 and parts[3].isdigit():
+            ctx["page"] = int(parts[3])
+            await safe_edit_text(
+                query.message,
+                _format_anime_search_summary(ctx["query"], results, page=ctx["page"]),
+                reply_markup=build_animeyt_search_keyboard(
+                    search_id, results, page=ctx["page"]
+                ),
+                disable_web_page_preview=True,
+            )
+            await query.answer()
+            return
+        if action == "pick" and len(parts) > 3:
+            pid = parts[3]
+            chosen = next((r for r in results if r.post_id == pid or r.slug == pid), None)
+            if chosen is None:
+                await query.answer("Resultado no encontrado.", show_alert=True)
+                return
+            pending_anime_searches.pop(search_id, None)
+            await query.answer(f"Abriendo {chosen.title[:32]}...")
+            opts = await _load_user_opts(ctx["user_id"])
+            await _analyze_and_present_url(
+                query.message,
+                chosen.url,
+                ctx["user_id"],
+                ctx["user_label"],
+                ctx["chat_id"],
+                opts,
+                wait_msg=query.message,
+            )
+            return
+
     @app.on_callback_query(filters.regex(r"^menu:"))
     async def cb_menu(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
@@ -1071,6 +1209,17 @@ def register_user_handlers(
                 "(o usa `/buscar nombre`, `/cancel` para cancelar).",
             )
             await query.answer("Escribe el nombre a buscar.")
+            return
+        if act == "animet":
+            awaiting_anime_search_users.add(query.from_user.id)
+            await safe_reply_text(
+                query.message,
+                "🌸 **Buscador AnimeYT**\n"
+                f"`{DIVIDER}`\n"
+                "Envíame ahora el **nombre del anime** que quieres buscar "
+                "(o usa `/anime nombre`, `/cancel` para cancelar).",
+            )
+            await query.answer("Escribe el nombre del anime a buscar.")
             return
         if act == "toggle_auto":
             u = await db.get_user(query.from_user.id)

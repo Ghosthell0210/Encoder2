@@ -106,6 +106,7 @@ logger = logging.getLogger("hydrocompress")
 USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("start", "Inicio rápido y menú principal"),
     BotCommand("buscar", "Buscar película/serie en CompucaliTV y descargar"),
+    BotCommand("anime", "Buscar anime en AnimeYT y descargar"),
     BotCommand("help", "Guía de uso y lista de comandos"),
     BotCommand("leech", "Modo Leech o /leech <url> (bajar sin comprimir)"),
     BotCommand("ls", "Explorar archivos del servidor y descomprimir"),

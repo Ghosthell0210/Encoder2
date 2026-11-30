@@ -306,6 +306,37 @@ def _detect_7zz(bin_dir: Path) -> str | None:
     return None
 
 
+def _resolve_7zz_urls(arch_suffix: str) -> list[str]:
+    """Genera URLs actualizadas de 7zz/7zzs estático desde el repositorio oficial ip7z/7zip y 7-zip.org."""
+    urls: list[str] = []
+    try:
+        req = urllib.request.Request(
+            "https://github.com/ip7z/7zip/releases/latest",
+            headers={"User-Agent": "Mozilla/5.0"},
+            method="HEAD",
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            final_url = resp.geturl() or ""
+        m_tag = re.search(r"/tag/([^/?#]+)$", final_url)
+        if m_tag:
+            tag = m_tag.group(1)
+            compact = tag.replace(".", "")
+            urls.append(f"https://github.com/ip7z/7zip/releases/download/{tag}/7z{compact}-linux-{arch_suffix}.tar.xz")
+            urls.append(f"https://www.7-zip.org/a/7z{compact}-linux-{arch_suffix}.tar.xz")
+    except Exception as exc:
+        logger.debug("No se pudo consultar último tag de 7-Zip en GitHub: %s", exc)
+
+    for fallback_tag in ("26.06", "25.01", "24.09"):
+        compact = fallback_tag.replace(".", "")
+        for cand in (
+            f"https://github.com/ip7z/7zip/releases/download/{fallback_tag}/7z{compact}-linux-{arch_suffix}.tar.xz",
+            f"https://www.7-zip.org/a/7z{compact}-linux-{arch_suffix}.tar.xz",
+        ):
+            if cand not in urls:
+                urls.append(cand)
+    return urls
+
+
 def ensure_7zz(bin_dir: Path) -> str | None:
     """Garantiza 7zz estático en ./bin/ para descomprimir .rar, .7z, .zip y .tar sin root."""
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -317,29 +348,41 @@ def ensure_7zz(bin_dir: Path) -> str | None:
 
     arch = platform.machine().lower()
     if arch in {"x86_64", "amd64"}:
-        url = "https://www.7-zip.org/a/7z2409-linux-x64.tar.xz"
+        arch_suffix = "x64"
     elif arch in {"aarch64", "arm64"}:
-        url = "https://www.7-zip.org/a/7z2409-linux-arm64.tar.xz"
+        arch_suffix = "arm64"
+    elif arch in {"armv7l", "armhf", "arm"}:
+        arch_suffix = "arm"
     else:
         return None
 
+    urls = _resolve_7zz_urls(arch_suffix)
     disk_tmp = Path(build_disk_safe_env(bin_dir)["TMPDIR"]) / "7zz_dl"
     disk_tmp.mkdir(parents=True, exist_ok=True)
     archive_path = disk_tmp / "7zz.tar.xz"
     try:
-        _download_file(url, archive_path, timeout=120)
-        with tarfile.open(archive_path, mode="r:xz") as tf:
-            for member in tf.getmembers():
-                if member.isfile() and Path(member.name).name in {"7zz", "7zzs"}:
-                    src = tf.extractfile(member)
-                    if src is not None:
-                        target = bin_dir / "7zz"
-                        with src, target.open("wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                        _make_executable(target)
-                        return str(target)
-    except Exception as exc:
-        logger.debug("No se pudo descargar 7zz estático: %s", exc)
+        for url in urls:
+            try:
+                _download_file(url, archive_path, timeout=120)
+                with tarfile.open(archive_path, mode="r:xz") as tf:
+                    members_by_name = {
+                        Path(m.name).name: m
+                        for m in tf.getmembers()
+                        if m.isfile() and Path(m.name).name in {"7zzs", "7zz"}
+                    }
+                    # Preferir 7zzs (totalmente estático) frente a 7zz dinámico
+                    chosen = members_by_name.get("7zzs") or members_by_name.get("7zz")
+                    if chosen is not None:
+                        src = tf.extractfile(chosen)
+                        if src is not None:
+                            target = bin_dir / "7zz"
+                            with src, target.open("wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            _make_executable(target)
+                            logger.info("7zz (%s) instalado correctamente en %s", Path(chosen.name).name, target)
+                            return str(target)
+            except Exception as exc:
+                logger.warning("Fallo descargando 7zz desde %s: %s", url, exc)
     finally:
         shutil.rmtree(disk_tmp, ignore_errors=True)
     return _detect_7zz(bin_dir)

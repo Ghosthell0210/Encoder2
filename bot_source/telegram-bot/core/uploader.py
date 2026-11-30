@@ -26,6 +26,11 @@ from core.compucalitv import (
     is_compucalitv_url,
     rank_compucalitv_sources,
 )
+from core.animeyt import (
+    fetch_animeyt_post,
+    is_animeyt_url,
+    rank_animeyt_sources,
+)
 from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_curl_cffi, ensure_ytdlp, has_curl_cffi
 from core.ffmpeg_engine import JobCancelledError
 from core.host_extractors import identify_file_host, resolve_host_link
@@ -429,6 +434,44 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             raise
         except Exception as exc:
             logger.debug("Probe dedicado CompucaliTV falló (%s): %s", url[:60], exc)
+
+    if is_animeyt_url(url):
+        try:
+            ayt_post = await fetch_animeyt_post(url)
+            if ayt_post is not None:
+                by_height: dict[int, UrlQualityOption] = {}
+                for dl in ayt_post.downloads:
+                    h = dl.height or 720
+                    if h not in by_height:
+                        by_height[h] = UrlQualityOption(
+                            format_id=dl.url,
+                            height=h,
+                            label=f"{h}p",
+                            estimated_bytes=dl.size_bytes,
+                        )
+                for ps in ayt_post.player_sources:
+                    h = ps.height or 720
+                    if h not in by_height:
+                        by_height[h] = UrlQualityOption(
+                            format_id=ps.url,
+                            height=h,
+                            label=f"{h}p",
+                        )
+                qualities = sorted(by_height.values(), key=lambda q: q.height, reverse=True)[:6]
+                if not qualities:
+                    qualities = [UrlQualityOption(format_id=url, height=720, label="720p")]
+                return UrlProbeResult(
+                    url=ayt_post.url,
+                    title=ayt_post.title or "AnimeYT",
+                    extractor_key="animeyt",
+                    media_id=str(ayt_post.post_id),
+                    qualities=qualities,
+                    rescued_by_playwright=True,
+                )
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.debug("Probe dedicado AnimeYT falló (%s): %s", url[:60], exc)
 
     host = identify_file_host(url)
     if host:
@@ -1105,6 +1148,98 @@ async def download_from_url(
 
             tail_ccv = ccv_errs[-1] if ccv_errs else "sin fuentes disponibles"
             raise RuntimeError(f"No se pudo descargar '{ccv_post.title}' desde CompucaliTV ({tail_ccv}).")
+
+    if is_animeyt_url(url):
+        ayt_post = await fetch_animeyt_post(url)
+        if ayt_post is not None:
+            filename_hint = filename_hint or f"{ayt_post.title}.mp4"
+            embeds, host_urls, _ = rank_animeyt_sources(ayt_post, max_height=max_height)
+            ytdlp_ayt = await asyncio.to_thread(ensure_ytdlp, bin_dir)
+            ayt_errs: list[str] = []
+
+            async def _try_ayt_embed(embed_u: str) -> Path | None:
+                emb_hdrs = {**extra_headers, "Referer": ayt_post.url}
+                if ytdlp_ayt:
+                    for imp in (False, True) if has_curl_cffi() else (False,):
+                        rc_e, f_e, err_e = await _run_ytdlp_download(
+                            ytdlp_ayt,
+                            embed_u,
+                            dest_dir,
+                            cancel_event,
+                            max_height,
+                            emb_hdrs,
+                            impersonate=imp,
+                            on_progress=on_progress,
+                            audio_lang=audio_lang,
+                        )
+                        if rc_e == 0 and f_e is not None:
+                            return f_e
+                        if err_e:
+                            ayt_errs.append(err_e.splitlines()[-1][:120])
+                try:
+                    inner = await sniff_web_media(embed_u, bin_dir=bin_dir, timeout_sec=26.0)
+                    inner_hdrs = {**emb_hdrs, **inner.headers, "Referer": embed_u}
+                    for m_u in inner.media_urls[:4]:
+                        m_u = _validate_external_url(m_u)
+                        if ytdlp_ayt:
+                            rc_m, f_m, _ = await _run_ytdlp_download(
+                                ytdlp_ayt,
+                                m_u,
+                                dest_dir,
+                                cancel_event,
+                                max_height,
+                                inner_hdrs,
+                                on_progress=on_progress,
+                                audio_lang=audio_lang,
+                            )
+                            if rc_m == 0 and f_m is not None:
+                                return f_m
+                        resolved_m = _validate_external_url(
+                            await _resolve_hls_variant_for_height(m_u, inner_hdrs, max_height)
+                        )
+                        ff_m = await _ffmpeg_stream_copy_download(
+                            resolved_m,
+                            dest_dir / f"{Path(filename_hint).stem or 'anime'}.mp4",
+                            inner_hdrs,
+                            cancel_event,
+                        )
+                        if ff_m is not None:
+                            return ff_m
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception as exc:
+                    ayt_errs.append(str(exc)[:120])
+                return None
+
+            async def _try_ayt_host(host_u: str) -> Path | None:
+                try:
+                    resolved = await resolve_host_link(_validate_external_url(host_u))
+                    if not resolved:
+                        return None
+                    direct = _validate_external_url(resolved.direct_url)
+                    h_hdrs = {**extra_headers, **resolved.headers}
+                    out_fn = resolved.filename or filename_hint or "animeyt.mkv"
+                    out_fn = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in out_fn).strip(" .") or "animeyt.mkv"
+                    return await _stream_direct_http_or_curl(
+                        direct, dest_dir / out_fn, h_hdrs, cancel_event, resolved.size_bytes, on_progress
+                    )
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception as exc:
+                    ayt_errs.append(str(exc)[:120])
+                    return None
+
+            for h_u in host_urls[:4]:
+                res = await _try_ayt_host(h_u)
+                if res is not None:
+                    return res
+            for e_u in embeds[:4]:
+                res = await _try_ayt_embed(e_u)
+                if res is not None:
+                    return res
+
+            tail_ayt = ayt_errs[-1] if ayt_errs else "sin fuentes disponibles"
+            raise RuntimeError(f"No se pudo descargar '{ayt_post.title}' desde AnimeYT ({tail_ayt}).")
 
     host = identify_file_host(url)
 
