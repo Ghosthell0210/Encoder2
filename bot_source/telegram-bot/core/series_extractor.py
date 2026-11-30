@@ -490,54 +490,75 @@ _CF_BLOCK_MARKERS = (
 )
 
 
+def _get_domain_fallbacks(orig_url: str) -> list[str]:
+    p = urlparse(orig_url)
+    host = p.hostname or ""
+    cands = [orig_url]
+    if "seriesdonghua" in host.lower():
+        for tld in (".net", ".gg", ".org", ".io", ".la"):
+            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
+            if alt_host != host:
+                alt_url = orig_url.replace(host, alt_host)
+                if alt_url not in cands:
+                    cands.append(alt_url)
+    elif "donghualife" in host.lower():
+        for tld in (".net", ".gg", ".org", ".la"):
+            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
+            if alt_host != host:
+                alt_url = orig_url.replace(host, alt_host)
+                if alt_url not in cands:
+                    cands.append(alt_url)
+    return cands
+
+
 async def _fetch_page_html(
     url: str,
     bin_dir: Path | None = None,
 ) -> tuple[str, dict[str, str], list[dict[str, Any]]]:
-    """Obtiene HTML con curl-cffi / aiohttp y recurre a Playwright si el sitio bloquea o es JS."""
+    """Obtiene HTML con curl-cffi / aiohttp y recurre a Playwright si el sitio bloquea o es JS (con espejos de dominio)."""
     hdrs = {
         "User-Agent": _UA,
         "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7",
     }
 
-    if has_curl_cffi():
+    for cand_url in _get_domain_fallbacks(url):
+        if has_curl_cffi():
+            try:
+                from curl_cffi.requests import AsyncSession
+
+                async with AsyncSession(impersonate="chrome", timeout=22) as sess:
+                    resp = await sess.get(cand_url, headers=hdrs, allow_redirects=True)
+                    txt = resp.text or ""
+                    low_txt = txt.lower()
+                    if resp.status_code < 400 and len(txt) > 500 and not any(m in low_txt for m in _CF_BLOCK_MARKERS) and not _is_error_page_html(txt):
+                        cookies = [
+                            {"name": k, "value": v, "domain": urlparse(cand_url).hostname or "", "path": "/"}
+                            for k, v in resp.cookies.items()
+                        ]
+                        return txt, {**hdrs, "Referer": str(resp.url)}, cookies
+            except Exception as exc:
+                logger.debug("curl_cffi fetch series falló en %s: %s", cand_url[:60], exc)
+
         try:
-            from curl_cffi.requests import AsyncSession
-
-            async with AsyncSession(impersonate="chrome", timeout=22) as sess:
-                resp = await sess.get(url, headers=hdrs, allow_redirects=True)
-                txt = resp.text or ""
-                low_txt = txt.lower()
-                if resp.status_code < 400 and len(txt) > 500 and not any(m in low_txt for m in _CF_BLOCK_MARKERS):
-                    cookies = [
-                        {"name": k, "value": v, "domain": urlparse(url).hostname or "", "path": "/"}
-                        for k, v in resp.cookies.items()
-                    ]
-                    return txt, {**hdrs, "Referer": str(resp.url)}, cookies
+            timeout = aiohttp.ClientTimeout(total=20)
+            async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
+                async with sess.get(cand_url, allow_redirects=True) as resp:
+                    txt = await resp.text(errors="replace")
+                    low_txt = txt.lower()
+                    if resp.status < 400 and len(txt) > 500 and not any(m in low_txt for m in _CF_BLOCK_MARKERS) and not _is_error_page_html(txt):
+                        return txt, {**hdrs, "Referer": str(resp.url)}, []
         except Exception as exc:
-            logger.debug("curl_cffi fetch series falló en %s: %s", url[:60], exc)
+            logger.debug("aiohttp fetch series falló en %s: %s", cand_url[:60], exc)
 
-    try:
-        timeout = aiohttp.ClientTimeout(total=20)
-        async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
-            async with sess.get(url, allow_redirects=True) as resp:
-                txt = await resp.text(errors="replace")
-                low_txt = txt.lower()
-                if resp.status < 400 and len(txt) > 500 and not any(m in low_txt for m in _CF_BLOCK_MARKERS):
-                    return txt, {**hdrs, "Referer": str(resp.url)}, []
-    except Exception as exc:
-        logger.debug("aiohttp fetch series falló en %s: %s", url[:60], exc)
+        # Respaldo Playwright Chromium (Cloudflare / JS dinámico)
+        try:
+            sniff = await sniff_web_media(cand_url, bin_dir=bin_dir, timeout_sec=28.0)
+            if sniff.page_html and not _is_error_page_html(sniff.page_html, sniff.title):
+                return sniff.page_html, sniff.headers or hdrs, sniff.cookies
+        except Exception as exc:
+            logger.debug("Playwright fetch series falló en %s: %s", cand_url[:60], exc)
 
-    # Respaldo Playwright Chromium (Cloudflare / JS dinámico)
-    try:
-        sniff = await sniff_web_media(url, bin_dir=bin_dir, timeout_sec=28.0)
-        if _is_error_page_html(sniff.page_html, sniff.title):
-            logger.debug("Descartando HTML de error/404 recibido para %s (%s)", url[:60], sniff.title[:40])
-            return "", sniff.headers or hdrs, sniff.cookies
-        return sniff.page_html, sniff.headers or hdrs, sniff.cookies
-    except Exception as exc:
-        logger.debug("Playwright fetch series falló en %s: %s", url[:60], exc)
-        return "", hdrs, []
+    return "", hdrs, []
 
 
 def _same_site(a_host: str, b_host: str) -> bool:

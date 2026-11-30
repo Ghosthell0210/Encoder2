@@ -106,6 +106,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("mediainfo", "Ficha técnica MediaInfo (responde a un video)"),
     BotCommand("ss", "Cuadrícula 3×3 de capturas (responde a un video)"),
     BotCommand("queue", "Ver cola de compresión y trabajos activos"),
+    BotCommand("cancel", "Cancelar tus trabajos activos o en cola"),
     BotCommand("stats", "Ver videos comprimidos y espacio ahorrado"),
     BotCommand("setthumb", "Fijar miniatura (responde a una foto)"),
     BotCommand("delthumb", "Borrar miniatura personalizada"),

@@ -227,6 +227,14 @@ class QueueManager:
             count += 1
         return count
 
+    async def cancel_user_jobs(self, user_id: int) -> int:
+        count = 0
+        for job in list(self._active.values()) + list(self._pending.values()):
+            if job.user_id == user_id:
+                job.cancel_event.set()
+                count += 1
+        return count
+
     def purge_temps(self) -> int:
         removed = self.direct_store.cleanup_expired()
         for sub in (self.config.work_dir, self.config.links_dir):

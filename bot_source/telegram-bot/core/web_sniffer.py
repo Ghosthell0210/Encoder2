@@ -60,6 +60,27 @@ class WebSniffResult:
     page_html: str = ""
 
 
+def _get_domain_fallbacks(orig_url: str) -> list[str]:
+    p = urlparse(orig_url)
+    host = p.hostname or ""
+    cands = [orig_url]
+    if "seriesdonghua" in host.lower():
+        for tld in (".net", ".gg", ".org", ".io", ".la"):
+            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
+            if alt_host != host:
+                alt_url = orig_url.replace(host, alt_host)
+                if alt_url not in cands:
+                    cands.append(alt_url)
+    elif "donghualife" in host.lower():
+        for tld in (".net", ".gg", ".org", ".la"):
+            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
+            if alt_host != host:
+                alt_url = orig_url.replace(host, alt_host)
+                if alt_url not in cands:
+                    cands.append(alt_url)
+    return cands
+
+
 def write_netscape_cookies(cookies: list[dict[str, Any]], dest: Path) -> Path | None:
     """Exporta cookies capturadas por Playwright al formato Netscape cookies.txt para yt-dlp."""
     if not cookies:
@@ -231,6 +252,32 @@ def _rank_media_url(u: str) -> tuple[int, int]:
     if ".webm" in low:
         return (3, 0)
     return (4, 0)
+
+
+def _get_domain_fallbacks(orig_url: str) -> list[str]:
+    p = urlparse(orig_url)
+    host = p.hostname or ""
+    cands = [orig_url]
+    if "seriesdonghua" in host.lower():
+        for tld in (".net", ".gg", ".org", ".io", ".la"):
+            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
+            if alt_host != host:
+                alt_url = orig_url.replace(host, alt_host)
+                if alt_url not in cands:
+                    cands.append(alt_url)
+    elif "donghualife" in host.lower():
+        for tld in (".net", ".gg", ".org", ".la"):
+            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
+            if alt_host != host:
+                alt_url = orig_url.replace(host, alt_host)
+                if alt_url not in cands:
+                    cands.append(alt_url)
+    return cands
+
+
+def _is_dns_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(k in low for k in ("err_name_not_resolved", "unknown host", "temporary failure", "gaierror", "nodename nor servname"))
 
 
 def _is_candidate_media_url(u: str, content_type: str = "") -> bool:
@@ -471,7 +518,21 @@ async def sniff_web_media(
                 page.on("request", _on_req)
                 page.on("response", lambda resp: _track_task(_on_resp(resp)))
 
-                await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                nav_success = False
+                last_nav_exc = None
+                for cand_u in _get_domain_fallbacks(url):
+                    try:
+                        await page.goto(cand_u, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                        nav_success = True
+                        break
+                    except Exception as nav_exc:
+                        last_nav_exc = nav_exc
+                        if _is_dns_error(nav_exc):
+                            logger.warning("Dominio no pudo resolverse (%s), probando espejo alternativo...", cand_u[:60])
+                            continue
+                        raise
+                if not nav_success:
+                    raise RuntimeError(f"No se pudo resolver el dominio de {url} (DNS ERR_NAME_NOT_RESOLVED). Es posible que la página esté caída o haya cambiado de dominio.") from last_nav_exc
                 await asyncio.sleep(3.5)
                 with contextlib.suppress(Exception):
                     cur_t = (await page.title() or "").lower()

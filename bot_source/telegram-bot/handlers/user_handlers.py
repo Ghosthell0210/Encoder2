@@ -180,6 +180,17 @@ def register_user_handlers(
             lines.append(f"⏳ `#{idx}` `{j.job_id}` · `{safe_code(j.filename, 36)}`")
         await safe_reply_text(message, "\n".join(lines))
 
+    @app.on_message(filters.command(["cancel", "cancelar"]))
+    async def cmd_cancel(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        assert message.from_user is not None
+        cnt = await queue_mgr.cancel_user_jobs(message.from_user.id)
+        if cnt > 0:
+            await message.reply_text(f"🛑 Se han cancelado `{cnt}` de tus trabajos activos o en cola.")
+        else:
+            await message.reply_text("ℹ️ No tienes ningún trabajo activo o en cola para cancelar.")
+
     @app.on_message(filters.command("auto"))
     async def cmd_auto(_client: Client, message: Message) -> None:
         if not await _authorized(message):
