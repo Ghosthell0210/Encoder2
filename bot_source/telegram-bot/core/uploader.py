@@ -57,6 +57,8 @@ from core.web_sniffer import (
     sniff_web_media,
     write_netscape_cookies,
 )
+from sites.base import SiteHandler, SiteOption
+from sites.registry import get_site_handler
 
 logger = logging.getLogger("hydrocompress.uploader")
 
@@ -408,9 +410,159 @@ def _probe_from_ytdlp_json(
     )
 
 
+def _site_options_to_probe_result(
+    url: str,
+    site_handler: SiteHandler,
+    site_opts: list[SiteOption],
+) -> UrlProbeResult:
+    """Convierte la lista de SiteOption en un UrlProbeResult estándar."""
+    by_height: dict[int, UrlQualityOption] = {}
+    best_headers: dict[str, str] = {}
+    probe_title = ""
+    probe_dur = 0.0
+    probe_url = url
+    is_direct = False
+    direct_sz = 0
+    fname = ""
+    for idx, opt in enumerate(site_opts):
+        if idx == 0:
+            probe_title = opt.title or probe_title
+            probe_dur = opt.duration or probe_dur
+            best_headers = dict(opt.headers)
+            if opt.is_direct_file:
+                is_direct = True
+                direct_sz = int(opt.estimated_bytes or 0)
+                fname = opt.filename
+                probe_url = _validate_external_url(opt.url)
+        h = int(opt.height or 0)
+        if h > 0 and h not in by_height:
+            by_height[h] = UrlQualityOption(
+                format_id=opt.format_id or opt.url,
+                height=h,
+                label=opt.label or f"{h}p",
+                estimated_bytes=int(opt.estimated_bytes or 0),
+            )
+    qualities = sorted(by_height.values(), key=lambda q: q.height, reverse=True)[:6]
+    return UrlProbeResult(
+        url=probe_url,
+        title=probe_title or (site_handler.name or "video_url"),
+        duration=probe_dur,
+        is_direct_file=is_direct,
+        direct_size=direct_sz,
+        filename=fname,
+        extractor_key=site_handler.name or type(site_handler).__name__.lower(),
+        qualities=qualities,
+        headers=best_headers,
+        rescued_by_playwright=False,
+    )
+
+
+async def _download_with_site_handler(
+    site_handler: SiteHandler,
+    site_opts: list[SiteOption],
+    dest_dir: Path,
+    bin_dir: Path,
+    cancel_event: asyncio.Event,
+    max_height: int | None,
+    filename_hint: str,
+    extra_headers: dict[str, str],
+    on_progress: DownloadProgressCb | None,
+    audio_lang: str | None,
+) -> Path:
+    """Ejecuta la cascada de descarga (directa -> yt-dlp -> ffmpeg) sobre las opciones de un SiteHandler."""
+    sorted_opts = sorted(
+        site_opts,
+        key=lambda o: (
+            0 if (not max_height or (0 < o.height <= max_height)) else 1,
+            -(o.height or 0),
+            -(o.estimated_bytes or 0),
+        ),
+    )
+    ytdlp_site = await asyncio.to_thread(ensure_ytdlp, bin_dir)
+    for opt in sorted_opts:
+        cand_url = _validate_external_url(opt.url)
+        cand_hdrs = {**extra_headers, **opt.headers}
+        cand_name = (
+            "".join(
+                c if c.isalnum() or c in " -_.()[]" else "_"
+                for c in (filename_hint or opt.filename or opt.title or "download.mp4")
+            ).strip(" .")
+            or "download.mp4"
+        )
+        if opt.is_direct_file or (
+            any(ext in cand_url.lower() for ext in (".mp4", ".webm", ".mkv"))
+            and ".m3u8" not in cand_url.lower()
+        ):
+            try:
+                return await _stream_direct_http_or_curl(
+                    cand_url,
+                    dest_dir / cand_name,
+                    cand_hdrs,
+                    cancel_event,
+                    opt.estimated_bytes,
+                    on_progress,
+                )
+            except (JobCancelledError, ValueError):
+                raise
+            except Exception as exc:
+                logger.warning("SiteHandler descarga directa falló (%s): %s", cand_url[:60], exc)
+        if ytdlp_site:
+            try:
+                rc_s, f_s, _ = await _run_ytdlp_download(
+                    ytdlp_site,
+                    cand_url,
+                    dest_dir,
+                    cancel_event,
+                    max_height,
+                    cand_hdrs,
+                    on_progress=on_progress,
+                    audio_lang=audio_lang,
+                )
+                if rc_s == 0 and f_s is not None:
+                    return f_s
+                logger.warning("SiteHandler yt-dlp falló (%s, rc=%s)", cand_url[:60], rc_s)
+            except (JobCancelledError, ValueError):
+                raise
+            except Exception as exc:
+                logger.warning("SiteHandler yt-dlp lanzó excepción (%s): %s", cand_url[:60], exc)
+        try:
+            resolved_s = _validate_external_url(
+                await _resolve_hls_variant_for_height(cand_url, cand_hdrs, max_height)
+            )
+            ff_s = await _ffmpeg_stream_copy_download(
+                resolved_s,
+                dest_dir / f"{Path(cand_name).stem or 'video'}.mp4",
+                cand_hdrs,
+                cancel_event,
+            )
+            if ff_s is not None:
+                return ff_s
+            logger.warning("SiteHandler ffmpeg falló (%s)", cand_url[:60])
+        except (JobCancelledError, ValueError):
+            raise
+        except Exception as exc:
+            logger.warning("SiteHandler ffmpeg lanzó excepción (%s): %s", cand_url[:60], exc)
+    raise RuntimeError(f"No se pudo descargar desde {site_handler.name or 'el sitio'}: sin fuentes válidas.")
+
+
 async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
     """Inspecciona enlace vía extractores, HTTP HEAD, yt-dlp (+curl-cffi) y rescate Playwright Chromium."""
     url = _validate_external_url(url)
+    site_handler = get_site_handler(url)
+    if site_handler is not None:
+        try:
+            site_opts = await site_handler.get_options(url, bin_dir=bin_dir)
+        except Exception as exc:
+            logger.warning(
+                "SiteHandler %s falló en probe (%s): %s",
+                site_handler.name or type(site_handler).__name__,
+                url[:80],
+                exc,
+            )
+            site_opts = []
+        if site_opts:
+            return _site_options_to_probe_result(url, site_handler, site_opts)
+
     if is_compucalitv_url(url):
         try:
             ccv_post = await fetch_compucalitv_post(url)
@@ -1031,6 +1183,32 @@ async def download_from_url(
     url = _validate_external_url(url)
     dest_dir.mkdir(parents=True, exist_ok=True)
     extra_headers = {"User-Agent": _UA, **(headers or {})}
+
+    site_handler = get_site_handler(url)
+    if site_handler is not None:
+        try:
+            site_opts = await site_handler.get_options(url, bin_dir=bin_dir)
+        except Exception as exc:
+            logger.warning(
+                "SiteHandler %s falló en descarga (%s): %s",
+                site_handler.name or type(site_handler).__name__,
+                url[:80],
+                exc,
+            )
+            site_opts = []
+        if site_opts:
+            return await _download_with_site_handler(
+                site_handler=site_handler,
+                site_opts=site_opts,
+                dest_dir=dest_dir,
+                bin_dir=bin_dir,
+                cancel_event=cancel_event,
+                max_height=max_height,
+                filename_hint=filename_hint,
+                extra_headers=extra_headers,
+                on_progress=on_progress,
+                audio_lang=audio_lang,
+            )
 
     if is_compucalitv_url(url):
         ccv_post = await fetch_compucalitv_post(url)
