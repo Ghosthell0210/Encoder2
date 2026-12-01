@@ -46,6 +46,7 @@ except ImportError:
         return False
     def rank_animeyt_sources(*args: Any, **kwargs: Any) -> tuple[list[str], list[str], list[str]]:  # type: ignore
         return [], [], []
+from core import net_guard
 from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_curl_cffi, ensure_ytdlp, has_curl_cffi
 from core.ffmpeg_engine import JobCancelledError
 from core.host_extractors import identify_file_host, resolve_host_link
@@ -186,6 +187,7 @@ def _split_ytdlp_cmd(ytdlp_cmd: str) -> list[str]:
 async def _fetch_text_resilient(url: str, headers: dict[str, str] | None = None) -> str:
     url = _validate_external_url(url)
     hdrs = {"User-Agent": _UA, **(headers or {})}
+    active_proxy = net_guard.get_active_proxy(url)
     if has_curl_cffi():
         try:
             from curl_cffi.requests import AsyncSession
@@ -194,7 +196,10 @@ async def _fetch_text_resilient(url: str, headers: dict[str, str] | None = None)
             async with AsyncSession(impersonate="chrome", timeout=20) as sess:
                 for _hop in range(8):
                     cur_url = _validate_external_url(cur_url)
-                    resp = await sess.get(cur_url, headers=hdrs, allow_redirects=False)
+                    req_kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": False}
+                    if active_proxy:
+                        req_kw["proxy"] = active_proxy
+                    resp = await sess.get(cur_url, **req_kw)
                     if resp.status_code in {301, 302, 303, 307, 308}:
                         loc = resp.headers.get("location") or resp.headers.get("Location")
                         if not loc:
@@ -210,10 +215,18 @@ async def _fetch_text_resilient(url: str, headers: dict[str, str] | None = None)
             logger.warning("Error en _fetch_text_resilient con curl_cffi", exc_info=True)
     try:
         cur_url = url
+        aiohttp_proxy = (
+            active_proxy
+            if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+            else None
+        )
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), headers=hdrs) as sess:
             for _hop in range(8):
                 cur_url = _validate_external_url(cur_url)
-                async with sess.get(cur_url, allow_redirects=False) as resp:
+                get_kw: dict[str, Any] = {"allow_redirects": False}
+                if aiohttp_proxy:
+                    get_kw["proxy"] = aiohttp_proxy
+                async with sess.get(cur_url, **get_kw) as resp:
                     if resp.status in {301, 302, 303, 307, 308}:
                         loc = resp.headers.get("Location")
                         if not loc:
@@ -249,6 +262,9 @@ async def _run_ytdlp_json_probe(
         cmd.extend(["--impersonate", "chrome"])
     if cookies_file and cookies_file.is_file():
         cmd.extend(["--cookies", str(cookies_file)])
+    active_proxy = net_guard.get_active_proxy(url)
+    if active_proxy:
+        cmd.extend(["--proxy", active_proxy])
     for hk, hv in (headers or {}).items():
         if hk.lower() != "cookie":
             cmd.extend(["--add-header", f"{hk}:{hv}"])
@@ -806,6 +822,7 @@ async def _stream_direct_http_or_curl(
             return resume_offset + clen
         return clen or expected_size or 0
 
+    active_proxy = net_guard.get_active_proxy(url)
     if has_curl_cffi():
         try:
             from curl_cffi.requests import AsyncSession
@@ -818,7 +835,10 @@ async def _stream_direct_http_or_curl(
                         req_headers["Range"] = f"bytes={resume_from}-"
                     cur_url = _validate_external_url(url)
                     for _hop in range(8):
-                        async with sess.stream("GET", cur_url, headers=req_headers, allow_redirects=False) as resp:
+                        stream_kw: dict[str, Any] = {"headers": req_headers, "allow_redirects": False}
+                        if active_proxy:
+                            stream_kw["proxy"] = active_proxy
+                        async with sess.stream("GET", cur_url, **stream_kw) as resp:
                             if resp.status_code in (301, 302, 303, 307, 308):
                                 loc = resp.headers.get("Location") or resp.headers.get("location")
                                 if not loc:
@@ -871,6 +891,11 @@ async def _stream_direct_http_or_curl(
         except Exception as exc:
             logger.debug("curl_cffi stream fallback a aiohttp (%s)", exc)
 
+    aiohttp_proxy = (
+        active_proxy
+        if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+        else None
+    )
     timeout = aiohttp.ClientTimeout(total=None, sock_read=120)
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
         for attempt in range(4):
@@ -881,7 +906,10 @@ async def _stream_direct_http_or_curl(
             cur_url = _validate_external_url(url)
             retry_attempt = False
             for _hop in range(8):
-                async with sess.get(cur_url, headers=req_headers, allow_redirects=False) as resp:
+                get_kw: dict[str, Any] = {"headers": req_headers, "allow_redirects": False}
+                if aiohttp_proxy:
+                    get_kw["proxy"] = aiohttp_proxy
+                async with sess.get(cur_url, **get_kw) as resp:
                     if resp.status in (301, 302, 303, 307, 308):
                         loc = resp.headers.get("Location") or resp.headers.get("location")
                         if not loc:
@@ -974,6 +1002,9 @@ async def _run_ytdlp_download(
         cmd.extend(["--impersonate", "chrome"])
     if cookies_file and cookies_file.is_file():
         cmd.extend(["--cookies", str(cookies_file)])
+    active_proxy = net_guard.get_active_proxy(url)
+    if active_proxy:
+        cmd.extend(["--proxy", active_proxy])
     for hk, hv in extra_headers.items():
         if hk.lower() != "cookie":
             cmd.extend(["--add-header", f"{hk}:{hv}"])

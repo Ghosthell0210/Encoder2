@@ -16,6 +16,7 @@ import shutil
 import socket
 import ssl
 import tempfile
+import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +31,7 @@ from core.ffmpeg_bootstrap import (
     find_missing_shared_libs,
     find_playwright_chromium_executable,
 )
+from core import net_guard
 
 logger = logging.getLogger("hydrocompress.sniffer")
 
@@ -314,6 +316,80 @@ def _has_hd_or_master_media(media_urls: list[str]) -> bool:
     return False
 
 
+_FAILED_DNS_CACHE: dict[str, float] = {}
+_DNS_CACHE_TTL_SEC = 3600.0
+_DNS_TRANSIENT_CACHE_TTL_SEC = 45.0
+_DNS_CHECK_TIMEOUT_SEC = 2.0
+_SKIP_DOH_TLDS = (".invalid", ".example", ".test", ".localhost", ".local")
+
+
+def clear_failed_dns_cache(host: str | None = None) -> None:
+    """Limpia toda la caché de fallos DNS o solo la de un host concreto."""
+    if host is None:
+        _FAILED_DNS_CACHE.clear()
+        return
+    clean = host.strip().rstrip(".").lower()
+    if clean:
+        _FAILED_DNS_CACHE.pop(clean, None)
+
+
+def _has_subdomain(host: str) -> bool:
+    clean = (host or "").strip().rstrip(".").lower()
+    if not clean or clean.replace(".", "").isdigit():
+        return True
+    return clean.count(".") >= 2
+
+
+async def _host_resolves_dns(url: str, timeout_sec: float = _DNS_CHECK_TIMEOUT_SEC) -> bool:
+    """Comprueba DNS local (máx. 2 s) con respaldo DoH ante fallos transitorios y bypass si hay proxy."""
+    if net_guard.get_active_proxy(url):
+        return True
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        return False
+
+    now = time.monotonic()
+    failed_until = _FAILED_DNS_CACHE.get(host)
+    if failed_until is not None:
+        if now < failed_until:
+            return False
+        _FAILED_DNS_CACHE.pop(host, None)
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    loop = asyncio.get_running_loop()
+    try:
+        await asyncio.wait_for(
+            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
+            timeout=timeout_sec,
+        )
+        _FAILED_DNS_CACHE.pop(host, None)
+        return True
+    except asyncio.TimeoutError:
+        if not host.endswith(_SKIP_DOH_TLDS):
+            try:
+                doh_ips = await asyncio.wait_for(resolve_host_doh(host), timeout=2.5)
+                if doh_ips:
+                    _FAILED_DNS_CACHE.pop(host, None)
+                    return True
+            except Exception:
+                pass
+        _FAILED_DNS_CACHE[host] = time.monotonic() + _DNS_TRANSIENT_CACHE_TTL_SEC
+        return False
+    except Exception:
+        if not host.endswith(_SKIP_DOH_TLDS):
+            try:
+                doh_ips = await asyncio.wait_for(resolve_host_doh(host), timeout=2.5)
+                if doh_ips:
+                    _FAILED_DNS_CACHE.pop(host, None)
+                    return True
+            except Exception:
+                pass
+        _FAILED_DNS_CACHE[host] = time.monotonic() + _DNS_CACHE_TTL_SEC
+        return False
+
+
 def _get_domain_fallbacks(orig_url: str) -> list[str]:
     """Genera URLs alternativas con espejos de dominio y variantes www/no-www para superar caídas y bloqueos de DNS."""
     p = urlparse(orig_url)
@@ -322,42 +398,24 @@ def _get_domain_fallbacks(orig_url: str) -> list[str]:
     if not host:
         return cands
 
-    # 1. Variantes con www. y sin www.
-    if host.startswith("www."):
-        naked = host[4:]
-        cands.append(orig_url.replace(f"//{host}", f"//{naked}"))
-    else:
-        cands.append(orig_url.replace(f"//{host}", f"//www.{host}"))
-
-    # 2. Espejos y dominios alternativos específicos
+    # 1. Espejos y dominios alternativos específicos: para seriesdonghua solo seriesdonghua.com
     low_host = host.lower()
     if "seriesdonghua" in low_host:
-        for alt_d in (
-            "seriesdonghua.com",
-            "www.seriesdonghua.com",
-            "seriesdonghuas.com",
-            "seriesdonghua.top",
-            "seriesdonghua.video",
-            "seriesdonghua.lat",
-            "seriesdonghua.site",
-            "seriesdonghua.tv",
-            "seriesdonghua.org",
-            "seriesdonghua.net",
-            "seriesdonghua.gg",
-            "seriesdonghua.io",
-            "seriesdonghua.la",
-            "seriesdonghua.me",
-        ):
-            alt_url = re.sub(r"://(?:www\.)?seriesdonghua\.[a-z]{2,6}", f"://{alt_d}", orig_url, flags=re.IGNORECASE)
-            if alt_url not in cands:
-                cands.append(alt_url)
-    elif "donghualife" in low_host:
-        for tld in (".com", ".net", ".gg", ".org", ".la", ".top", ".site"):
-            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
-            if alt_host != host:
-                alt_url = orig_url.replace(host, alt_host)
-                if alt_url not in cands:
-                    cands.append(alt_url)
+        canonical = re.sub(
+            r"://(?:[a-z0-9-]+\.)*seriesdonghuas?\.[a-z]{2,6}",
+            "://seriesdonghua.com",
+            orig_url,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        return [orig_url] if canonical == orig_url else [orig_url, canonical]
+
+    # 2. Variantes con www. y sin www. (sin añadir www. si ya tiene subdominio como old., m., etc.)
+    if low_host.startswith("www."):
+        naked = host[4:]
+        cands.append(orig_url.replace(f"//{host}", f"//{naked}", 1))
+    elif not _has_subdomain(host):
+        cands.append(orig_url.replace(f"//{host}", f"//www.{host}", 1))
     return cands
 
 
@@ -669,6 +727,8 @@ async def sniff_web_media(
                 uniq_rules = list(dict.fromkeys(doh_rules))
                 pw_args.append(f"--host-resolver-rules={','.join(uniq_rules)}")
 
+            active_proxy = net_guard.get_active_proxy(url)
+            pw_proxy = net_guard.playwright_proxy_config(active_proxy)
             launch_kwargs: dict[str, Any] = {
                 "headless": True,
                 "env": safe_env,
@@ -679,6 +739,8 @@ async def sniff_web_media(
                 "ignore_https_errors": True,
                 "args": pw_args,
             }
+            if pw_proxy is not None:
+                launch_kwargs["proxy"] = pw_proxy
             if exe_path is not None and os.path.exists(exe_path):
                 launch_kwargs["executable_path"] = str(exe_path)
 
@@ -713,6 +775,10 @@ async def sniff_web_media(
                 await context.add_init_script(
                     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
+                saved_pw_cookies = net_guard.get_cookie_list_for_url(url)
+                if saved_pw_cookies:
+                    with contextlib.suppress(Exception):
+                        await context.add_cookies(saved_pw_cookies)
                 page = context.pages[0] if context.pages else await context.new_page()
                 pending_tasks: set[asyncio.Task[Any]] = set()
 
@@ -748,7 +814,7 @@ async def sniff_web_media(
                         req_hdrs = getattr(resp.request, "headers", None) or {}
                         _add_media(r_url, req_hdrs)
                         return
-                    if resp.status < 400 and any(k in ctype.lower() for k in ("json", "javascript", "text/html")):
+                    if 200 <= resp.status < 300 and any(k in ctype.lower() for k in ("json", "javascript", "text/html")):
                         try:
                             clen = int(hdrs.get("content-length") or 0)
                         except ValueError:
@@ -759,7 +825,7 @@ async def sniff_web_media(
                                 if len(body) <= 300_000:
                                     _scan_text_for_sources(body)
                             except Exception:
-                                logger.warning("Error leyendo cuerpo de respuesta en sniffer", exc_info=True)
+                                logger.debug("Error leyendo cuerpo de respuesta en sniffer", exc_info=True)
 
                 page.on("request", _on_req)
                 page.on("response", lambda resp: _track_task(_on_resp(resp)))
@@ -767,9 +833,15 @@ async def sniff_web_media(
                 nav_success = False
                 last_nav_exc = None
                 for cand_u in _get_domain_fallbacks(url):
+                    if not await _host_resolves_dns(cand_u):
+                        logger.debug("Saltando %s: DNS no resuelve.", cand_u[:60])
+                        last_nav_exc = RuntimeError(f"DNS no resuelve para {urlparse(cand_u).hostname or cand_u}")
+                        continue
                     try:
                         cand_u = _validate_external_url(cand_u)
+                        await net_guard.acquire_domain_slot(cand_u)
                         await page.goto(cand_u, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                        net_guard.report_domain_success(cand_u)
                         nav_success = True
                         break
                     except ValueError as ssrf_exc:
@@ -779,6 +851,9 @@ async def sniff_web_media(
                         last_nav_exc = nav_exc
                         err_str = str(nav_exc).lower()
                         if _is_dns_error(nav_exc) or "net::err_" in err_str or "timeout" in err_str:
+                            net_guard.report_domain_block(cand_u, reason=str(nav_exc))
+                            if active_proxy:
+                                net_guard.rotate_proxy(active_proxy, reason=str(nav_exc))
                             logger.warning("Fallo al navegar a %s (%s), probando espejo alternativo...", cand_u[:60], nav_exc)
                             continue
                         raise
@@ -905,6 +980,8 @@ async def sniff_web_media(
                 if pending_tasks:
                     await asyncio.gather(*list(pending_tasks), return_exceptions=True)
                 captured_cookies = await context.cookies()
+                if captured_cookies:
+                    net_guard.update_cookies(url, captured_cookies)
             finally:
                 await context.close()
     finally:

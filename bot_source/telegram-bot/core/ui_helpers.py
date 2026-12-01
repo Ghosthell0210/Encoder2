@@ -627,7 +627,23 @@ def build_admin_keyboard(
             ],
             [
                 InlineKeyboardButton("🔄 Actualizar GitHub", callback_data="adm:update"),
+                InlineKeyboardButton("♻️ Reiniciar Bot", callback_data="adm:restart"),
+            ],
+            [
                 InlineKeyboardButton("🔁 Refrescar", callback_data="adm:refresh"),
+            ],
+        ]
+    )
+
+
+def build_restart_confirm_keyboard(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("♻️ Confirmar y forzar reinicio", callback_data=f"adm:restart_confirm:{token}"),
+            ],
+            [
+                InlineKeyboardButton("❌ Cancelar", callback_data=f"adm:restart_cancel:{token}"),
             ],
         ]
     )

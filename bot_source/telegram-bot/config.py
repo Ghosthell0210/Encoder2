@@ -246,6 +246,9 @@ class BotConfig:
 
     progress_interval_sec: float = 3.5
     live_monitor_interval_sec: int = 180
+    web_proxy_pool: str = ""
+    domain_min_delay_sec: float = 2.5
+    domain_max_backoff_sec: float = 45.0
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -365,4 +368,7 @@ class BotConfig:
             db_path=db_path,
             progress_interval_sec=max(2.0, _env_float("PROGRESS_INTERVAL_SEC", 3.5)),
             live_monitor_interval_sec=max(45, _env_int("LIVE_MONITOR_INTERVAL_SEC", 180)),
+            web_proxy_pool=_env_str("WEB_PROXY_POOL") or _env_str("WEB_PROXY"),
+            domain_min_delay_sec=max(0.0, min(30.0, _env_float("DOMAIN_MIN_DELAY_SEC", 2.5))),
+            domain_max_backoff_sec=max(5.0, min(300.0, _env_float("DOMAIN_MAX_BACKOFF_SEC", 45.0))),
         )

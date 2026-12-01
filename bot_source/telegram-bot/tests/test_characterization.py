@@ -147,6 +147,10 @@ from sites import registry as sites_registry  # noqa: E402
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 DONGHUALIFE_EPISODE_FIXTURE = FIXTURES_DIR / "donghualife_episode.html"
 DONGHUALIFE_EPISODE_URL = "https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x1"
+SERIESDONGHUA_SERIE_FIXTURE = FIXTURES_DIR / "seriesdonghua_serie.html"
+SERIESDONGHUA_SERIE_URL = "https://seriesdonghua.com/doupo-cangqiong-7/"
+SERIESDONGHUA_EP114_FIXTURE = FIXTURES_DIR / "seriesdonghua_episodio_114.html"
+SERIESDONGHUA_EP114_URL = "https://seriesdonghua.com/doupo-cangqiong-7-episodio-114/"
 
 
 class TestCharacterization(unittest.TestCase):
@@ -244,6 +248,120 @@ class TestCharacterization(unittest.TestCase):
         )
         self.assertEqual(iframes, ["https://rumble.com/embed/v75s1xa/?pub=4m2typ"])
         self.assertEqual(media_hits, [])
+
+    def test_seriesdonghua_serie_and_ep114_fixtures_characterization(self) -> None:
+        import re
+
+        self.assertTrue(
+            SERIESDONGHUA_SERIE_FIXTURE.is_file(),
+            f"Falta fixture HTML en {SERIESDONGHUA_SERIE_FIXTURE}",
+        )
+        self.assertTrue(
+            SERIESDONGHUA_EP114_FIXTURE.is_file(),
+            f"Falta fixture HTML en {SERIESDONGHUA_EP114_FIXTURE}",
+        )
+        serie_html = SERIESDONGHUA_SERIE_FIXTURE.read_text(encoding="utf-8")
+        ep114_html = SERIESDONGHUA_EP114_FIXTURE.read_text(encoding="utf-8")
+        self.assertIn("Doupo Cangqiong 7", serie_html)
+        self.assertIn("Atrapados en el Reino de la Muerte", ep114_html)
+
+        # 1) Parsing URL y links de la página de serie
+        self.assertTrue(series_extractor.is_likely_series_url(SERIESDONGHUA_SERIE_URL))
+        s_slug, s_season, s_ep, s_title = series_extractor.parse_series_season_episode(
+            SERIESDONGHUA_SERIE_URL
+        )
+        self.assertEqual((s_slug, s_season, s_ep, s_title), ("doupo-cangqiong", 7, None, "Doupo Cangqiong"))
+
+        s_disp, s_pages, s_eps = series_extractor._parse_catalog_links_from_html(
+            SERIESDONGHUA_SERIE_URL,
+            serie_html,
+            base_series_slug=s_slug,
+            base_series_title=s_title,
+            fallback_season=s_season,
+        )
+        self.assertEqual(s_disp, "Doupo Cangqiong")
+        self.assertEqual(s_pages, [])
+        self.assertEqual(len(s_eps), 114)
+        self.assertEqual(sorted(e.episode for e in s_eps), list(range(1, 115)))
+
+        # 2) Parsing URL y links de la página del episodio 114
+        self.assertTrue(series_extractor.is_likely_series_url(SERIESDONGHUA_EP114_URL))
+        e_slug, e_season, e_ep, e_title = series_extractor.parse_series_season_episode(
+            SERIESDONGHUA_EP114_URL
+        )
+        self.assertEqual((e_slug, e_season, e_ep, e_title), ("doupo-cangqiong", 7, 114, "Doupo Cangqiong"))
+
+        e_disp, e_pages, e_eps = series_extractor._parse_catalog_links_from_html(
+            SERIESDONGHUA_EP114_URL,
+            ep114_html,
+            base_series_slug=e_slug,
+            base_series_title=e_title,
+            fallback_season=e_season,
+        )
+        self.assertEqual(e_disp, "Doupo Cangqiong")
+        self.assertEqual(e_pages, [(7, "https://seriesdonghua.com/doupo-cangqiong-7/")])
+        self.assertEqual(sorted(e.episode for e in e_eps), [113, 114])
+
+        # 3) Flujo completo extract_series_catalog desde episodio 114 y desde serie
+        orig_fetch = series_extractor._fetch_page_html
+
+        async def _fake_fetch(target_url: str, bin_dir=None):
+            norm = target_url.rstrip("/")
+            if norm == SERIESDONGHUA_SERIE_URL.rstrip("/"):
+                return serie_html, {"Referer": SERIESDONGHUA_SERIE_URL}, []
+            if norm == SERIESDONGHUA_EP114_URL.rstrip("/"):
+                return ep114_html, {"Referer": SERIESDONGHUA_EP114_URL}, []
+            return "", {}, []
+
+        series_extractor._fetch_page_html = _fake_fetch
+        try:
+            cat_from_ep = asyncio.run(series_extractor.extract_series_catalog(SERIESDONGHUA_EP114_URL))
+            cat_from_serie = asyncio.run(series_extractor.extract_series_catalog(SERIESDONGHUA_SERIE_URL))
+        finally:
+            series_extractor._fetch_page_html = orig_fetch
+
+        assert cat_from_ep is not None and cat_from_serie is not None
+        self.assertEqual(cat_from_ep.series_title, "Doupo Cangqiong")
+        self.assertEqual(cat_from_ep.series_url, "https://seriesdonghua.com/doupo-cangqiong-7/")
+        self.assertEqual(len(cat_from_ep.seasons), 1)
+        self.assertEqual(cat_from_ep.seasons[0].season_number, 7)
+        self.assertEqual(cat_from_ep.total_episodes, 114)
+        self.assertEqual([e.episode for e in cat_from_ep.seasons[0].episodes], list(range(1, 115)))
+        assert cat_from_ep.current_episode is not None
+        self.assertEqual(
+            cat_from_ep.current_episode.formatted_filename("mp4"),
+            "Doupo Cangqiong - T07E114.mp4",
+        )
+        self.assertEqual(cat_from_serie.total_episodes, 114)
+        self.assertIsNone(cat_from_serie.current_episode)
+
+        # 4) Reproductor del episodio 114: sin iframe ni m3u8 estático; carga dinámica vía POST /api/player/get-server
+        iframes = [
+            u for u in web_sniffer._IFRAME_SRC_RE.findall(ep114_html)
+            if web_sniffer._is_video_embed_url(u, SERIESDONGHUA_EP114_URL)
+        ]
+        media_hits = sorted(
+            set(web_sniffer._MEDIA_URL_IN_TEXT_RE.findall(ep114_html)),
+            key=web_sniffer._rank_media_url,
+        )
+        self.assertEqual(iframes, [])
+        self.assertEqual(media_hits, [])
+        self.assertIn("fetch('/api/player/get-server'", ep114_html)
+        self.assertIn('name="csrf-token"', ep114_html)
+        tabs = re.findall(
+            r'class="server-tab-btn[^"]*"\s+data-video-id="(\d+)"\s+data-server-index="(\d+)"[^>]*>.*?<span>([^<]+)</span>',
+            ep114_html,
+            re.S,
+        )
+        self.assertEqual(
+            tabs,
+            [
+                ("15754", "0", "Dailymotion"),
+                ("15754", "1", "OK.ru"),
+                ("15754", "2", "Rumble"),
+                ("15754", "3", "VOE"),
+            ],
+        )
 
     def test_uploader_uses_site_handler_only_when_registered(self) -> None:
         class _DummySiteHandler(sites_base.SiteHandler):

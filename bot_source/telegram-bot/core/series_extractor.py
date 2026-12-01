@@ -14,8 +14,14 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import aiohttp
 
+from core import net_guard
 from core.ffmpeg_bootstrap import has_curl_cffi
-from core.web_sniffer import sniff_web_media
+from core.web_sniffer import (
+    _get_domain_fallbacks,
+    _host_resolves_dns,
+    clear_failed_dns_cache,
+    sniff_web_media,
+)
 
 logger = logging.getLogger("hydrocompress.series")
 
@@ -531,96 +537,140 @@ _CF_BLOCK_MARKERS = (
 )
 
 
-def _get_domain_fallbacks(orig_url: str) -> list[str]:
-    """Genera URLs alternativas con espejos de dominio y variantes www/no-www para superar caídas y bloqueos de DNS."""
-    p = urlparse(orig_url)
-    host = p.hostname or ""
-    cands = [orig_url]
-    if not host:
-        return cands
-
-    # 1. Variantes con www. y sin www.
-    if host.startswith("www."):
-        naked = host[4:]
-        cands.append(orig_url.replace(f"//{host}", f"//{naked}"))
-    else:
-        cands.append(orig_url.replace(f"//{host}", f"//www.{host}"))
-
-    # 2. Espejos y dominios alternativos específicos
-    low_host = host.lower()
-    if "seriesdonghua" in low_host:
-        for alt_d in (
-            "seriesdonghua.com",
-            "www.seriesdonghua.com",
-            "seriesdonghuas.com",
-            "seriesdonghua.top",
-            "seriesdonghua.video",
-            "seriesdonghua.lat",
-            "seriesdonghua.site",
-            "seriesdonghua.tv",
-            "seriesdonghua.org",
-            "seriesdonghua.net",
-            "seriesdonghua.gg",
-            "seriesdonghua.io",
-            "seriesdonghua.la",
-            "seriesdonghua.me",
-        ):
-            alt_url = re.sub(r"://(?:www\.)?seriesdonghua\.[a-z]{2,6}", f"://{alt_d}", orig_url, flags=re.IGNORECASE)
-            if alt_url not in cands:
-                cands.append(alt_url)
-    elif "donghualife" in low_host:
-        for tld in (".com", ".net", ".gg", ".org", ".la", ".top", ".site"):
-            alt_host = re.sub(r"\.[a-z]{2,6}$", tld, host, flags=re.IGNORECASE)
-            if alt_host != host:
-                alt_url = orig_url.replace(host, alt_host)
-                if alt_url not in cands:
-                    cands.append(alt_url)
-    return cands
+def _parse_retry_after(raw_val: str | None) -> float | None:
+    clean = str(raw_val or "").strip()
+    if clean.isdigit():
+        return float(clean)
+    return None
 
 
 async def _fetch_page_html(
     url: str,
     bin_dir: Path | None = None,
 ) -> tuple[str, dict[str, str], list[dict[str, Any]]]:
-    """Obtiene HTML con curl-cffi / aiohttp y recurre a Playwright si el sitio bloquea o es JS (con espejos de dominio)."""
+    """Obtiene HTML con pacing por dominio, cookies de sesión, proxy opcional y rescate Playwright."""
     hdrs = {
         "User-Agent": _UA,
         "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7",
     }
 
     for cand_url in _get_domain_fallbacks(url):
-        if has_curl_cffi():
-            try:
-                from curl_cffi.requests import AsyncSession
+        if not await _host_resolves_dns(cand_url):
+            logger.debug("Saltando %s: DNS no resuelve.", cand_url[:60])
+            continue
 
-                async with AsyncSession(impersonate="chrome", timeout=22) as sess:
-                    resp = await sess.get(cand_url, headers=hdrs, allow_redirects=True)
-                    txt = resp.text or ""
-                    low_txt = txt.lower()
-                    if resp.status_code < 400 and len(txt) > 500 and not any(m in low_txt for m in _CF_BLOCK_MARKERS) and not _is_error_page_html(txt):
-                        cookies = [
-                            {"name": k, "value": v, "domain": urlparse(cand_url).hostname or "", "path": "/"}
-                            for k, v in resp.cookies.items()
-                        ]
-                        return txt, {**hdrs, "Referer": str(resp.url)}, cookies
-            except Exception as exc:
-                logger.debug("curl_cffi fetch series falló en %s: %s", cand_url[:60], exc)
+        proxies_total = max(1, len(net_guard.get_net_guard().list_proxies()))
+        max_proxy_hops = min(3, proxies_total)
+        blocked_or_challenged = False
 
-        try:
-            timeout = aiohttp.ClientTimeout(total=20)
-            async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
-                async with sess.get(cand_url, allow_redirects=True) as resp:
-                    txt = await resp.text(errors="replace")
-                    low_txt = txt.lower()
-                    if resp.status < 400 and len(txt) > 500 and not any(m in low_txt for m in _CF_BLOCK_MARKERS) and not _is_error_page_html(txt):
-                        return txt, {**hdrs, "Referer": str(resp.url)}, []
-        except Exception as exc:
-            logger.debug("aiohttp fetch series falló en %s: %s", cand_url[:60], exc)
+        for _hop in range(max_proxy_hops):
+            active_proxy = net_guard.get_active_proxy(cand_url)
+            jar_cookies = net_guard.get_cookies_for_url(cand_url)
+            await net_guard.acquire_domain_slot(cand_url)
+            blocked_or_challenged = False
+
+            if has_curl_cffi():
+                try:
+                    from curl_cffi.requests import AsyncSession
+
+                    async with AsyncSession(impersonate="chrome", timeout=22) as sess:
+                        req_kw: dict[str, Any] = {
+                            "headers": hdrs,
+                            "cookies": jar_cookies or None,
+                            "allow_redirects": True,
+                        }
+                        if active_proxy:
+                            req_kw["proxy"] = active_proxy
+                        resp = await sess.get(cand_url, **req_kw)
+                        txt = resp.text or ""
+                        low_txt = txt.lower()
+                        is_cf = any(m in low_txt for m in _CF_BLOCK_MARKERS)
+                        if resp.status_code in {403, 429, 503} or is_cf:
+                            ra_sec = _parse_retry_after(resp.headers.get("Retry-After"))
+                            net_guard.report_domain_block(
+                                cand_url,
+                                status_code=resp.status_code,
+                                reason="Cloudflare/Rate-Limit",
+                                retry_after_sec=ra_sec,
+                            )
+                            blocked_or_challenged = True
+                            if active_proxy:
+                                net_guard.rotate_proxy(active_proxy, reason=f"HTTP {resp.status_code}")
+                                clear_failed_dns_cache(urlparse(cand_url).hostname or "")
+                                continue
+                        elif resp.status_code < 400 and len(txt) > 500 and not _is_error_page_html(txt):
+                            cookies = [
+                                {"name": k, "value": v, "domain": urlparse(cand_url).hostname or "", "path": "/"}
+                                for k, v in resp.cookies.items()
+                            ]
+                            if cookies:
+                                net_guard.update_cookies(cand_url, cookies)
+                            net_guard.report_domain_success(cand_url)
+                            return txt, {**hdrs, "Referer": str(resp.url)}, cookies
+                except Exception as exc:
+                    logger.debug("curl_cffi fetch series falló en %s: %s", cand_url[:60], exc)
+                    if active_proxy:
+                        net_guard.rotate_proxy(active_proxy, reason=str(exc))
+                        clear_failed_dns_cache(urlparse(cand_url).hostname or "")
+                        continue
+
+            if not blocked_or_challenged:
+                aiohttp_proxy = (
+                    active_proxy
+                    if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+                    else None
+                )
+                try:
+                    timeout = aiohttp.ClientTimeout(total=20)
+                    async with aiohttp.ClientSession(
+                        timeout=timeout,
+                        headers=hdrs,
+                        cookies=jar_cookies or None,
+                    ) as sess:
+                        get_kw: dict[str, Any] = {"allow_redirects": True}
+                        if aiohttp_proxy:
+                            get_kw["proxy"] = aiohttp_proxy
+                        async with sess.get(cand_url, **get_kw) as resp:
+                            txt = await resp.text(errors="replace")
+                            low_txt = txt.lower()
+                            is_cf = any(m in low_txt for m in _CF_BLOCK_MARKERS)
+                            if resp.status in {403, 429, 503} or is_cf:
+                                ra_sec = _parse_retry_after(resp.headers.get("Retry-After"))
+                                net_guard.report_domain_block(
+                                    cand_url,
+                                    status_code=resp.status,
+                                    reason="Cloudflare/Rate-Limit",
+                                    retry_after_sec=ra_sec,
+                                )
+                                blocked_or_challenged = True
+                                if active_proxy:
+                                    net_guard.rotate_proxy(active_proxy, reason=f"HTTP {resp.status}")
+                                    clear_failed_dns_cache(urlparse(cand_url).hostname or "")
+                                    continue
+                            elif resp.status < 400 and len(txt) > 500 and not _is_error_page_html(txt):
+                                resp_cookies = [
+                                    {"name": k, "value": v.value, "domain": urlparse(cand_url).hostname or "", "path": "/"}
+                                    for k, v in resp.cookies.items()
+                                ]
+                                if resp_cookies:
+                                    net_guard.update_cookies(cand_url, resp_cookies)
+                                net_guard.report_domain_success(cand_url)
+                                return txt, {**hdrs, "Referer": str(resp.url)}, resp_cookies
+                except Exception as exc:
+                    logger.debug("aiohttp fetch series falló en %s: %s", cand_url[:60], exc)
+                    if active_proxy:
+                        net_guard.rotate_proxy(active_proxy, reason=str(exc))
+                        clear_failed_dns_cache(urlparse(cand_url).hostname or "")
+                        continue
+            break
 
         # Respaldo Playwright Chromium (Cloudflare / JS dinámico)
         try:
             sniff = await sniff_web_media(cand_url, bin_dir=bin_dir, timeout_sec=28.0)
             if sniff.page_html and not _is_error_page_html(sniff.page_html, sniff.title):
+                if sniff.cookies:
+                    net_guard.update_cookies(cand_url, sniff.cookies)
+                net_guard.report_domain_success(cand_url)
                 return sniff.page_html, sniff.headers or hdrs, sniff.cookies
         except Exception as exc:
             logger.debug("Playwright fetch series falló en %s: %s", cand_url[:60], exc)
@@ -824,6 +874,9 @@ def _guess_parent_series_urls(
     return dedup[:4]
 
 
+_EXTRACT_CATALOG_TIMEOUT_SEC = 20.0
+
+
 async def extract_series_catalog(
     url: str,
     bin_dir: Path | None = None,
@@ -835,7 +888,18 @@ async def extract_series_catalog(
         pt, _ = parse_compucalitv_url(url)
         if pt in {"movies", "episodes"}:
             return None
-        post = await fetch_compucalitv_post(url)
+        try:
+            post = await asyncio.wait_for(
+                fetch_compucalitv_post(url),
+                timeout=_EXTRACT_CATALOG_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "extract_series_catalog agotó %.1fs en CompucaliTV (%s).",
+                _EXTRACT_CATALOG_TIMEOUT_SEC,
+                url[:60],
+            )
+            return None
         if not post or not post.episodes:
             return None
         by_season: dict[int, list[SeriesEpisode]] = {}
@@ -867,143 +931,173 @@ async def extract_series_catalog(
             seasons=seasons_ccv,
         ) if seasons_ccv else None
 
-    html_text, headers, cookies = await _fetch_page_html(url, bin_dir=bin_dir)
-    if not html_text:
-        return None
+    state: dict[str, Any] = {
+        "disp_title": "",
+        "series_url": url,
+        "headers": {},
+        "cookies": [],
+        "current_episode": None,
+        "direct_eps": [],
+        "candidate_season_pages": [],
+    }
 
-    in_slug, in_season, in_ep, in_title = parse_series_season_episode(url)
-    # Normaliza slug base quitando número final para emparejar Temporada 1 / 2 / 7
-    base_slug = re.sub(r"-\d{1,2}$", "", in_slug) if len(in_slug) > 4 else in_slug
-    if len(base_slug) < 3:
-        base_slug = in_slug
+    async def _collect() -> None:
+        html_text, headers, cookies = await _fetch_page_html(url, bin_dir=bin_dir)
+        if not html_text:
+            return
 
-    disp_title, candidate_season_pages, direct_eps = _parse_catalog_links_from_html(
-        url,
-        html_text,
-        base_series_slug=base_slug,
-        base_series_title=in_title,
-        fallback_season=in_season,
-    )
+        state["headers"] = headers
+        state["cookies"] = cookies
 
-    series_url = url
-    current_episode: SeriesEpisode | None = None
-    if in_ep is not None:
-        current_episode = SeriesEpisode(
-            series_title=disp_title,
-            season=in_season,
-            episode=in_ep,
-            episode_label=f"E{in_ep:02d}",
-            title=f"{disp_title} - T{in_season:02d}E{in_ep:02d}",
-            url=url,
+        in_slug, in_season, in_ep, in_title = parse_series_season_episode(url)
+        # Normaliza slug base quitando número final para emparejar Temporada 1 / 2 / 7
+        base_slug = re.sub(r"-\d{1,2}$", "", in_slug) if len(in_slug) > 4 else in_slug
+        if len(base_slug) < 3:
+            base_slug = in_slug
+
+        disp_title, candidate_season_pages, direct_eps = _parse_catalog_links_from_html(
+            url,
+            html_text,
+            base_series_slug=base_slug,
+            base_series_title=in_title,
+            fallback_season=in_season,
         )
-        # Si estamos en una página de episodio y descubrimos el enlace raíz de la serie/temporada, lo exploramos
-        same_season_parent = next((u for s, u in candidate_season_pages if s == in_season), None)
-        parent_candidates: list[str] = []
-        if same_season_parent:
-            parent_candidates.append(same_season_parent)
-        elif candidate_season_pages:
-            parent_candidates.append(candidate_season_pages[0][1])
-        if len(direct_eps) <= 4 or not parent_candidates:
-            for g_u in _guess_parent_series_urls(url, base_slug, in_season):
-                if g_u.rstrip("/") not in {u.rstrip("/") for u in parent_candidates}:
-                    parent_candidates.append(g_u)
+        state["disp_title"] = disp_title
+        state["candidate_season_pages"] = candidate_season_pages
+        state["direct_eps"] = direct_eps
 
-        for cand_parent in parent_candidates[:3]:
-            p_html, p_hdrs, p_cookies = await _fetch_page_html(cand_parent, bin_dir=bin_dir)
-            if not p_html:
-                continue
-            p_title, p_seasons, p_eps = _parse_catalog_links_from_html(
-                cand_parent,
-                p_html,
-                base_series_slug=base_slug,
-                base_series_title=disp_title,
-                fallback_season=in_season,
+        if in_ep is not None:
+            current_episode = SeriesEpisode(
+                series_title=disp_title,
+                season=in_season,
+                episode=in_ep,
+                episode_label=f"E{in_ep:02d}",
+                title=f"{disp_title} - T{in_season:02d}E{in_ep:02d}",
+                url=url,
             )
-            if p_eps or p_seasons:
-                series_url = cand_parent
-                headers = headers or p_hdrs
-                cookies = cookies or p_cookies
-                if p_title and not _is_generic_heading(p_title) and not _is_error_page_title(p_title):
-                    disp_title = p_title
-                for ep in p_eps:
-                    if all(e.url.rstrip("/") != ep.url.rstrip("/") for e in direct_eps):
-                        direct_eps.append(ep)
-                for s_num, s_u in p_seasons:
-                    if all(u.rstrip("/") != s_u.rstrip("/") for _, u in candidate_season_pages):
-                        candidate_season_pages.append((s_num, s_u))
-                # Explorar paginación de la página de serie (/page/2/, etc.)
-                for pg_u in _collect_pagination_urls(cand_parent, p_html):
-                    pg_html, _, _ = await _fetch_page_html(pg_u, bin_dir=bin_dir)
-                    if pg_html:
-                        _, _, pg_eps = _parse_catalog_links_from_html(
-                            pg_u,
-                            pg_html,
-                            base_series_slug=base_slug,
-                            base_series_title=disp_title,
-                            fallback_season=in_season,
-                        )
-                        for ep in pg_eps:
-                            if all(e.url.rstrip("/") != ep.url.rstrip("/") for e in direct_eps):
-                                direct_eps.append(ep)
-                if len(p_eps) > 1:
-                    break
-    else:
-        # Página de serie directa: revisar también paginación (/page/2/, etc.)
-        for pg_u in _collect_pagination_urls(url, html_text):
-            pg_html, _, _ = await _fetch_page_html(pg_u, bin_dir=bin_dir)
-            if pg_html:
-                _, _, pg_eps = _parse_catalog_links_from_html(
-                    pg_u,
-                    pg_html,
+            state["current_episode"] = current_episode
+            # Si estamos en una página de episodio y descubrimos el enlace raíz de la serie/temporada, lo exploramos
+            same_season_parent = next((u for s, u in candidate_season_pages if s == in_season), None)
+            parent_candidates: list[str] = []
+            if same_season_parent:
+                parent_candidates.append(same_season_parent)
+            elif candidate_season_pages:
+                parent_candidates.append(candidate_season_pages[0][1])
+            if len(direct_eps) <= 4 or not parent_candidates:
+                for g_u in _guess_parent_series_urls(url, base_slug, in_season):
+                    if g_u.rstrip("/") not in {u.rstrip("/") for u in parent_candidates}:
+                        parent_candidates.append(g_u)
+
+            for cand_parent in parent_candidates[:3]:
+                p_html, p_hdrs, p_cookies = await _fetch_page_html(cand_parent, bin_dir=bin_dir)
+                if not p_html:
+                    continue
+                p_title, p_seasons, p_eps = _parse_catalog_links_from_html(
+                    cand_parent,
+                    p_html,
                     base_series_slug=base_slug,
-                    base_series_title=disp_title,
+                    base_series_title=state["disp_title"],
                     fallback_season=in_season,
                 )
-                for ep in pg_eps:
-                    if all(e.url.rstrip("/") != ep.url.rstrip("/") for e in direct_eps):
-                        direct_eps.append(ep)
-
-    # Consultar páginas hermanas de otras temporadas (ej. Temporada 1, 2, ... 7) en paralelo controlado
-    sem = asyncio.Semaphore(3)
-    extra_season_pages = [
-        (s_num, s_u)
-        for s_num, s_u in candidate_season_pages[:12]
-        if s_u.rstrip("/") != series_url.rstrip("/") and s_u.rstrip("/") != url.rstrip("/")
-    ]
-
-    async def _fetch_sibling_season(s_num: int, s_url: str) -> list[SeriesEpisode]:
-        async with sem:
-            s_html, _, _ = await _fetch_page_html(s_url, bin_dir=bin_dir)
-            if not s_html:
-                return []
-            _, _, s_eps = _parse_catalog_links_from_html(
-                s_url,
-                s_html,
-                base_series_slug=base_slug,
-                base_series_title=disp_title,
-                fallback_season=s_num,
-            )
-            for pg_u in _collect_pagination_urls(s_url, s_html)[:4]:
+                if p_eps or p_seasons:
+                    state["series_url"] = cand_parent
+                    state["headers"] = state["headers"] or p_hdrs
+                    state["cookies"] = state["cookies"] or p_cookies
+                    if p_title and not _is_generic_heading(p_title) and not _is_error_page_title(p_title):
+                        state["disp_title"] = p_title
+                    for ep in p_eps:
+                        if all(e.url.rstrip("/") != ep.url.rstrip("/") for e in direct_eps):
+                            direct_eps.append(ep)
+                    for s_num, s_u in p_seasons:
+                        if all(u.rstrip("/") != s_u.rstrip("/") for _, u in candidate_season_pages):
+                            candidate_season_pages.append((s_num, s_u))
+                    # Explorar paginación de la página de serie (/page/2/, etc.)
+                    for pg_u in _collect_pagination_urls(cand_parent, p_html):
+                        pg_html, _, _ = await _fetch_page_html(pg_u, bin_dir=bin_dir)
+                        if pg_html:
+                            _, _, pg_eps = _parse_catalog_links_from_html(
+                                pg_u,
+                                pg_html,
+                                base_series_slug=base_slug,
+                                base_series_title=state["disp_title"],
+                                fallback_season=in_season,
+                            )
+                            for ep in pg_eps:
+                                if all(e.url.rstrip("/") != ep.url.rstrip("/") for e in direct_eps):
+                                    direct_eps.append(ep)
+                    if len(p_eps) > 1:
+                        break
+        else:
+            # Página de serie directa: revisar también paginación (/page/2/, etc.)
+            for pg_u in _collect_pagination_urls(url, html_text):
                 pg_html, _, _ = await _fetch_page_html(pg_u, bin_dir=bin_dir)
                 if pg_html:
                     _, _, pg_eps = _parse_catalog_links_from_html(
                         pg_u,
                         pg_html,
                         base_series_slug=base_slug,
-                        base_series_title=disp_title,
-                        fallback_season=s_num,
+                        base_series_title=state["disp_title"],
+                        fallback_season=in_season,
                     )
-                    s_eps.extend(pg_eps)
-            return s_eps
+                    for ep in pg_eps:
+                        if all(e.url.rstrip("/") != ep.url.rstrip("/") for e in direct_eps):
+                            direct_eps.append(ep)
 
-    if extra_season_pages:
-        sibling_results = await asyncio.gather(
-            *(_fetch_sibling_season(sn, su) for sn, su in extra_season_pages),
-            return_exceptions=True,
+        # Consultar páginas hermanas de otras temporadas (ej. Temporada 1, 2, ... 7) en paralelo controlado
+        sem = asyncio.Semaphore(3)
+        extra_season_pages = [
+            (s_num, s_u)
+            for s_num, s_u in candidate_season_pages[:12]
+            if s_u.rstrip("/") != state["series_url"].rstrip("/") and s_u.rstrip("/") != url.rstrip("/")
+        ]
+
+        async def _fetch_sibling_season(s_num: int, s_url: str) -> None:
+            async with sem:
+                s_html, _, _ = await _fetch_page_html(s_url, bin_dir=bin_dir)
+                if not s_html:
+                    return
+                _, _, s_eps = _parse_catalog_links_from_html(
+                    s_url,
+                    s_html,
+                    base_series_slug=base_slug,
+                    base_series_title=state["disp_title"],
+                    fallback_season=s_num,
+                )
+                direct_eps.extend(s_eps)
+                for pg_u in _collect_pagination_urls(s_url, s_html)[:4]:
+                    pg_html, _, _ = await _fetch_page_html(pg_u, bin_dir=bin_dir)
+                    if pg_html:
+                        _, _, pg_eps = _parse_catalog_links_from_html(
+                            pg_u,
+                            pg_html,
+                            base_series_slug=base_slug,
+                            base_series_title=state["disp_title"],
+                            fallback_season=s_num,
+                        )
+                        direct_eps.extend(pg_eps)
+
+        if extra_season_pages:
+            await asyncio.gather(
+                *(_fetch_sibling_season(sn, su) for sn, su in extra_season_pages),
+                return_exceptions=True,
+            )
+
+    try:
+        await asyncio.wait_for(_collect(), timeout=_EXTRACT_CATALOG_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "extract_series_catalog agotó el límite de %.1fs (%s); devolviendo resultados parciales.",
+            _EXTRACT_CATALOG_TIMEOUT_SEC,
+            url[:60],
         )
-        for res in sibling_results:
-            if isinstance(res, list):
-                direct_eps.extend(res)
+
+    disp_title = state["disp_title"]
+    series_url = state["series_url"]
+    headers = state["headers"]
+    cookies = state["cookies"]
+    current_episode: SeriesEpisode | None = state["current_episode"]
+    direct_eps: list[SeriesEpisode] = state["direct_eps"]
+    candidate_season_pages: list[tuple[int, str]] = state["candidate_season_pages"]
 
     if current_episode is not None:
         current_episode.series_title = disp_title

@@ -72,6 +72,7 @@ from hydrogram import Client, idle
 from hydrogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
 from config import BotConfig
+from core import net_guard
 from core.console_commands import console_command_loop
 from core.database import Database
 from core.ffmpeg_bootstrap import (
@@ -95,6 +96,8 @@ from core.uploader import DirectLinkStore
 from core.user_session import UserSessionManager
 from handlers.admin_handlers import register_admin_handlers
 from handlers.user_handlers import register_user_handlers
+from sites.registry import register_site_handler
+from sites.seriesdonghua import SeriesDonghuaHandler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -134,6 +137,9 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("usage", "Consumo real de RAM, CPU y disco por video"),
     BotCommand("logs", "Ver últimos errores o descargar bot.log"),
     BotCommand("update", "Actualizar el bot desde GitHub y reiniciar"),
+    BotCommand("restart", "Reiniciar el bot de forma segura"),
+    BotCommand("reiniciar", "Reiniciar el bot (avisa si hay trabajos en cola)"),
+    BotCommand("proxy", "Configurar o probar proxies anti-bloqueo"),
     BotCommand("audit", "Auditar salud de todos los módulos y plugins"),
     BotCommand("users", "Ver usuarios autorizados (lista blanca)"),
     BotCommand("adduser", "Autorizar usuario por ID"),
@@ -272,6 +278,19 @@ async def main() -> None:
         default_uploader=config.large_file_uploader,
     )
 
+    net_guard.get_net_guard().configure_limits(
+        min_delay_sec=config.domain_min_delay_sec,
+        max_backoff_sec=config.domain_max_backoff_sec,
+    )
+    saved_proxies = await db.get_setting("web_proxy_pool", "")
+    raw_proxy_pool = saved_proxies.strip() or config.web_proxy_pool
+    if raw_proxy_pool:
+        try:
+            configured_px = net_guard.configure_proxies(raw_proxy_pool)
+            logger.info("Pool de proxies web cargado (%d proxy/proxies).", len(configured_px))
+        except ValueError as exc:
+            logger.warning("Configuración de proxies web ignorada (%s).", exc)
+
     direct_store = DirectLinkStore(config)
     user_session = UserSessionManager(config)
 
@@ -345,6 +364,7 @@ async def main() -> None:
         on_restart_requested=_request_clean_restart,
     )
     register_user_handlers(app, config, db, queue_mgr, user_session, live_monitor=live_monitor)
+    register_site_handler(SeriesDonghuaHandler())
 
     await direct_store.start()
     await app.start()

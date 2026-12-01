@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import secrets
 import shutil
 import time
 from collections.abc import Awaitable, Callable
@@ -15,6 +16,7 @@ from hydrogram import Client, filters
 from hydrogram.types import CallbackQuery, Message
 
 from config import BotConfig
+from core import net_guard
 from core.database import Database
 from core.ffmpeg_bootstrap import ensure_playwright_chromium
 from core.git_updater import pull_from_github
@@ -25,6 +27,7 @@ from core.resource_monitor import quick_owner_telemetry, recommended_panel_specs
 from core.ui_helpers import (
     DIVIDER,
     build_admin_keyboard,
+    build_restart_confirm_keyboard,
     human_duration,
     human_size,
     safe_code,
@@ -32,6 +35,7 @@ from core.ui_helpers import (
     safe_reply_text,
 )
 from core.user_session import UserSessionManager
+from core.web_sniffer import clear_failed_dns_cache
 
 if TYPE_CHECKING:
     from core.self_healer import SelfHealingSupervisor
@@ -67,6 +71,12 @@ def register_admin_handlers(
         telem = quick_owner_telemetry(config.work_dir, queue_mgr.threads_per_job())
         heals = self_healer.stats.internal_restarts if self_healer else 0
         restarts = self_healer.stats.process_restarts if self_healer else 0
+        px_summary = net_guard.get_net_guard().proxy_status_summary()
+        px_label = (
+            f"ON ({px_summary['count']}: {px_summary['active_masked']})"
+            if px_summary["enabled"]
+            else "OFF (conexión directa)"
+        )
 
         text = (
             "🛠️ **Panel de Administración · HydroCompress**\n"
@@ -77,11 +87,65 @@ def register_admin_handlers(
             f"├ **RAM Host:** `{human_size(telem.ram_used_bytes)} / {human_size(telem.ram_total_bytes)}`\n"
             f"├ **Disco Libre:** `{human_size(telem.disk_free_bytes)}`\n"
             f"├ **Subida >2GB:** `{uploader}`\n"
+            f"├ **Proxies Web:** `{safe_code(px_label, 52)}`\n"
             f"├ **Cuenta Premium:** `{user_session.status_label()}`\n"
             f"└ **Auto-Reparación:** `{heals} internas · {restarts} proceso`"
         )
         kb = build_admin_keyboard(access_mode, max_jobs, threads, uploader, alerts)
         return text, kb
+
+    pending_restart_tokens: dict[str, float] = {}
+
+    def _prune_restart_tokens() -> None:
+        now = time.monotonic()
+        expired = [tok for tok, exp in pending_restart_tokens.items() if now >= exp]
+        for tok in expired:
+            pending_restart_tokens.pop(tok, None)
+
+    async def _trigger_restart_flow(target_msg: Message, *, force: bool = False, edit_target: bool = False) -> None:
+        if on_restart_requested is None:
+            reply_fn = safe_edit_text if edit_target else safe_reply_text
+            await reply_fn(target_msg, "⚠️ El reinicio limpio no está configurado en este entorno.")
+            return
+
+        active, pending = queue_mgr.get_queue_snapshot()
+        if (active or pending) and not force:
+            _prune_restart_tokens()
+            token = secrets.token_hex(4)
+            pending_restart_tokens[token] = time.monotonic() + 120.0
+            lines = [
+                "⚠️ **Hay trabajos en curso antes de reiniciar**",
+                f"`{DIVIDER}`",
+                f"├ **Activos:** `{len(active)}`",
+                f"└ **En espera:** `{len(pending)}`",
+            ]
+            if active:
+                lines.append("\n⚙️ **En ejecución ahora:**")
+                for job in active[:4]:
+                    lines.append(f"• `{job.job_id}` — `{safe_code(job.filename, 36)}` (`{safe_code(job.stage, 28)}`)")
+            lines.append(
+                "\nSi confirmas, se cancelarán los trabajos actuales y el bot se reiniciará de inmediato.\n"
+                "*(Atajo directo: `/restart force` o `/reiniciar forzar`)*"
+            )
+            kb = build_restart_confirm_keyboard(token)
+            if edit_target:
+                await safe_edit_text(target_msg, "\n".join(lines), reply_markup=kb, disable_web_page_preview=True)
+            else:
+                await safe_reply_text(target_msg, "\n".join(lines), reply_markup=kb, disable_web_page_preview=True)
+            return
+
+        clear_failed_dns_cache()
+        notice = (
+            "♻️ **Forzando reinicio del bot ahora...**"
+            if (active or pending)
+            else "♻️ **Reiniciando bot ahora...**"
+        )
+        if edit_target:
+            await safe_edit_text(target_msg, notice)
+        else:
+            await safe_reply_text(target_msg, notice)
+        await asyncio.sleep(0.6)
+        await on_restart_requested()
 
     @app.on_message(filters.command("admin"))
     async def cmd_admin(_client: Client, message: Message) -> None:
@@ -218,6 +282,110 @@ def register_admin_handlers(
         if on_restart_requested is not None:
             await asyncio.sleep(0.8)
             await on_restart_requested()
+
+    @app.on_message(filters.command(["restart", "reiniciar"]))
+    async def cmd_restart(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            return
+        args = [a.strip().lower() for a in (message.text or "").split()[1:]]
+        force = any(a in {"force", "forzar", "-f", "ahora", "now", "yes", "si", "sí"} for a in args)
+        await _trigger_restart_flow(message, force=force, edit_target=False)
+
+    @app.on_message(filters.command("proxy"))
+    async def cmd_proxy(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            return
+        raw_text = (message.text or "").strip()
+        parts = raw_text.split(None, 2)
+        sub = parts[1].lower() if len(parts) >= 2 else ""
+        arg = parts[2].strip() if len(parts) >= 3 else ""
+
+        if not sub or sub in {"status", "estado", "list"}:
+            summary = net_guard.get_net_guard().proxy_status_summary()
+            if not summary["enabled"]:
+                await safe_reply_text(
+                    message,
+                    "🌐 **Pool de Proxies Web: OFF** *(conexión directa)*\n"
+                    f"`{DIVIDER}`\n"
+                    "• `/proxy add http://user:pass@ip:puerto`\n"
+                    "• `/proxy set socks5://ip:1080,http://ip2:8080`\n"
+                    "• `/proxy test` · `/proxy off`",
+                )
+                return
+            lines = [
+                f"🌐 **Pool de Proxies Web ({summary['count']} configurado/s)**",
+                f"`{DIVIDER}`",
+            ]
+            for idx, item in enumerate(summary["proxies"], start=1):
+                mark = "🟢" if item["is_active"] else ("⏸️" if item["in_cooldown"] else "⚪")
+                lines.append(
+                    f"{mark} `#{idx}` `{safe_code(item['masked'], 64)}` *(fallos: {item['failures']})*"
+                )
+            lines.append("\n*(Usa `/proxy test`, `/proxy add <url>`, `/proxy off`)*")
+            await safe_reply_text(message, "\n".join(lines), disable_web_page_preview=True)
+            return
+
+        if sub in {"off", "clear", "disable", "desactivar", "borrar"}:
+            net_guard.clear_proxies()
+            await db.set_setting("web_proxy_pool", "")
+            clear_failed_dns_cache()
+            await safe_reply_text(message, "🔌 **Proxies web desactivados.** Volviendo a conexión directa.")
+            return
+
+        if sub in {"test", "probar", "check"}:
+            target = arg or (net_guard.get_active_proxy() or "")
+            if not target:
+                await safe_reply_text(message, "ℹ️ No hay ningún proxy configurado. Usa `/proxy add <url>`.")
+                return
+            try:
+                valid = net_guard.validate_proxy_url(target)
+            except ValueError as exc:
+                await safe_reply_text(message, f"⚠️ **Proxy inválido:** `{safe_code(exc, 160)}`")
+                return
+            wait = await safe_reply_text(
+                message,
+                f"🧪 **Probando proxy `{safe_code(net_guard.mask_proxy_url(valid), 64)}`...**",
+            )
+            ok, latency_ms, detail = await net_guard.test_proxy_connectivity(valid)
+            icon = "✅" if ok else "❌"
+            await safe_edit_text(
+                wait,
+                f"{icon} **Prueba de proxy:** `{safe_code(net_guard.mask_proxy_url(valid), 64)}`\n"
+                f"├ **Estado:** `{'Conectado' if ok else 'Error'}`\n"
+                f"├ **Latencia:** `{latency_ms} ms`\n"
+                f"└ **Detalle:** `{safe_code(detail, 140)}`",
+            )
+            return
+
+        if sub in {"set", "add"}:
+            if not arg:
+                await safe_reply_text(message, f"Uso: `/proxy {sub} http://user:pass@ip:puerto`")
+                return
+            try:
+                if sub == "add":
+                    existing = net_guard.get_net_guard().list_proxies()
+                    new_items = net_guard.parse_proxy_list(arg)
+                    combined = list(dict.fromkeys([*existing, *new_items]))
+                    configured = net_guard.configure_proxies(combined)
+                else:
+                    configured = net_guard.configure_proxies(arg)
+            except ValueError as exc:
+                await safe_reply_text(message, f"⚠️ **Proxy inválido:** `{safe_code(exc, 180)}`")
+                return
+            await db.set_setting("web_proxy_pool", ",".join(configured))
+            clear_failed_dns_cache()
+            masked_list = ", ".join(net_guard.mask_proxy_url(p) for p in configured[:5])
+            await safe_reply_text(
+                message,
+                f"✅ **Proxies actualizados ({len(configured)}):** `{safe_code(masked_list, 180)}`",
+                disable_web_page_preview=True,
+            )
+            return
+
+        await safe_reply_text(
+            message,
+            "Uso de `/proxy`: `/proxy`, `/proxy add <url>`, `/proxy set <urls>`, `/proxy test`, `/proxy off`.",
+        )
 
     @app.on_message(filters.command("users"))
     async def cmd_users(_client: Client, message: Message) -> None:
@@ -419,6 +587,27 @@ def register_admin_handlers(
         elif action == "update":
             await query.answer("Ejecutando /update...", show_alert=False)
             await cmd_update(_client, query.message)
+            return
+        elif action == "restart":
+            await query.answer()
+            await _trigger_restart_flow(query.message, force=False, edit_target=False)
+            return
+        elif action.startswith("restart_confirm:"):
+            token = action.split(":", 1)[1].strip()
+            _prune_restart_tokens()
+            if token not in pending_restart_tokens:
+                await query.answer("Confirmación expirada o ya usada.", show_alert=True)
+                return
+            pending_restart_tokens.pop(token, None)
+            await query.answer("Reiniciando bot...")
+            await _trigger_restart_flow(query.message, force=True, edit_target=True)
+            return
+        elif action.startswith("restart_cancel:"):
+            token = action.split(":", 1)[1].strip()
+            pending_restart_tokens.pop(token, None)
+            await query.answer("Reinicio cancelado.")
+            with contextlib.suppress(Exception):
+                await safe_edit_text(query.message, "❎ **Reinicio cancelado.** La cola continúa normalmente.")
             return
 
         text, kb = await _render_admin_panel()
