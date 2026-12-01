@@ -57,6 +57,7 @@ from core.ui_helpers import (
 from core.uploader import (
     DirectLinkStore,
     download_from_url,
+    is_non_video_file,
     record_livestream,
     upload_to_buzzheavier,
     upload_to_gofile,
@@ -307,6 +308,8 @@ class QueueManager:
         return quick_owner_telemetry(self.config.work_dir, self.threads_per_job())
 
     def _job_res_label(self, job: CompressionJob, info: MediaInfo | None = None) -> str:
+        if is_non_video_file(job.filename, job.source_url):
+            return "Documento"
         if info is not None and info.width > 0 and info.height > 0:
             if (
                 job.action_kind == "compress"
@@ -733,9 +736,13 @@ class QueueManager:
                         audio_lang=job.download_audio_lang or None,
                     )
                     if job.preserve_filename and job.filename:
-                        real_ext = input_path.suffix.lower()
-                        if real_ext not in {".mp4", ".mkv", ".webm", ".mov"}:
-                            real_ext = ".mp4"
+                        orig_ext = Path(job.filename).suffix.lower()
+                        real_ext = input_path.suffix.lower() or orig_ext
+                        if not is_non_video_file(job.filename, str(input_path)):
+                            if real_ext not in {".mp4", ".mkv", ".webm", ".mov"}:
+                                real_ext = ".mp4"
+                        elif not real_ext:
+                            real_ext = orig_ext
                         target_name = f"{Path(job.filename).stem}{real_ext}"
                         target_path = job_dir / target_name
                         if input_path != target_path:
@@ -751,12 +758,19 @@ class QueueManager:
             assert input_path is not None and input_path.is_file()
             in_size = input_path.stat().st_size
 
-            # 2) ANÁLISIS FFPROBE
-            info = await probe_media(input_path)
-            if info.file_size <= 0:
-                info.file_size = in_size
-
-            res_lbl = self._job_res_label(job, info)
+            # 2) ANÁLISIS FFPROBE (omitido para archivos no multimedia)
+            is_non_vid_input = is_non_video_file(job.filename, str(input_path))
+            if is_non_vid_input:
+                job.options.send_as_document = True
+                if job.action_kind not in {"leech", "record_live_raw"}:
+                    job.action_kind = "leech"
+                info = MediaInfo(path=input_path, file_size=in_size)
+                res_lbl = "Documento / Archivo"
+            else:
+                info = await probe_media(input_path)
+                if info.file_size <= 0:
+                    info.file_size = in_size
+                res_lbl = self._job_res_label(job, info)
             max_tg = (
                 TELEGRAM_PREMIUM_MAX_UPLOAD_BYTES
                 if (self.user_session.is_connected and self.user_session.is_premium)
@@ -1027,10 +1041,14 @@ class QueueManager:
                 # 6) ENTREGA FINAL
                 elapsed = time.monotonic() - t_start
                 saved_pct = ((in_size - out_size) / in_size * 100.0) if in_size > 0 and out_size <= in_size else 0.0
+                if is_non_video_file(job.filename, str(output_path)):
+                    meta_line = "• **Tipo:** `Documento / Archivo`"
+                else:
+                    meta_line = f"• **Resolución:** `{safe_code(res_lbl, 28)}`"
                 caption = (
                     f"✅ **{safe_code(job.filename, 64)}**\n"
                     f"• **Acción:** `{safe_code(action_label, 80)}`\n"
-                    f"• **Resolución:** `{safe_code(res_lbl, 28)}`\n"
+                    f"{meta_line}\n"
                     f"• **Peso:** `{human_size(in_size)}` → `{human_size(out_size)}` "
                     f"(`-{saved_pct:.1f}%`)\n"
                     f"• **Tiempo total:** `{human_duration(elapsed)}`"

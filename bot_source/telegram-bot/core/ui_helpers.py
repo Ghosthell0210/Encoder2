@@ -388,8 +388,14 @@ def build_url_quality_keyboard(
     has_chapters: bool = False,
     audio_tracks: list[AudioTrackOption] | None = None,
     selected_audio_lang: str = "",
+    is_non_video: bool = False,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
+    if is_non_video:
+        rows.append([InlineKeyboardButton("📥 Descargar (Leech · Documento)", callback_data=f"urlq:raw:{job_id}:0")])
+        rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"urlq:cancel:{job_id}")])
+        return InlineKeyboardMarkup(rows)
+
     if audio_tracks and len(audio_tracks) > 1:
         audio_row: list[InlineKeyboardButton] = []
         for tr in audio_tracks[:6]:

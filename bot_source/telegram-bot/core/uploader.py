@@ -71,6 +71,76 @@ _UA = (
 )
 
 
+_NON_VIDEO_EXTS = frozenset({
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst",
+    ".iso", ".img", ".bin", ".apk", ".xapk", ".exe", ".msi", ".deb", ".rpm",
+    ".dmg", ".pkg", ".pdf", ".epub", ".doc", ".docx", ".xls", ".xlsx",
+    ".ppt", ".pptx", ".txt", ".csv", ".json", ".xml", ".rom", ".sha256", ".md5",
+})
+
+_VIDEO_OR_AUDIO_EXTS = frozenset({
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".ts", ".m4v",
+    ".m3u8", ".mpd", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aac", ".m4a",
+})
+
+_HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+
+
+class HtmlInsteadOfFileError(RuntimeError):
+    """Se lanza cuando un enlace de descarga directa devuelve una página HTML en vez del archivo."""
+
+
+def is_non_video_file(filename: str = "", url: str = "", content_type: str = "") -> bool:
+    """Indica si el recurso corresponde a un archivo comprimido o documento (no video/audio)."""
+    for candidate in (filename, unquote(urlparse(url).path.rsplit("/", 1)[-1]) if url else ""):
+        clean = (candidate or "").strip().lower()
+        if not clean:
+            continue
+        suffix = Path(clean.split("?", 1)[0]).suffix.lower()
+        if suffix in _VIDEO_OR_AUDIO_EXTS:
+            return False
+        if suffix in _NON_VIDEO_EXTS:
+            return True
+    ctype = (content_type or "").split(";", 1)[0].strip().lower()
+    if ctype.startswith(("video/", "audio/")):
+        return False
+    if ctype in {
+        "application/zip",
+        "application/x-zip-compressed",
+        "application/x-rar-compressed",
+        "application/vnd.rar",
+        "application/x-7z-compressed",
+        "application/x-tar",
+        "application/gzip",
+        "application/x-gzip",
+        "application/x-bzip2",
+        "application/x-xz",
+        "application/x-iso9660-image",
+        "application/vnd.android.package-archive",
+        "application/pdf",
+        "application/epub+zip",
+        "text/plain",
+    }:
+        return True
+    return False
+
+
+def _looks_like_html_bytes(chunk: bytes) -> bool:
+    head = chunk.lstrip()[:96].lower()
+    if not head:
+        return False
+    return head.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml", b'{"status":"error'))
+
+
+def _html_error_message(url: str) -> str:
+    if "gofile.io" in (url or "").lower():
+        return (
+            "GoFile devolvió una página HTML en lugar del archivo real "
+            "(el enlace directo /download/web/ caducó o requiere la sesión original; usa el enlace gofile.io/d/...)."
+        )
+    return "El servidor devolvió una página HTML en lugar del archivo binario."
+
+
 @dataclass(slots=True)
 class UrlQualityOption:
     format_id: str
@@ -94,6 +164,7 @@ class UrlProbeResult:
     duration: float = 0.0
     is_live: bool = False
     is_direct_file: bool = False
+    is_non_video: bool = False
     direct_size: int = 0
     filename: str = ""
     extractor_key: str = ""
@@ -147,19 +218,28 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
     url = _validate_external_url(url)
     hdrs = {"User-Agent": _UA, **(headers or {})}
     timeout = aiohttp.ClientTimeout(total=15)
+    active_proxy = net_guard.get_active_proxy(url)
+    aiohttp_proxy = (
+        active_proxy
+        if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+        else None
+    )
     try:
         cur_url = url
         async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
             for _hop in range(8):
                 cur_url = _validate_external_url(cur_url)
-                async with sess.head(cur_url, allow_redirects=False) as resp:
+                head_kw: dict[str, Any] = {"allow_redirects": False}
+                if aiohttp_proxy:
+                    head_kw["proxy"] = aiohttp_proxy
+                async with sess.head(cur_url, **head_kw) as resp:
                     if resp.status in {301, 302, 303, 307, 308}:
                         loc = resp.headers.get("Location")
                         if not loc:
                             break
                         cur_url = _validate_external_url(urljoin(cur_url, loc))
                         continue
-                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                     clen = int(resp.headers.get("Content-Length") or 0)
                     disp = resp.headers.get("Content-Disposition") or ""
                     fname = ""
@@ -168,9 +248,29 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
                         fname = unquote(m.group(1).strip())
                     if not fname:
                         fname = unquote(urlparse(cur_url).path.rsplit("/", 1)[-1])
+                    if ctype in _HTML_CONTENT_TYPES:
+                        return False, 0, fname
                     is_media = (
                         ctype.startswith(("video/", "audio/", "application/octet-stream"))
-                        or any(fname.lower().endswith(ext) for ext in (".mp4", ".mkv", ".webm", ".avi", ".mov", ".zip", ".rar", ".7z"))
+                        or ctype in {
+                            "application/zip",
+                            "application/x-zip-compressed",
+                            "application/x-rar-compressed",
+                            "application/vnd.rar",
+                            "application/x-7z-compressed",
+                            "application/x-tar",
+                            "application/gzip",
+                            "application/x-gzip",
+                            "application/x-bzip2",
+                            "application/x-xz",
+                            "application/x-iso9660-image",
+                            "application/vnd.android.package-archive",
+                            "application/pdf",
+                        }
+                        or any(
+                            fname.lower().endswith(ext)
+                            for ext in (*_VIDEO_OR_AUDIO_EXTS, *_NON_VIDEO_EXTS)
+                        )
                     )
                     return is_media and resp.status < 400, clen, fname
     except ValueError:
@@ -662,28 +762,45 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             ext_res = await resolve_host_link(url)
             if ext_res:
                 ext_direct = _validate_external_url(ext_res.direct_url)
+                ext_fname = ext_res.filename or unquote(urlparse(ext_direct).path.rsplit("/", 1)[-1]) or host
+                ext_is_non_video = is_non_video_file(ext_fname, ext_direct)
                 return UrlProbeResult(
                     url=ext_direct,
-                    title=ext_res.filename or host,
+                    title=ext_fname,
                     is_direct_file=True,
+                    is_non_video=ext_is_non_video,
                     direct_size=ext_res.size_bytes,
-                    filename=ext_res.filename,
+                    filename=ext_fname,
                     extractor_key=host,
                     headers=ext_res.headers,
                 )
         except ValueError:
             raise
         except Exception as exc:
+            if host == "gofile":
+                logger.warning("Extractor gofile falló (%s): %s", url[:80], exc)
+                fallback_name = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]) or "gofile_file"
+                return UrlProbeResult(
+                    url=url,
+                    title=fallback_name,
+                    is_direct_file=True,
+                    is_non_video=is_non_video_file(fallback_name, url),
+                    filename=fallback_name,
+                    extractor_key="gofile",
+                )
             logger.debug("Extractor %s falló, probando yt-dlp/HEAD (%s)", host, exc)
 
     is_direct, size_b, fname = await _head_direct_url(url)
-    if is_direct:
+    if is_direct or is_non_video_file(fname, url):
+        resolved_name = fname or unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]) or "archivo_directo.mp4"
+        non_vid = is_non_video_file(resolved_name, url)
         return UrlProbeResult(
             url=url,
-            title=fname or "archivo_directo.mp4",
+            title=resolved_name,
             is_direct_file=True,
+            is_non_video=non_vid,
             direct_size=size_b,
-            filename=fname or "archivo_directo.mp4",
+            filename=resolved_name,
             extractor_key="http",
         )
 
@@ -848,6 +965,12 @@ async def _stream_direct_http_or_curl(
                             if resp.status_code >= 400:
                                 cur_url = ""
                                 break
+                            resp_ctype = (
+                                resp.headers.get("Content-Type") or resp.headers.get("content-type") or ""
+                            ).split(";", 1)[0].strip().lower()
+                            check_magic = out_path.suffix.lower() not in {".html", ".htm", ".txt", ".json", ".xml", ".svg"}
+                            if resp_ctype in _HTML_CONTENT_TYPES and out_path.suffix.lower() not in {".html", ".htm"}:
+                                raise HtmlInsteadOfFileError(_html_error_message(cur_url))
                             if resp.status_code == 200:
                                 mode = "wb"
                                 done = 0
@@ -857,12 +980,19 @@ async def _stream_direct_http_or_curl(
                             total = _parse_total(resp.headers, resp.status_code, done)
                             t0 = time.monotonic()
                             last_cb = 0.0
+                            first_chunk = done == 0
                             with out_path.open(mode) as fp:
                                 async for chunk in resp.aiter_content(chunk_size=256 * 1024):
                                     if cancel_event.is_set():
                                         raise JobCancelledError("Descarga cancelada por el usuario.")
                                     if not chunk:
                                         continue
+                                    if first_chunk:
+                                        first_chunk = False
+                                        if check_magic and _looks_like_html_bytes(chunk):
+                                            fp.close()
+                                            out_path.unlink(missing_ok=True)
+                                            raise HtmlInsteadOfFileError(_html_error_message(cur_url))
                                     fp.write(chunk)
                                     done += len(chunk)
                                     now = time.monotonic()
@@ -886,7 +1016,7 @@ async def _stream_direct_http_or_curl(
                         continue
                     if not cur_url:
                         break
-        except (JobCancelledError, ValueError):
+        except (JobCancelledError, ValueError, HtmlInsteadOfFileError):
             raise
         except Exception as exc:
             logger.debug("curl_cffi stream fallback a aiohttp (%s)", exc)
@@ -918,6 +1048,12 @@ async def _stream_direct_http_or_curl(
                         continue
                     if resp.status >= 400:
                         raise RuntimeError(f"Error HTTP {resp.status} al descargar enlace.")
+                    resp_ctype = (
+                        resp.headers.get("Content-Type") or resp.headers.get("content-type") or ""
+                    ).split(";", 1)[0].strip().lower()
+                    check_magic = out_path.suffix.lower() not in {".html", ".htm", ".txt", ".json", ".xml", ".svg"}
+                    if resp_ctype in _HTML_CONTENT_TYPES and out_path.suffix.lower() not in {".html", ".htm"}:
+                        raise HtmlInsteadOfFileError(_html_error_message(cur_url))
                     if resp.status == 200:
                         mode = "wb"
                         done = 0
@@ -930,12 +1066,19 @@ async def _stream_direct_http_or_curl(
                     total = _parse_total(resp.headers, resp.status, done)
                     t0 = time.monotonic()
                     last_cb = 0.0
+                    first_chunk = done == 0
                     with out_path.open(mode) as fp:
                         async for chunk in resp.content.iter_chunked(256 * 1024):
                             if cancel_event.is_set():
                                 raise JobCancelledError("Descarga cancelada por el usuario.")
                             if not chunk:
                                 continue
+                            if first_chunk:
+                                first_chunk = False
+                                if check_magic and _looks_like_html_bytes(chunk):
+                                    fp.close()
+                                    out_path.unlink(missing_ok=True)
+                                    raise HtmlInsteadOfFileError(_html_error_message(cur_url))
                             fp.write(chunk)
                             done += len(chunk)
                             now = time.monotonic()
@@ -1466,22 +1609,27 @@ async def download_from_url(
             raise RuntimeError(f"No se pudo descargar '{ayt_post.title}' desde AnimeYT ({tail_ayt}).")
 
     host = identify_file_host(url)
-
+    host_expected_size = 0
     if host:
         ext_res = await resolve_host_link(url)
         if ext_res:
             url = _validate_external_url(ext_res.direct_url)
             filename_hint = ext_res.filename or filename_hint
+            host_expected_size = int(ext_res.size_bytes or 0)
             extra_headers.update(ext_res.headers)
 
     safe_name = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in (filename_hint or "download.mp4")).strip(" .") or "download.mp4"
     cookies_file = write_netscape_cookies(cookies or [], dest_dir / "cookies.txt") if cookies else None
 
     is_direct, expected_size, head_name = await _head_direct_url(url, extra_headers)
-    if is_direct:
-        final_name = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in (filename_hint or head_name or "download.mp4")).strip(" .") or "download.mp4"
+    if is_direct or host == "gofile" or is_non_video_file(filename_hint or head_name, url):
+        fallback_url_name = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1])
+        final_name = "".join(
+            c if c.isalnum() or c in " -_.()[]" else "_"
+            for c in (filename_hint or head_name or fallback_url_name or "download.mp4")
+        ).strip(" .") or "download.mp4"
         return await _stream_direct_http_or_curl(
-            url, dest_dir / final_name, extra_headers, cancel_event, expected_size, on_progress
+            url, dest_dir / final_name, extra_headers, cancel_event, expected_size or host_expected_size, on_progress
         )
 
     ytdlp = await asyncio.to_thread(ensure_ytdlp, bin_dir)

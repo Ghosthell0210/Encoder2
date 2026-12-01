@@ -11,6 +11,7 @@ import shutil
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlparse
 
 from hydrogram import Client, filters
 from hydrogram.enums import ChatType
@@ -67,7 +68,7 @@ from core.ui_helpers import (
     safe_edit_text,
     safe_reply_text,
 )
-from core.uploader import UrlProbeResult, download_from_url, probe_url_info
+from core.uploader import UrlProbeResult, download_from_url, is_non_video_file, probe_url_info
 from core.user_session import UserSessionManager
 from core.web_sniffer import DetectedChapter, parse_episode_range, sniff_web_media
 
@@ -576,6 +577,10 @@ def register_user_handlers(
             return
         url = parts[1].strip()
         opts = await _load_user_opts(message.from_user.id)
+        is_doc_url = is_non_video_file("", url)
+        url_fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]).strip() if is_doc_url else ""
+        if is_doc_url:
+            opts.send_as_document = True
         job_id = secrets.token_hex(4)
         status_msg = await message.reply_text(f"⏳ **Encolando Leech (`{job_id}`)...**")
         job = CompressionJob(
@@ -584,7 +589,7 @@ def register_user_handlers(
             user_label=_user_label(message),
             chat_id=message.chat.id,
             status_message=status_msg,
-            filename="descarga_leech.mp4",
+            filename=url_fname or "descarga_leech.mp4",
             options=opts,
             source_url=url,
             action_kind="leech",
@@ -745,12 +750,18 @@ def register_user_handlers(
         opts: CompressionOptions,
         wait_msg: Message | None = None,
     ) -> None:
-        likely_series = is_likely_series_url(url) and not is_torrent_url(url) and not is_compucalitv_url(url) and not is_animeyt_url(url)
+        likely_series = (
+            is_likely_series_url(url)
+            and not is_torrent_url(url)
+            and not is_compucalitv_url(url)
+            and not is_animeyt_url(url)
+            and not is_non_video_file("", url)
+        )
         if wait_msg is None:
             wait = await anchor_msg.reply_text(
                 "🔎 **Analizando serie, temporadas y capítulos...**"
                 if likely_series
-                else "🔎 **Analizando enlace multimedia...**"
+                else "🔎 **Analizando enlace...**"
             )
         else:
             wait = wait_msg
@@ -758,7 +769,7 @@ def register_user_handlers(
                 wait,
                 "🔎 **Analizando serie, temporadas y capítulos...**"
                 if likely_series
-                else "🔎 **Analizando enlace multimedia...**",
+                else "🔎 **Analizando enlace...**",
             )
 
         if likely_series:
@@ -773,9 +784,13 @@ def register_user_handlers(
         headers: dict[str, str] = dict(probe.headers)
         cookies: list[dict[str, Any]] = list(probe.cookies)
         chosen_url = probe.url
+        is_non_video = bool(
+            probe.is_non_video or is_non_video_file(probe.filename or probe.title, chosen_url or url)
+        )
 
         if (
             not probe.is_direct_file
+            and not is_non_video
             and not probe.qualities
             and not probe.rescued_by_playwright
             and not is_torrent_url(url)
@@ -803,17 +818,23 @@ def register_user_handlers(
                         probe.title = sniff.title or probe.title
                     headers = headers or dict(probe.headers)
                     cookies = cookies or list(probe.cookies)
+                    is_non_video = bool(
+                        probe.is_non_video or is_non_video_file(probe.filename or probe.title, chosen_url or url)
+                    )
 
         job_id = secrets.token_hex(4)
         audio_tracks = list(getattr(probe, "audio_tracks", []) or [])
         default_audio_lang = audio_tracks[0].lang_code if len(audio_tracks) > 1 else ""
+        resolved_fname = probe.filename or probe.title or "video_url"
         pending_urls[job_id] = {
             "user_id": user_id,
             "user_label": user_label,
             "chat_id": chat_id,
             "url": chosen_url,
             "page_url": url,
-            "title": probe.title or "video_url",
+            "title": probe.title or resolved_fname,
+            "filename": resolved_fname,
+            "is_non_video": is_non_video,
             "duration": probe.duration,
             "is_live": probe.is_live,
             "headers": headers,
@@ -824,6 +845,24 @@ def register_user_handlers(
             "options": opts,
             "dedup_key": make_canonical_item_key(url, probe.media_id, probe.extractor_key),
         }
+
+        if is_non_video:
+            size_only_txt = human_size(probe.direct_size) if probe.direct_size > 0 else "N/D"
+            await safe_edit_text(
+                wait,
+                f"📦 **Archivo Detectado**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Archivo:** `{safe_code(resolved_fname, 64, fallback='archivo')}`\n"
+                f"├ **Peso:** `{size_only_txt}` · **Envío:** `Documento`\n"
+                f"└ **Confirma la descarga directa (Leech):**",
+                reply_markup=build_url_quality_keyboard(
+                    job_id,
+                    [],
+                    is_non_video=True,
+                ),
+                disable_web_page_preview=True,
+            )
+            return
 
         dur_txt = human_duration(probe.duration) if probe.duration > 0 else ("EN DIRECTO 🔴" if probe.is_live else "N/D")
         size_txt = f" · `{human_size(probe.direct_size)}`" if probe.direct_size > 0 else ""
@@ -1019,7 +1058,7 @@ def register_user_handlers(
                 "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "users", "adduser", "deluser", "purge", "cancelall",
-                "login", "cancellogin", "logout", "setdump",
+                "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy",
             ]
         )
     )
@@ -1391,30 +1430,47 @@ def register_user_handlers(
 
         max_h = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() and int(parts[3]) > 0 else None
         pending_urls.pop(job_id, None)
-        is_live = bool(ctx["is_live"])
-        akind: ActionKind = (
-            ("record_live_compress" if action == "comp" else "record_live_raw")
-            if is_live
-            else ("compress" if action == "comp" else "leech")
+        is_non_video = bool(
+            ctx.get("is_non_video")
+            or is_non_video_file(ctx.get("filename") or ctx.get("title", ""), ctx.get("url", ""))
         )
-        safe_title = "".join(c if c.isalnum() or c in " -_." else "_" for c in ctx["title"]).strip() or "video"
+        is_live = bool(ctx["is_live"]) and not is_non_video
+        akind: ActionKind = (
+            "leech"
+            if is_non_video
+            else (
+                ("record_live_compress" if action == "comp" else "record_live_raw")
+                if is_live
+                else ("compress" if action == "comp" else "leech")
+            )
+        )
+        raw_name = str(ctx.get("filename") or ctx.get("title") or ("archivo" if is_non_video else "video"))
+        safe_title = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in raw_name).strip(" .") or (
+            "archivo" if is_non_video else "video"
+        )
         base_opts: CompressionOptions = ctx["options"]
         job_opts = CompressionOptions.from_saved_dict(
             base_opts.to_dict(),
             watermark_text=base_opts.watermark_text,
             watermark_pos=base_opts.watermark_pos,
-            send_as_document=base_opts.send_as_document,
+            send_as_document=True if is_non_video else base_opts.send_as_document,
         )
-        selected_alang = str(ctx.get("audio_lang") or "")
+        selected_alang = "" if is_non_video else str(ctx.get("audio_lang") or "")
         if selected_alang:
             job_opts.preferred_audio_lang = selected_alang
+        if is_non_video:
+            max_h = None
+            job_filename = safe_title[:120]
+        else:
+            job_filename = f"{safe_title[:64]}.mp4"
         job = CompressionJob(
             job_id=job_id,
             user_id=ctx["user_id"],
             user_label=ctx["user_label"],
             chat_id=ctx["chat_id"],
             status_message=query.message,
-            filename=f"{safe_title[:64]}.mp4",
+            filename=job_filename,
+            preserve_filename=is_non_video,
             options=job_opts,
             source_url=ctx["url"],
             download_max_height=max_h,
@@ -1426,11 +1482,14 @@ def register_user_handlers(
             dedup_key=ctx["dedup_key"],
         )
         pos = await queue_mgr.enqueue(job)
-        clean_title_lbl = safe_code(safe_title, 44, fallback="video")
+        clean_title_lbl = safe_code(job_filename if is_non_video else safe_title, 44, fallback="archivo")
         audio_tag = f" · 🔊 {selected_alang}" if selected_alang else ""
+        doc_tag = " (Documento)" if is_non_video else ""
         await safe_edit_text(
             query.message,
-            f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{max_h}p`{audio_tag})" if max_h else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`{audio_tag}",
+            f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{max_h}p`{audio_tag})"
+            if max_h
+            else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`{doc_tag}{audio_tag}",
         )
         await query.answer("Enlace añadido a la cola.")
 

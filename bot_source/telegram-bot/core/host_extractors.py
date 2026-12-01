@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import aiohttp
 
+from core import net_guard
 from core.ffmpeg_bootstrap import has_curl_cffi
 
 logger = logging.getLogger("hydrocompress.hosts")
@@ -87,28 +89,49 @@ def identify_file_host(url: str) -> str | None:
 
 async def _http_get_text(url: str, headers: dict[str, str] | None = None) -> tuple[int, str, dict[str, str], str]:
     hdrs = {"User-Agent": _UA, **(headers or {})}
+    active_proxy = net_guard.get_active_proxy(url)
     if has_curl_cffi():
         try:
             from curl_cffi.requests import AsyncSession
 
             async with AsyncSession(impersonate="chrome", timeout=25) as sess:
-                resp = await sess.get(url, headers=hdrs, allow_redirects=True)
+                req_kw: dict = {"headers": hdrs, "allow_redirects": True}
+                if active_proxy:
+                    req_kw["proxy"] = active_proxy
+                resp = await sess.get(url, **req_kw)
                 return resp.status_code, resp.text, {k.lower(): v for k, v in resp.headers.items()}, str(resp.url)
         except Exception as exc:
             logger.debug("curl_cffi fallback a aiohttp en %s: %s", url[:60], exc)
 
+    aiohttp_proxy = (
+        active_proxy
+        if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+        else None
+    )
     timeout = aiohttp.ClientTimeout(total=25)
     async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
-        async with sess.get(url, allow_redirects=True) as resp:
+        get_kw: dict = {"allow_redirects": True}
+        if aiohttp_proxy:
+            get_kw["proxy"] = aiohttp_proxy
+        async with sess.get(url, **get_kw) as resp:
             text = await resp.text(errors="replace")
             return resp.status, text, {k.lower(): v for k, v in resp.headers.items()}, str(resp.url)
 
 
 async def _http_post_json(url: str, headers: dict[str, str] | None = None) -> dict:
     hdrs = {"User-Agent": _UA, **(headers or {})}
+    active_proxy = net_guard.get_active_proxy(url)
+    aiohttp_proxy = (
+        active_proxy
+        if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+        else None
+    )
     timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
-        async with sess.post(url) as resp:
+        post_kw: dict = {}
+        if aiohttp_proxy:
+            post_kw["proxy"] = aiohttp_proxy
+        async with sess.post(url, **post_kw) as resp:
             return await resp.json(content_type=None)
 
 
@@ -145,15 +168,42 @@ async def _extract_pixeldrain(url: str) -> ExtractedHostLink:
     return ExtractedHostLink(host="pixeldrain", direct_url=direct, filename=fname, size_bytes=size)
 
 
-async def _extract_gofile(url: str) -> ExtractedHostLink:
-    m = re.search(r"/d/([A-Za-z0-9_-]+)", urlparse(url).path)
-    if not m:
-        raise RuntimeError("URL de GoFile no válida.")
-    content_id = m.group(1)
+async def _get_gofile_token() -> str:
+    env_tok = os.getenv("GOFILE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
     acc = await _http_post_json("https://api.gofile.io/accounts")
     token = str((acc.get("data") or {}).get("token") or "")
     if not token:
         raise RuntimeError("No se pudo obtener token de invitado en GoFile.")
+    return token
+
+
+async def _extract_gofile(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    path = parsed.path or ""
+
+    # 1) Enlace directo CDN de GoFile (ej. https://store1.gofile.io/download/web/<uuid>/<archivo>)
+    if re.search(r"/download/(?:web/|direct/)?[A-Za-z0-9_-]+/.+", path):
+        token = await _get_gofile_token()
+        raw_name = unquote(path.rstrip("/").rsplit("/", 1)[-1]).strip() or "gofile_file"
+        return ExtractedHostLink(
+            host="gofile",
+            direct_url=url,
+            filename=raw_name,
+            headers={
+                "Cookie": f"accountToken={token}",
+                "Referer": "https://gofile.io/",
+                "Origin": "https://gofile.io",
+            },
+        )
+
+    # 2) Enlace estándar de carpeta/contenido (https://gofile.io/d/<content_id>)
+    m = re.search(r"/d/([A-Za-z0-9_-]+)", path)
+    if not m:
+        raise RuntimeError("URL de GoFile no válida.")
+    content_id = m.group(1)
+    token = await _get_gofile_token()
 
     _, txt, _, _ = await _http_get_text(
         f"https://api.gofile.io/contents/{content_id}?wt=4fd6sg89d7s6",
@@ -171,8 +221,12 @@ async def _extract_gofile(url: str) -> ExtractedHostLink:
     return ExtractedHostLink(
         host="gofile",
         direct_url=direct,
-        filename=str(first.get("name") or "gofile_video.mp4"),
-        headers={"Cookie": f"accountToken={token}", "Referer": "https://gofile.io/"},
+        filename=str(first.get("name") or "gofile_file"),
+        headers={
+            "Cookie": f"accountToken={token}",
+            "Referer": "https://gofile.io/",
+            "Origin": "https://gofile.io",
+        },
         size_bytes=int(first.get("size") or 0),
     )
 

@@ -309,7 +309,8 @@ def register_admin_handlers(
                     f"`{DIVIDER}`\n"
                     "• `/proxy add http://user:pass@ip:puerto`\n"
                     "• `/proxy set socks5://ip:1080,http://ip2:8080`\n"
-                    "• `/proxy test` · `/proxy off`",
+                    "• `/proxy test` · `/proxy off`\n"
+                    "*(Solo proxies web HTTP/HTTPS/SOCKS5; los enlaces `t.me/webproxy` son MTProto de Telegram y no aplican.)*",
                 )
                 return
             lines = [
@@ -340,7 +341,7 @@ def register_admin_handlers(
             try:
                 valid = net_guard.validate_proxy_url(target)
             except ValueError as exc:
-                await safe_reply_text(message, f"⚠️ **Proxy inválido:** `{safe_code(exc, 160)}`")
+                await safe_reply_text(message, f"⚠️ **Proxy inválido:** `{safe_code(exc, 260)}`")
                 return
             wait = await safe_reply_text(
                 message,
@@ -370,7 +371,7 @@ def register_admin_handlers(
                 else:
                     configured = net_guard.configure_proxies(arg)
             except ValueError as exc:
-                await safe_reply_text(message, f"⚠️ **Proxy inválido:** `{safe_code(exc, 180)}`")
+                await safe_reply_text(message, f"⚠️ **Proxy inválido:** `{safe_code(exc, 260)}`")
                 return
             await db.set_setting("web_proxy_pool", ",".join(configured))
             clear_failed_dns_cache()

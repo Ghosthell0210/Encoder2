@@ -52,6 +52,27 @@ def normalize_domain_key(url_or_host: str) -> str:
     return ".".join(parts[-2:])
 
 
+def is_mtproto_proxy_url(raw_url: str) -> bool:
+    """Detecta enlaces MTProto exclusivos de Telegram (tg://proxy, t.me/webproxy, t.me/proxy)."""
+    clean = (raw_url or "").strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    if low.startswith(("tg://", "tg:")):
+        return True
+    parsed = urlparse(clean if "://" in clean else f"https://{clean}")
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    query = (parsed.query or "").lower()
+    if host in {"t.me", "telegram.me", "telegram.dog"} and any(
+        seg in path for seg in ("/proxy", "/webproxy", "/socks")
+    ):
+        return True
+    if "secret=" in query and "server=" in query:
+        return True
+    return False
+
+
 def validate_proxy_url(raw_url: str) -> str:
     """Valida y normaliza una URL de proxy (http, https, socks4, socks5, socks5h)."""
     clean = (raw_url or "").strip()
@@ -59,6 +80,11 @@ def validate_proxy_url(raw_url: str) -> str:
         raise ValueError("URL de proxy vacía.")
     if any(ch.isspace() for ch in clean) or any(ord(ch) < 32 for ch in clean):
         raise ValueError("La URL del proxy contiene espacios o caracteres de control no válidos.")
+    if is_mtproto_proxy_url(clean):
+        raise ValueError(
+            "Ese enlace es un proxy MTProto exclusivo de Telegram (t.me/webproxy o tg://proxy) "
+            "y no sirve para descargar páginas web ni videos. Usa un proxy http://, https://, socks5:// o socks5h://."
+        )
     if "://" not in clean:
         clean = f"http://{clean}"
     parsed = urlparse(clean)
