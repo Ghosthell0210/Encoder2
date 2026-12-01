@@ -174,7 +174,7 @@ class TestRegression(unittest.TestCase):
         probe = uploader._probe_from_ytdlp_json("https://rumble.com/v123", rumble_json)
         self.assertEqual([q.height for q in probe.qualities], [1080, 720, 360])
         self.assertNotIn(180, [q.height for q in probe.qualities])
-        self.assertTrue(all("[format_id!^=timeline]" in q.format_id for q in probe.qualities))
+        self.assertTrue(all("[format_id!^=?timeline][format_note!=?Timeline]" in q.format_id for q in probe.qualities))
 
     def test_http_download_incomplete_raises_exact_error_and_retries_with_range(self) -> None:
         seen_ranges: list[str | None] = []

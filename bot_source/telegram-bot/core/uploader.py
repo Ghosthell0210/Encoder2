@@ -378,9 +378,9 @@ def _probe_from_ytdlp_json(
         if prev is None or (est > 0 and (prev.estimated_bytes == 0 or est < prev.estimated_bytes)):
             by_height[h] = UrlQualityOption(
                 format_id=(
-                    f"bv*[format_id!^=timeline][format_note!=Timeline][height<={h}]+ba/"
-                    f"b[format_id!^=timeline][format_note!=Timeline][height<={h}]/"
-                    "best[format_id!^=timeline][format_note!=Timeline]"
+                    f"bv*[format_id!^=?timeline][format_note!=?Timeline][height<={h}]+ba/"
+                    f"b[format_id!^=?timeline][format_note!=?Timeline][height<={h}]/"
+                    "best[format_id!^=?timeline][format_note!=?Timeline]"
                 ),
                 height=h,
                 label=f"{h}p",
@@ -946,19 +946,19 @@ async def _run_ytdlp_download(
     url = _validate_external_url(url)
     safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", audio_lang or "")
     h_filt = f"[height<={max_height}]" if max_height else ""
-    base_filt = f"[format_id!^=timeline][format_note!=Timeline]{h_filt}"
+    base_filt = f"[format_id!^=?timeline][format_note!=?Timeline]{h_filt}"
     if safe_lang:
         fmt_arg = (
             f"bv*{base_filt}+ba[language^={safe_lang}]/"
             f"bv*{base_filt}+ba/"
             f"b{base_filt}/"
-            "best[format_id!^=timeline][format_note!=Timeline]"
+            "best[format_id!^=?timeline][format_note!=?Timeline]"
         )
     else:
         fmt_arg = (
             f"bv*{base_filt}+ba/"
             f"b{base_filt}/"
-            "best[format_id!^=timeline][format_note!=Timeline]"
+            "best[format_id!^=?timeline][format_note!=?Timeline]"
         )
     out_tpl = str(dest_dir / "%(title).80s.%(ext)s")
     cmd = [
