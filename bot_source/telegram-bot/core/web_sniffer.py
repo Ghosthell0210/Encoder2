@@ -317,9 +317,11 @@ def _has_hd_or_master_media(media_urls: list[str]) -> bool:
 
 
 _FAILED_DNS_CACHE: dict[str, float] = {}
-_DNS_CACHE_TTL_SEC = 3600.0
+_DNS_CACHE_TTL_SEC = 45.0
 _DNS_TRANSIENT_CACHE_TTL_SEC = 45.0
 _DNS_CHECK_TIMEOUT_SEC = 2.0
+_DNS_RETRY_COUNT = 2
+_DNS_RETRY_DELAY_SEC = 1.0
 _SKIP_DOH_TLDS = (".invalid", ".example", ".test", ".localhost", ".local")
 
 
@@ -340,8 +342,13 @@ def _has_subdomain(host: str) -> bool:
     return clean.count(".") >= 2
 
 
-async def _host_resolves_dns(url: str, timeout_sec: float = _DNS_CHECK_TIMEOUT_SEC) -> bool:
-    """Comprueba DNS local (máx. 2 s) con respaldo DoH ante fallos transitorios y bypass si hay proxy."""
+async def _host_resolves_dns(
+    url: str,
+    timeout_sec: float = _DNS_CHECK_TIMEOUT_SEC,
+    *,
+    original_host: str | None = None,
+) -> bool:
+    """Comprueba DNS local (máx. 2 s) con 2 reintentos de 1 s, respaldo DoH y sin cachear el host original."""
     if net_guard.get_active_proxy(url):
         return True
 
@@ -350,44 +357,43 @@ async def _host_resolves_dns(url: str, timeout_sec: float = _DNS_CHECK_TIMEOUT_S
     if not host:
         return False
 
-    now = time.monotonic()
-    failed_until = _FAILED_DNS_CACHE.get(host)
-    if failed_until is not None:
-        if now < failed_until:
-            return False
-        _FAILED_DNS_CACHE.pop(host, None)
+    orig_clean = (original_host or "").strip().rstrip(".").lower()
+    is_original_host = (not orig_clean) or (host == orig_clean)
+
+    if not is_original_host:
+        now = time.monotonic()
+        failed_until = _FAILED_DNS_CACHE.get(host)
+        if failed_until is not None:
+            if now < failed_until:
+                return False
+            _FAILED_DNS_CACHE.pop(host, None)
 
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     loop = asyncio.get_running_loop()
-    try:
-        await asyncio.wait_for(
-            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
-            timeout=timeout_sec,
-        )
-        _FAILED_DNS_CACHE.pop(host, None)
-        return True
-    except asyncio.TimeoutError:
-        if not host.endswith(_SKIP_DOH_TLDS):
-            try:
-                doh_ips = await asyncio.wait_for(resolve_host_doh(host), timeout=2.5)
-                if doh_ips:
-                    _FAILED_DNS_CACHE.pop(host, None)
-                    return True
-            except Exception:
-                pass
-        _FAILED_DNS_CACHE[host] = time.monotonic() + _DNS_TRANSIENT_CACHE_TTL_SEC
-        return False
-    except Exception:
-        if not host.endswith(_SKIP_DOH_TLDS):
-            try:
-                doh_ips = await asyncio.wait_for(resolve_host_doh(host), timeout=2.5)
-                if doh_ips:
-                    _FAILED_DNS_CACHE.pop(host, None)
-                    return True
-            except Exception:
-                pass
-        _FAILED_DNS_CACHE[host] = time.monotonic() + _DNS_CACHE_TTL_SEC
-        return False
+    for attempt in range(1 + _DNS_RETRY_COUNT):
+        try:
+            await asyncio.wait_for(
+                loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
+                timeout=timeout_sec,
+            )
+            _FAILED_DNS_CACHE.pop(host, None)
+            return True
+        except (asyncio.TimeoutError, Exception):
+            if not host.endswith(_SKIP_DOH_TLDS):
+                try:
+                    doh_ips = await asyncio.wait_for(resolve_host_doh(host), timeout=2.5)
+                    if doh_ips:
+                        _FAILED_DNS_CACHE.pop(host, None)
+                        return True
+                except Exception:
+                    pass
+        if attempt < _DNS_RETRY_COUNT:
+            await asyncio.sleep(_DNS_RETRY_DELAY_SEC)
+
+    if not is_original_host:
+        cache_ttl = min(_DNS_CACHE_TTL_SEC, _DNS_TRANSIENT_CACHE_TTL_SEC, 45.0)
+        _FAILED_DNS_CACHE[host] = time.monotonic() + cache_ttl
+    return False
 
 
 def _get_domain_fallbacks(orig_url: str) -> list[str]:
@@ -832,8 +838,9 @@ async def sniff_web_media(
 
                 nav_success = False
                 last_nav_exc = None
+                orig_host = (urlparse(url).hostname or "").strip().rstrip(".").lower()
                 for cand_u in _get_domain_fallbacks(url):
-                    if not await _host_resolves_dns(cand_u):
+                    if not await _host_resolves_dns(cand_u, original_host=orig_host):
                         logger.debug("Saltando %s: DNS no resuelve.", cand_u[:60])
                         last_nav_exc = RuntimeError(f"DNS no resuelve para {urlparse(cand_u).hostname or cand_u}")
                         continue

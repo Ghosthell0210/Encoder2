@@ -23,6 +23,7 @@ from config import (
     BotConfig,
 )
 from core.database import Database
+from core.error_classify import classify_download_error
 from core.fast_transfer import FastTransferPool
 from core.ffmpeg_engine import (
     CompressionBloatedError,
@@ -1109,18 +1110,27 @@ class QueueManager:
         except Exception as exc:
             await monitor.stop()
             err_clean = _sanitize_summary_for_user(str(exc))
-            logger.error("Error en trabajo %s: %s", job.job_id, exc, exc_info=True)
+            err_category, is_transient = classify_download_error(exc)
+            logger.error(
+                "Error en trabajo %s [%s | pasajero=%s]: %s",
+                job.job_id,
+                err_category,
+                is_transient,
+                exc,
+                exc_info=True,
+            )
             await updater.update(
                 f"❌ **Error en el trabajo `{job.job_id}`**\n"
                 f"`{DIVIDER}`\n"
                 f"├ **Etapa:** `{safe_code(job.stage, 48)}`\n"
+                f"├ **Motivo:** `{err_category}` (`{'pasajero' if is_transient else 'definitivo'}`)\n"
                 f"└ **Detalle:** `{err_clean}`",
                 force=True,
             )
             if collector.has_issues:
                 report_path = collector.save_report(
                     self.config.data_dir / "job_logs",
-                    {"Archivo": job.filename, "Etapa": job.stage, "Error": err_clean},
+                    {"Archivo": job.filename, "Etapa": job.stage, "Motivo": err_category, "Error": err_clean},
                 )
                 alerts_on = await self.db.get_setting("error_alerts", "1")
                 if alerts_on == "1" and self.config.owner_id:
