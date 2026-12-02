@@ -80,6 +80,8 @@ def identify_file_host(url: str) -> str | None:
         "bunkr.org": "bunkr",
         "bunkrr.su": "bunkr",
         "bunkrr.ru": "bunkr",
+        "mega.nz": "mega",
+        "mega.co.nz": "mega",
     }
     for domain, label in mapping.items():
         if host == domain or host.endswith(f".{domain}"):
@@ -426,6 +428,11 @@ async def _extract_generic_host(url: str, host_name: str) -> ExtractedHostLink:
     return ExtractedHostLink(host=host_name, direct_url=direct, filename=fname, headers={"Referer": final_url})
 
 
+async def _extract_mega(url: str) -> ExtractedHostLink:
+    fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]) or "mega_file"
+    return ExtractedHostLink(host="mega", direct_url=url, filename=fname)
+
+
 async def resolve_host_link(url: str) -> ExtractedHostLink | None:
     """Resuelve un enlace de host soportado a su URL directa de descarga."""
     host = identify_file_host(url)
@@ -449,4 +456,6 @@ async def resolve_host_link(url: str) -> ExtractedHostLink | None:
         return await _extract_1fichier(url)
     if host == "bunkr":
         return await _extract_bunkr(url)
+    if host == "mega":
+        return await _extract_mega(url)
     return await _extract_generic_host(url, host)

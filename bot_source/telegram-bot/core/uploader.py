@@ -1697,7 +1697,7 @@ async def download_from_url(
     cookies_file = write_netscape_cookies(cookies or [], dest_dir / "cookies.txt") if cookies else None
 
     is_direct, expected_size, head_name = await _head_direct_url(url, extra_headers)
-    if is_direct or host == "gofile" or is_non_video_file(filename_hint or head_name, url):
+    if is_direct or host or is_non_video_file(filename_hint or head_name, url):
         fallback_url_name = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1])
         final_name = "".join(
             c if c.isalnum() or c in " -_.()[]" else "_"
