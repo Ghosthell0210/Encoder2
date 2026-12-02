@@ -74,7 +74,7 @@ _EXPLICIT_SEASON_HEADING_RE = re.compile(
 )
 
 _PAGINATION_RE = re.compile(
-    r"(?:/page/|/pagina/|[?&](?:page|paged|pag)=)0*(\d{1,3})\b",
+    r"(?:/page/|/pagina/|[?&](?:page|paged|pag|p)=)0*(\d{1,3})\b",
     re.IGNORECASE,
 )
 
@@ -225,6 +225,79 @@ class SeriesCatalog:
         return sum(len(s.episodes) for s in self.seasons)
 
 
+def _canonical_series_url(url: str) -> str:
+    """Normaliza URL para deduplicar espejos www/no-www y barras finales."""
+    clean = (url or "").split("#", 1)[0].strip()
+    p = urlparse(clean)
+    if not p.scheme or not p.hostname:
+        return clean.rstrip("/")
+    host = p.hostname.lower().removeprefix("www.")
+    port = f":{p.port}" if p.port else ""
+    path = p.path.rstrip("/") or "/"
+    q = f"?{p.query}" if p.query else ""
+    return f"{p.scheme.lower()}://{host}{port}{path}{q}"
+
+
+def parse_series_episode_selection(
+    raw_text: str,
+    episodes: list[SeriesEpisode],
+) -> tuple[list[int], list[str]]:
+    """Convierte texto tipo '1,3,7,9' o '1,3,5-8' en índices válidos de SeasonInfo.episodes."""
+    clean = (raw_text or "").strip()
+    if not clean or not episodes:
+        return [], ([clean] if clean else [])
+
+    low_all = clean.lower()
+    if low_all in {"all", "todos", "todo", "*"}:
+        return list(range(len(episodes))), []
+
+    ep_num_to_indices: dict[int, list[int]] = {}
+    for idx, ep in enumerate(episodes):
+        ep_num_to_indices.setdefault(int(ep.episode), []).append(idx)
+
+    # Normaliza separadores coma, punto y coma y espacios manteniendo rangos con guion
+    normalized = re.sub(r"\s*[-–—]\s*", "-", clean)
+    raw_tokens = [tok.strip() for tok in re.split(r"[,;\s]+", normalized) if tok.strip()]
+
+    matched_indices: set[int] = set()
+    invalid_tokens: list[str] = []
+
+    for tok in raw_tokens:
+        stripped = re.sub(r"^(?:episodio|episode|cap[ií]tulo|cap\.?|ep\.?|e)\s*", "", tok, flags=re.IGNORECASE).strip()
+        if not stripped:
+            invalid_tokens.append(tok)
+            continue
+
+        m_range = re.fullmatch(r"0*(\d{1,4})-0*(\d{1,4})", stripped)
+        if m_range:
+            a, b = int(m_range.group(1)), int(m_range.group(2))
+            lo, hi = (a, b) if a <= b else (b, a)
+            if (hi - lo) > 1000:
+                invalid_tokens.append(tok)
+                continue
+            range_hits = 0
+            for num in range(lo, hi + 1):
+                for idx in ep_num_to_indices.get(num, ()):
+                    matched_indices.add(idx)
+                    range_hits += 1
+            if range_hits == 0:
+                invalid_tokens.append(tok)
+            continue
+
+        if re.fullmatch(r"0*\d{1,4}", stripped):
+            num = int(stripped)
+            hits = ep_num_to_indices.get(num)
+            if hits:
+                matched_indices.update(hits)
+            else:
+                invalid_tokens.append(tok)
+            continue
+
+        invalid_tokens.append(tok)
+
+    return sorted(matched_indices), invalid_tokens
+
+
 def is_likely_series_url(url: str) -> bool:
     """Detecta rápidamente URLs de portales de donghua/anime o páginas con capítulos/temporadas."""
     from core.compucalitv import is_compucalitv_series_url, is_compucalitv_url
@@ -348,10 +421,28 @@ def parse_series_season_episode(
             else:
                 base_slug = slug_low
 
+    if ep_num is None and parsed.query:
+        m_qep = re.search(r"(?:^|&)(?:ep|episode|capitulo|cap)=0*(\d{1,4})(?:&|$)", parsed.query, re.IGNORECASE)
+        if m_qep:
+            ep_num = int(m_qep.group(1))
+
     if not base_slug and len(segs) >= 2:
         cand_parent = segs[-2].lower()
         if cand_parent not in _STOP_SLUGS:
             base_slug = cand_parent
+
+    if ep_num is None and raw_title:
+        m_tep = re.search(
+            r"(?:episodio|episode|cap[ií]tulo|cap\.?|ep\.?)\s*x?0*(\d{1,4})\b",
+            raw_title,
+            re.IGNORECASE,
+        )
+        if m_tep:
+            ep_num = int(m_tep.group(1))
+            if base_slug.isdigit() and len(segs) >= 2:
+                cand_parent = segs[-2].lower()
+                if cand_parent not in _STOP_SLUGS:
+                    base_slug = cand_parent
 
     season_num = hint_season if (hint_season and hint_season > 0) else 1
     series_slug = base_slug
@@ -371,15 +462,6 @@ def parse_series_season_episode(
             val = int(m_rt.group(1) or m_rt.group(2) or m_rt.group(3))
             if 1 <= val <= 30:
                 season_num = val
-
-    if ep_num is None and raw_title:
-        m_tep = re.search(
-            r"(?:episodio|episode|cap[ií]tulo|cap\.?|ep\.?)\s*x?0*(\d{1,4})\b",
-            raw_title,
-            re.IGNORECASE,
-        )
-        if m_tep:
-            ep_num = int(m_tep.group(1))
 
     clean_title = _clean_series_display_title(raw_title, fallback_slug=series_slug)
     return series_slug, season_num, ep_num, clean_title
@@ -554,8 +636,9 @@ async def _fetch_page_html(
         "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7",
     }
 
+    orig_host = (urlparse(url).hostname or "").strip().rstrip(".").lower()
     for cand_url in _get_domain_fallbacks(url):
-        if not await _host_resolves_dns(cand_url):
+        if not await _host_resolves_dns(cand_url, original_host=orig_host):
             logger.debug("Saltando %s: DNS no resuelve.", cand_url[:60])
             continue
 
@@ -678,6 +761,46 @@ async def _fetch_page_html(
     return "", hdrs, []
 
 
+async def _fetch_page_html_playwright(
+    url: str,
+    bin_dir: Path | None = None,
+) -> tuple[str, dict[str, str], list[dict[str, Any]]]:
+    """Renderiza la página de serie en Playwright expandiendo listas/pestañas dinámicas."""
+    hdrs = {
+        "User-Agent": _UA,
+        "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    orig_host = (urlparse(url).hostname or "").strip().rstrip(".").lower()
+    for cand_url in _get_domain_fallbacks(url):
+        if not await _host_resolves_dns(cand_url, original_host=orig_host):
+            continue
+        try:
+            sniff = await sniff_web_media(
+                cand_url,
+                bin_dir=bin_dir,
+                timeout_sec=32.0,
+                expand_series_dom=True,
+            )
+            page_html = sniff.page_html or ""
+            if sniff.raw_links:
+                extra_links = []
+                for href, txt in sniff.raw_links:
+                    if href and href not in page_html:
+                        extra_links.append(
+                            f'<a href="{html_lib.escape(href, quote=True)}">{html_lib.escape(txt or "")}</a>'
+                        )
+                if extra_links:
+                    page_html = f"{page_html}\n<div id='pw-dom-links'>{''.join(extra_links)}</div>"
+            if page_html and not _is_error_page_html(page_html, sniff.title):
+                if sniff.cookies:
+                    net_guard.update_cookies(cand_url, sniff.cookies)
+                net_guard.report_domain_success(cand_url)
+                return page_html, sniff.headers or hdrs, sniff.cookies
+        except Exception as exc:
+            logger.debug("Playwright re-scan series falló en %s: %s", cand_url[:60], exc)
+    return "", hdrs, []
+
+
 def _same_site(a_host: str, b_host: str) -> bool:
     a = a_host.lower().removeprefix("www.")
     b = b_host.lower().removeprefix("www.")
@@ -746,7 +869,7 @@ def _parse_catalog_links_from_html(
     display_title = _pick_best_series_title(parser, base_series_slug, base_series_title)
 
     cur_host = urlparse(page_url).hostname or ""
-    norm_page_url = page_url.split("#", 1)[0].rstrip("/") + "/"
+    norm_page_url = _canonical_series_url(page_url)
 
     episodes: list[SeriesEpisode] = []
     seen_ep_urls: set[str] = set()
@@ -778,7 +901,7 @@ def _parse_catalog_links_from_html(
 
         # Detectar si es episodio perteneciente a esta serie
         if c_ep is not None and _slug_similarity_match(base_series_slug, c_slug):
-            norm_u = abs_u.rstrip("/")
+            norm_u = _canonical_series_url(abs_u)
             if norm_u not in seen_ep_urls:
                 seen_ep_urls.add(norm_u)
                 # Si el slug no trae temporada ni contexto HTML, hereda la de la página
@@ -802,7 +925,7 @@ def _parse_catalog_links_from_html(
             and _slug_similarity_match(base_series_slug, c_slug)
             and not any(tok in low_u for tok in ("/episode/", "-episodio-", "-capitulo-"))
         ):
-            norm_s = abs_u.rstrip("/") + "/"
+            norm_s = _canonical_series_url(abs_u)
             if norm_s not in seen_season_urls and norm_s != norm_page_url:
                 seen_season_urls.add(norm_s)
                 season_pages.append((c_season, abs_u))
@@ -817,6 +940,7 @@ def _collect_pagination_urls(page_url: str, html_text: str) -> list[str]:
     cur_p = urlparse(page_url)
     cur_host = cur_p.hostname or ""
     base_path = re.sub(r"/page/\d+/?$", "", cur_p.path.rstrip("/"))
+    norm_cur = _canonical_series_url(page_url)
     out: list[str] = []
     seen: set[str] = set()
     for href, _, _ in parser.links:
@@ -829,11 +953,11 @@ def _collect_pagination_urls(page_url: str, html_text: str) -> list[str]:
             continue
         if base_path and not p.path.rstrip("/").startswith(base_path):
             continue
-        norm = abs_u.rstrip("/")
-        if norm != page_url.rstrip("/") and norm not in seen:
+        norm = _canonical_series_url(abs_u)
+        if norm != norm_cur and norm not in seen:
             seen.add(norm)
             out.append(abs_u)
-    return out[:8]
+    return out[:20]
 
 
 def _guess_parent_series_urls(
@@ -875,11 +999,14 @@ def _guess_parent_series_urls(
 
 
 _EXTRACT_CATALOG_TIMEOUT_SEC = 20.0
+_EXTRACT_CATALOG_PW_TIMEOUT_SEC = 45.0
 
 
 async def extract_series_catalog(
     url: str,
     bin_dir: Path | None = None,
+    *,
+    force_playwright: bool = False,
 ) -> SeriesCatalog | None:
     """Analiza una URL de serie o capítulo y devuelve todas las temporadas y episodios disponibles."""
     from core.compucalitv import fetch_compucalitv_post, is_compucalitv_url, parse_compucalitv_url
@@ -941,8 +1068,13 @@ async def extract_series_catalog(
         "candidate_season_pages": [],
     }
 
+    async def _fetch_series_doc(target_url: str, *, use_pw: bool = False) -> tuple[str, dict[str, str], list[dict[str, Any]]]:
+        if use_pw:
+            return await _fetch_page_html_playwright(target_url, bin_dir=bin_dir)
+        return await _fetch_page_html(target_url, bin_dir=bin_dir)
+
     async def _collect() -> None:
-        html_text, headers, cookies = await _fetch_page_html(url, bin_dir=bin_dir)
+        html_text, headers, cookies = await _fetch_series_doc(url, use_pw=force_playwright)
         if not html_text:
             return
 
@@ -962,6 +1094,24 @@ async def extract_series_catalog(
             base_series_title=in_title,
             fallback_season=in_season,
         )
+
+        # Rescate automático con Playwright cuando una página de serie HTTP 200 carga capítulos por JS
+        if not force_playwright and in_ep is None and not direct_eps and not candidate_season_pages:
+            pw_html, pw_hdrs, pw_cookies = await _fetch_page_html_playwright(url, bin_dir=bin_dir)
+            if pw_html:
+                pw_title, pw_seasons, pw_eps = _parse_catalog_links_from_html(
+                    url,
+                    pw_html,
+                    base_series_slug=base_slug,
+                    base_series_title=in_title,
+                    fallback_season=in_season,
+                )
+                if pw_eps or pw_seasons:
+                    html_text = pw_html
+                    state["headers"] = pw_hdrs or state["headers"]
+                    state["cookies"] = pw_cookies or state["cookies"]
+                    disp_title, candidate_season_pages, direct_eps = pw_title, pw_seasons, pw_eps
+
         state["disp_title"] = disp_title
         state["candidate_season_pages"] = candidate_season_pages
         state["direct_eps"] = direct_eps
@@ -985,11 +1135,11 @@ async def extract_series_catalog(
                 parent_candidates.append(candidate_season_pages[0][1])
             if len(direct_eps) <= 4 or not parent_candidates:
                 for g_u in _guess_parent_series_urls(url, base_slug, in_season):
-                    if g_u.rstrip("/") not in {u.rstrip("/") for u in parent_candidates}:
+                    if _canonical_series_url(g_u) not in {_canonical_series_url(u) for u in parent_candidates}:
                         parent_candidates.append(g_u)
 
             for cand_parent in parent_candidates[:3]:
-                p_html, p_hdrs, p_cookies = await _fetch_page_html(cand_parent, bin_dir=bin_dir)
+                p_html, p_hdrs, p_cookies = await _fetch_series_doc(cand_parent, use_pw=force_playwright)
                 if not p_html:
                     continue
                 p_title, p_seasons, p_eps = _parse_catalog_links_from_html(
@@ -1006,14 +1156,14 @@ async def extract_series_catalog(
                     if p_title and not _is_generic_heading(p_title) and not _is_error_page_title(p_title):
                         state["disp_title"] = p_title
                     for ep in p_eps:
-                        if all(e.url.rstrip("/") != ep.url.rstrip("/") for e in direct_eps):
+                        if all(_canonical_series_url(e.url) != _canonical_series_url(ep.url) for e in direct_eps):
                             direct_eps.append(ep)
                     for s_num, s_u in p_seasons:
-                        if all(u.rstrip("/") != s_u.rstrip("/") for _, u in candidate_season_pages):
+                        if all(_canonical_series_url(u) != _canonical_series_url(s_u) for _, u in candidate_season_pages):
                             candidate_season_pages.append((s_num, s_u))
                     # Explorar paginación de la página de serie (/page/2/, etc.)
                     for pg_u in _collect_pagination_urls(cand_parent, p_html):
-                        pg_html, _, _ = await _fetch_page_html(pg_u, bin_dir=bin_dir)
+                        pg_html, _, _ = await _fetch_series_doc(pg_u, use_pw=force_playwright)
                         if pg_html:
                             _, _, pg_eps = _parse_catalog_links_from_html(
                                 pg_u,
@@ -1023,14 +1173,14 @@ async def extract_series_catalog(
                                 fallback_season=in_season,
                             )
                             for ep in pg_eps:
-                                if all(e.url.rstrip("/") != ep.url.rstrip("/") for e in direct_eps):
+                                if all(_canonical_series_url(e.url) != _canonical_series_url(ep.url) for e in direct_eps):
                                     direct_eps.append(ep)
                     if len(p_eps) > 1:
                         break
         else:
             # Página de serie directa: revisar también paginación (/page/2/, etc.)
             for pg_u in _collect_pagination_urls(url, html_text):
-                pg_html, _, _ = await _fetch_page_html(pg_u, bin_dir=bin_dir)
+                pg_html, _, _ = await _fetch_series_doc(pg_u, use_pw=force_playwright)
                 if pg_html:
                     _, _, pg_eps = _parse_catalog_links_from_html(
                         pg_u,
@@ -1040,7 +1190,7 @@ async def extract_series_catalog(
                         fallback_season=in_season,
                     )
                     for ep in pg_eps:
-                        if all(e.url.rstrip("/") != ep.url.rstrip("/") for e in direct_eps):
+                        if all(_canonical_series_url(e.url) != _canonical_series_url(ep.url) for e in direct_eps):
                             direct_eps.append(ep)
 
         # Consultar páginas hermanas de otras temporadas (ej. Temporada 1, 2, ... 7) en paralelo controlado
@@ -1048,12 +1198,15 @@ async def extract_series_catalog(
         extra_season_pages = [
             (s_num, s_u)
             for s_num, s_u in candidate_season_pages[:12]
-            if s_u.rstrip("/") != state["series_url"].rstrip("/") and s_u.rstrip("/") != url.rstrip("/")
+            if (
+                _canonical_series_url(s_u) != _canonical_series_url(state["series_url"])
+                and _canonical_series_url(s_u) != _canonical_series_url(url)
+            )
         ]
 
         async def _fetch_sibling_season(s_num: int, s_url: str) -> None:
             async with sem:
-                s_html, _, _ = await _fetch_page_html(s_url, bin_dir=bin_dir)
+                s_html, _, _ = await _fetch_series_doc(s_url, use_pw=force_playwright)
                 if not s_html:
                     return
                 _, _, s_eps = _parse_catalog_links_from_html(
@@ -1064,8 +1217,8 @@ async def extract_series_catalog(
                     fallback_season=s_num,
                 )
                 direct_eps.extend(s_eps)
-                for pg_u in _collect_pagination_urls(s_url, s_html)[:4]:
-                    pg_html, _, _ = await _fetch_page_html(pg_u, bin_dir=bin_dir)
+                for pg_u in _collect_pagination_urls(s_url, s_html)[:10]:
+                    pg_html, _, _ = await _fetch_series_doc(pg_u, use_pw=force_playwright)
                     if pg_html:
                         _, _, pg_eps = _parse_catalog_links_from_html(
                             pg_u,
@@ -1082,12 +1235,13 @@ async def extract_series_catalog(
                 return_exceptions=True,
             )
 
+    timeout_lim = _EXTRACT_CATALOG_PW_TIMEOUT_SEC if force_playwright else _EXTRACT_CATALOG_TIMEOUT_SEC
     try:
-        await asyncio.wait_for(_collect(), timeout=_EXTRACT_CATALOG_TIMEOUT_SEC)
+        await asyncio.wait_for(_collect(), timeout=timeout_lim)
     except asyncio.TimeoutError:
         logger.warning(
             "extract_series_catalog agotó el límite de %.1fs (%s); devolviendo resultados parciales.",
-            _EXTRACT_CATALOG_TIMEOUT_SEC,
+            timeout_lim,
             url[:60],
         )
 
@@ -1101,7 +1255,7 @@ async def extract_series_catalog(
 
     if current_episode is not None:
         current_episode.series_title = disp_title
-        if all(e.url.rstrip("/") != current_episode.url.rstrip("/") for e in direct_eps):
+        if all(_canonical_series_url(e.url) != _canonical_series_url(current_episode.url) for e in direct_eps):
             direct_eps.append(current_episode)
 
     if not direct_eps:
@@ -1111,7 +1265,7 @@ async def extract_series_catalog(
     by_season: dict[int, dict[str, SeriesEpisode]] = {}
     for ep in direct_eps:
         ep.series_title = disp_title
-        norm_u = ep.url.rstrip("/")
+        norm_u = _canonical_series_url(ep.url)
         bucket = by_season.setdefault(ep.season, {})
         if norm_u not in bucket:
             bucket[norm_u] = ep

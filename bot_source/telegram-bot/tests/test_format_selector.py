@@ -140,7 +140,10 @@ def _ensure_external_stubs() -> None:
 
 _ensure_external_stubs()
 
-from yt_dlp import YoutubeDL  # noqa: E402
+try:
+    from yt_dlp import YoutubeDL  # noqa: E402
+except ImportError:
+    YoutubeDL = None  # type: ignore[assignment]
 
 from core import uploader  # noqa: E402
 
@@ -188,6 +191,7 @@ def _select_format_ids(ydl: YoutubeDL, fmt_spec: str, info_dict: dict) -> list[s
     return [f["format_id"] for f in selected]
 
 
+@unittest.skipUnless(YoutubeDL is not None, "yt_dlp no está instalado")
 class TestFormatSelector(unittest.TestCase):
     def test_rumble_without_format_note_or_vcodec_picks_1080_and_skips_timeline(self) -> None:
         ydl = YoutubeDL({"quiet": True})

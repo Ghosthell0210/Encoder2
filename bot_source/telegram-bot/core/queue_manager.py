@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import math
+import random
 import secrets
 import shutil
 import time
@@ -22,6 +23,7 @@ from config import (
     TELEGRAM_PREMIUM_MAX_UPLOAD_BYTES,
     BotConfig,
 )
+from core import net_guard
 from core.database import Database
 from core.error_classify import classify_download_error
 from core.fast_transfer import FastTransferPool
@@ -52,6 +54,7 @@ from core.ui_helpers import (
     human_duration,
     human_size,
     safe_code,
+    safe_edit_text,
     safe_send_message,
     strip_markdown,
 )
@@ -66,6 +69,38 @@ from core.uploader import (
 from core.user_session import UserSessionManager
 
 logger = logging.getLogger("hydrocompress.queue")
+
+_DOWNLOAD_RETRY_DELAYS_SEC: tuple[float, ...] = (8.0, 20.0)
+_DOWNLOAD_RETRY_MAX_TOTAL_SEC: float = 300.0
+_SAME_DOMAIN_COOLDOWN_WINDOW_SEC: float = 5.0
+_SAME_DOMAIN_PAUSE_RANGE_SEC: tuple[float, float] = (4.0, 6.0)
+
+
+async def _wait_cancelable(cancel_event: asyncio.Event, delay_sec: float) -> bool:
+    """Espera delay_sec cancelable por cancel_event; devuelve False si se canceló."""
+    if cancel_event.is_set():
+        return False
+    if delay_sec <= 0:
+        return True
+    try:
+        await asyncio.wait_for(cancel_event.wait(), timeout=delay_sec)
+        return False
+    except asyncio.TimeoutError:
+        return not cancel_event.is_set()
+
+
+def _clear_job_dir_partials(job_dir: Path) -> None:
+    """Elimina archivos parciales de la carpeta del trabajo entre reintentos."""
+    if not job_dir.exists():
+        return
+    for item in list(job_dir.iterdir()):
+        try:
+            if item.is_dir():
+                shutil.rmtree(item, ignore_errors=True)
+            else:
+                item.unlink(missing_ok=True)
+        except OSError:
+            continue
 
 ActionKind = Literal[
     "compress",
@@ -111,6 +146,48 @@ class CompressionJob:
     created_at: float = field(default_factory=time.time)
     stage: str = "En cola"
     ffmpeg_pid: int | None = None
+    batch_id: str = ""
+    batch_index: int = 0
+
+
+@dataclass(slots=True)
+class _PreparedBatchItem:
+    batch_index: int
+    job: CompressionJob
+    status: Literal["pending", "ready", "failed", "cancelled", "uploaded"] = "pending"
+    job_dir: Path | None = None
+    files_to_send: list[Path] = field(default_factory=list)
+    caption: str = ""
+    thumb_path: Path | None = None
+    duration_sec: int = 0
+    width: int = 0
+    height: int = 0
+    in_size: int = 0
+    out_size: int = 0
+    elapsed_prep_sec: float = 0.0
+    resolution_tag: str = ""
+    codec_tag: str = ""
+    peak_ram_bytes: int = 0
+    avg_ram_bytes: int = 0
+    peak_cpu_pct: float = 0.0
+    avg_cpu_pct: float = 0.0
+    peak_disk_bytes: int = 0
+    error_summary: str = ""
+    error_category: str = ""
+
+
+@dataclass(slots=True)
+class BatchState:
+    batch_id: str
+    user_id: int
+    chat_id: int
+    title: str
+    total_count: int
+    summary_message: Any = None
+    items: dict[int, _PreparedBatchItem] = field(default_factory=dict)
+    next_upload_idx: int = 0
+    uploading_started: bool = False
+    flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class QueueManager:
@@ -139,6 +216,30 @@ class QueueManager:
         self._workers: list[asyncio.Task[None]] = []
         self._maint_task: asyncio.Task[None] = None  # type: ignore[assignment]
         self._running = False
+        self._domain_last_job_end: dict[str, float] = {}
+        self._batches: dict[str, BatchState] = {}
+
+    def register_batch(
+        self,
+        batch_id: str,
+        *,
+        user_id: int,
+        chat_id: int,
+        title: str,
+        total_count: int,
+        summary_message: Any = None,
+    ) -> BatchState:
+        """Registra un lote que esperará a completar todas sus descargas antes de subir en orden."""
+        st = BatchState(
+            batch_id=batch_id,
+            user_id=user_id,
+            chat_id=chat_id,
+            title=title,
+            total_count=max(1, int(total_count)),
+            summary_message=summary_message,
+        )
+        self._batches[batch_id] = st
+        return st
 
     def threads_per_job(self) -> int:
         return max(1, self.config.max_cpu_threads // max(1, self.concurrency_limit))
@@ -186,6 +287,11 @@ class QueueManager:
                 await self._maint_task
         self._workers.clear()
         self._maint_task = None  # type: ignore[assignment]
+        for batch in list(self._batches.values()):
+            for item in batch.items.values():
+                if item.job_dir is not None:
+                    shutil.rmtree(item.job_dir, ignore_errors=True)
+        self._batches.clear()
 
     async def check_and_heal_workers(self) -> list[str]:
         if not self._running:
@@ -214,10 +320,15 @@ class QueueManager:
 
     def cancel_job(self, job_id: str) -> bool:
         job = self._active.get(job_id) or self._pending.get(job_id)
-        if job is None:
-            return False
-        job.cancel_event.set()
-        return True
+        if job is not None:
+            job.cancel_event.set()
+            return True
+        for batch in self._batches.values():
+            for item in batch.items.values():
+                if item.job.job_id == job_id and not item.job.cancel_event.is_set():
+                    item.job.cancel_event.set()
+                    return True
+        return False
 
     def stop_dvr_job(self, job_id: str) -> bool:
         job = self._active.get(job_id)
@@ -227,18 +338,36 @@ class QueueManager:
         return True
 
     async def cancel_all(self) -> int:
+        seen_ids: set[str] = set()
         count = 0
         for job in list(self._active.values()) + list(self._pending.values()):
             job.cancel_event.set()
+            seen_ids.add(job.job_id)
             count += 1
+        for batch in list(self._batches.values()):
+            for item in list(batch.items.values()):
+                if item.job.job_id not in seen_ids and not item.job.cancel_event.is_set():
+                    item.job.cancel_event.set()
+                    seen_ids.add(item.job.job_id)
+                    count += 1
         return count
 
     async def cancel_user_jobs(self, user_id: int) -> int:
+        seen_ids: set[str] = set()
         count = 0
         for job in list(self._active.values()) + list(self._pending.values()):
             if job.user_id == user_id:
                 job.cancel_event.set()
+                seen_ids.add(job.job_id)
                 count += 1
+        for batch in list(self._batches.values()):
+            if batch.user_id != user_id:
+                continue
+            for item in list(batch.items.values()):
+                if item.job.job_id not in seen_ids and not item.job.cancel_event.is_set():
+                    item.job.cancel_event.set()
+                    seen_ids.add(item.job.job_id)
+                    count += 1
         return count
 
     def purge_temps(self) -> int:
@@ -274,6 +403,13 @@ class QueueManager:
 
             self._pending.pop(job.job_id, None)
             if job.cancel_event.is_set():
+                if job.batch_id:
+                    with contextlib.suppress(Exception):
+                        await self._mark_batch_item_terminal(
+                            job,
+                            status="cancelled",
+                            error_summary="Cancelado antes de iniciar.",
+                        )
                 self._queue.task_done()
                 continue
 
@@ -543,6 +679,8 @@ class QueueManager:
         output_path: Path | None = None
         thumb_path: Path | None = None
         delivered_via_link = False
+        url_domain_key = ""
+        defer_cleanup = False
 
         try:
             # 1) ADQUISICIÓN DEL ARCHIVO FUENTE
@@ -724,18 +862,67 @@ class QueueManager:
                             reply_markup=build_job_cancel_keyboard(job.job_id),
                         )
 
-                    input_path = await download_from_url(
-                        job.source_url,
-                        job_dir,
-                        self.config.bin_dir,
-                        cancel_event=job.cancel_event,
-                        max_height=job.download_max_height,
-                        filename_hint=job.filename,
-                        headers=job.download_headers,
-                        cookies=job.download_cookies,
-                        on_progress=_url_prog,
-                        audio_lang=job.download_audio_lang or None,
-                    )
+                    domain_key = net_guard.normalize_domain_key(job.source_url)
+                    if domain_key:
+                        last_end = self._domain_last_job_end.get(domain_key, 0.0)
+                        if last_end > 0.0 and (time.monotonic() - last_end) < _SAME_DOMAIN_COOLDOWN_WINDOW_SEC:
+                            pause_sec = random.uniform(*_SAME_DOMAIN_PAUSE_RANGE_SEC)
+                            job.stage = "Pausa entre capítulos"
+                            logger.info(
+                                "Pausa entre capítulos para %s (%s): esperando %.2fs.",
+                                domain_key,
+                                job.job_id,
+                                pause_sec,
+                            )
+                            if not await _wait_cancelable(job.cancel_event, pause_sec):
+                                raise JobCancelledError("Trabajo cancelado durante pausa entre capítulos.")
+                            job.stage = "Descargando desde URL"
+                        url_domain_key = domain_key
+
+                    retry_deadline = time.monotonic() + _DOWNLOAD_RETRY_MAX_TOTAL_SEC
+                    for attempt_idx in range(len(_DOWNLOAD_RETRY_DELAYS_SEC) + 1):
+                        if job.cancel_event.is_set():
+                            raise JobCancelledError("Descarga cancelada.")
+                        try:
+                            input_path = await download_from_url(
+                                job.source_url,
+                                job_dir,
+                                self.config.bin_dir,
+                                cancel_event=job.cancel_event,
+                                max_height=job.download_max_height,
+                                filename_hint=job.filename,
+                                headers=job.download_headers,
+                                cookies=job.download_cookies,
+                                on_progress=_url_prog,
+                                audio_lang=job.download_audio_lang or None,
+                            )
+                            break
+                        except JobCancelledError:
+                            raise
+                        except Exception as dl_exc:
+                            err_cat, is_transient = classify_download_error(dl_exc)
+                            if (not is_transient) or attempt_idx >= len(_DOWNLOAD_RETRY_DELAYS_SEC):
+                                raise
+                            remaining_sec = retry_deadline - time.monotonic()
+                            if remaining_sec <= 0:
+                                raise
+                            wait_sec = min(_DOWNLOAD_RETRY_DELAYS_SEC[attempt_idx], remaining_sec)
+                            logger.warning(
+                                "Reintento %d/%d de descarga para %s [%s] en %.0fs: %s",
+                                attempt_idx + 1,
+                                len(_DOWNLOAD_RETRY_DELAYS_SEC),
+                                job.job_id,
+                                err_cat,
+                                wait_sec,
+                                dl_exc,
+                            )
+                            _clear_job_dir_partials(job_dir)
+                            job.stage = f"Reintentando descarga ({err_cat})"
+                            if not await _wait_cancelable(job.cancel_event, wait_sec):
+                                raise JobCancelledError("Descarga cancelada durante espera de reintento.")
+                            if time.monotonic() > retry_deadline:
+                                raise
+                            job.stage = "Descargando desde URL"
                     if job.preserve_filename and job.filename:
                         orig_ext = Path(job.filename).suffix.lower()
                         real_ext = input_path.suffix.lower() or orig_ext
@@ -1055,6 +1242,64 @@ class QueueManager:
                     f"• **Tiempo total:** `{human_duration(elapsed)}`"
                 )
 
+                active_batch = self._batches.get(job.batch_id) if job.batch_id else None
+                if active_batch is not None:
+                    defer_cleanup = True
+                    metrics = await monitor.stop()
+                    # Liberar archivo de entrada crudo si ya fue comprimido/remuxeado en otro archivo
+                    kept_paths = {p for p in files_to_send}
+                    if thumb_path is not None:
+                        kept_paths.add(thumb_path)
+                    if input_path is not None and input_path not in kept_paths:
+                        with contextlib.suppress(OSError):
+                            input_path.unlink(missing_ok=True)
+                    if output_path is not None and output_path not in kept_paths:
+                        with contextlib.suppress(OSError):
+                            output_path.unlink(missing_ok=True)
+
+                    job.stage = "Listo en lote (esperando subida)"
+                    active_batch.items[job.batch_index] = _PreparedBatchItem(
+                        batch_index=job.batch_index,
+                        job=job,
+                        status="ready",
+                        job_dir=job_dir,
+                        files_to_send=list(files_to_send),
+                        caption=caption,
+                        thumb_path=thumb_path,
+                        duration_sec=int(info.duration),
+                        width=int(info.width),
+                        height=int(info.height),
+                        in_size=in_size,
+                        out_size=out_size,
+                        elapsed_prep_sec=elapsed,
+                        resolution_tag=f"{info.width}x{info.height}" if info.width else job.options.resolution,
+                        codec_tag=job.options.codec,
+                        peak_ram_bytes=metrics.peak_ram_bytes,
+                        avg_ram_bytes=metrics.avg_ram_bytes,
+                        peak_cpu_pct=metrics.peak_cpu_pct,
+                        avg_cpu_pct=metrics.avg_cpu_pct,
+                        peak_disk_bytes=metrics.peak_disk_bytes,
+                    )
+                    done_cnt = sum(1 for it in active_batch.items.values() if it.status != "pending")
+                    await updater.update(
+                        f"📦 **Listo en lote (`{done_cnt}/{active_batch.total_count}`)**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Archivo:** `{safe_code(job.filename, 52)}`\n"
+                        f"└ Esperando a que terminen los demás capítulos para subir en orden.",
+                        reply_markup=build_job_cancel_keyboard(job.job_id),
+                        force=True,
+                    )
+                    await self._update_batch_summary(active_batch, final=False)
+                    if self._free_disk_bytes() < 256 * 1024 * 1024:
+                        logger.warning(
+                            "Espacio libre bajo durante lote %s; adelantando subida ordenada de capítulos listos.",
+                            active_batch.batch_id,
+                        )
+                        await self._flush_ready_batch_items(active_batch.batch_id, only_contiguous=True)
+                    if self._is_batch_prep_complete(active_batch):
+                        await self._flush_ready_batch_items(active_batch.batch_id, only_contiguous=False)
+                    return
+
                 job.stage = "Entregando resultado"
                 delivered_via_link = await self._deliver_raw_stream_parts(
                     job=job,
@@ -1099,6 +1344,14 @@ class QueueManager:
             with contextlib.suppress(Exception):
                 await job.status_message.delete()
 
+            if job.batch_id and job.batch_id in self._batches:
+                await self._mark_batch_item_terminal(
+                    job,
+                    status="uploaded",
+                    in_size=in_size,
+                    out_size=out_size,
+                )
+
         except JobCancelledError:
             await monitor.stop()
             await updater.update(
@@ -1107,6 +1360,13 @@ class QueueManager:
                 "Se liberaron todos los archivos temporales.",
                 force=True,
             )
+            if job.batch_id and job.batch_id in self._batches:
+                with contextlib.suppress(Exception):
+                    await self._mark_batch_item_terminal(
+                        job,
+                        status="cancelled",
+                        error_summary="Cancelado por el usuario.",
+                    )
         except Exception as exc:
             await monitor.stop()
             err_clean = _sanitize_summary_for_user(str(exc))
@@ -1151,6 +1411,198 @@ class QueueManager:
                             )
                     except Exception:
                         pass
+            if job.batch_id and job.batch_id in self._batches:
+                with contextlib.suppress(Exception):
+                    await self._mark_batch_item_terminal(
+                        job,
+                        status="failed",
+                        error_category=err_category,
+                        error_summary=err_clean,
+                    )
         finally:
+            if url_domain_key:
+                self._domain_last_job_end[url_domain_key] = time.monotonic()
             stop_job_capture(job.job_id, ctx_token)
-            shutil.rmtree(job_dir, ignore_errors=True)
+            if not defer_cleanup:
+                shutil.rmtree(job_dir, ignore_errors=True)
+
+    @staticmethod
+    def _is_batch_prep_complete(batch: BatchState) -> bool:
+        if len(batch.items) < batch.total_count:
+            return False
+        return all(it.status != "pending" for it in batch.items.values())
+
+    async def _update_batch_summary(self, batch: BatchState, *, final: bool = False) -> None:
+        if batch.summary_message is None:
+            return
+        ready_cnt = sum(1 for it in batch.items.values() if it.status == "ready")
+        uploaded_cnt = sum(1 for it in batch.items.values() if it.status == "uploaded")
+        failed_items = [it for it in sorted(batch.items.values(), key=lambda x: x.batch_index) if it.status == "failed"]
+        cancelled_cnt = sum(1 for it in batch.items.values() if it.status == "cancelled")
+        done_prep = ready_cnt + uploaded_cnt + len(failed_items) + cancelled_cnt
+
+        if final:
+            lines = [
+                f"✅ **Lote Completado en Orden**",
+                f"`{DIVIDER}`",
+                f"├ **Serie:** `{safe_code(batch.title, 52, fallback='Serie')}`",
+                f"├ **Subidos en orden:** `{uploaded_cnt}/{batch.total_count}`",
+            ]
+            if failed_items or cancelled_cnt:
+                lines.append(f"├ **Fallidos/Cancelados:** `{len(failed_items)} fallidos · {cancelled_cnt} cancelados`")
+                for fit in failed_items[:6]:
+                    cat_tag = f"[{fit.error_category}] " if fit.error_category else ""
+                    lines.append(
+                        f"• `{safe_code(fit.job.filename, 34)}`: `{cat_tag}{safe_code(fit.error_summary, 70)}`"
+                    )
+            else:
+                lines.append("└ Todos los capítulos se descargaron y subieron en orden.")
+        elif batch.uploading_started:
+            total_to_send = uploaded_cnt + ready_cnt
+            lines = [
+                f"📤 **Subiendo Lote en Orden (`{uploaded_cnt}/{max(1, total_to_send)}`)**",
+                f"`{DIVIDER}`",
+                f"├ **Serie:** `{safe_code(batch.title, 52, fallback='Serie')}`",
+                f"└ **Preparados:** `{done_prep}/{batch.total_count}` · **Fallidos:** `{len(failed_items)}`",
+            ]
+        else:
+            lines = [
+                f"📦 **Lote en Preparación (`{done_prep}/{batch.total_count}`)**",
+                f"`{DIVIDER}`",
+                f"├ **Serie:** `{safe_code(batch.title, 52, fallback='Serie')}`",
+                f"├ **Listos esperando subida:** `{ready_cnt}` · **Fallidos:** `{len(failed_items)}`",
+                "└ Cuando terminen todas las descargas se subirán en orden.",
+            ]
+        with contextlib.suppress(Exception):
+            await safe_edit_text(
+                batch.summary_message,
+                "\n".join(lines),
+                disable_web_page_preview=True,
+            )
+
+    async def _mark_batch_item_terminal(
+        self,
+        job: CompressionJob,
+        *,
+        status: Literal["failed", "cancelled", "uploaded"],
+        error_category: str = "",
+        error_summary: str = "",
+        in_size: int = 0,
+        out_size: int = 0,
+    ) -> None:
+        batch = self._batches.get(job.batch_id)
+        if batch is None:
+            return
+        batch.items[job.batch_index] = _PreparedBatchItem(
+            batch_index=job.batch_index,
+            job=job,
+            status=status,
+            in_size=in_size,
+            out_size=out_size,
+            error_category=error_category,
+            error_summary=error_summary,
+        )
+        await self._update_batch_summary(batch, final=False)
+        if self._is_batch_prep_complete(batch):
+            await self._flush_ready_batch_items(batch.batch_id, only_contiguous=False)
+
+    async def _flush_ready_batch_items(self, batch_id: str, *, only_contiguous: bool = False) -> None:
+        batch = self._batches.get(batch_id)
+        if batch is None:
+            return
+        async with batch.flush_lock:
+            all_prep_done = self._is_batch_prep_complete(batch)
+            if not all_prep_done and not only_contiguous:
+                return
+            batch.uploading_started = True
+            for idx in range(batch.next_upload_idx, batch.total_count):
+                item = batch.items.get(idx)
+                if item is None or item.status == "pending":
+                    if not all_prep_done:
+                        break
+                    batch.next_upload_idx = idx + 1
+                    continue
+
+                if item.status == "ready":
+                    await self._update_batch_summary(batch, final=False)
+                    item_job = item.job
+                    try:
+                        if item_job.cancel_event.is_set():
+                            item.status = "cancelled"
+                            item.error_summary = "Cancelado antes de subir."
+                        else:
+                            item_job.stage = "Subiendo capítulo del lote"
+                            item_updater = ProgressUpdater(
+                                item_job.status_message,
+                                min_interval_sec=self.config.progress_interval_sec,
+                            )
+                            via_link = await self._deliver_raw_stream_parts(
+                                job=item_job,
+                                files_to_send=item.files_to_send,
+                                caption=item.caption,
+                                thumb_path=item.thumb_path,
+                                duration_sec=item.duration_sec,
+                                width=item.width,
+                                height=item.height,
+                                updater=item_updater,
+                            )
+                            await self.db.record_job_completion(
+                                item.in_size,
+                                item.out_size,
+                                delivered_via_link=via_link,
+                            )
+                            await self.db.record_job_metrics(
+                                job_id=item_job.job_id,
+                                filename=item_job.filename,
+                                codec=item.codec_tag or item_job.options.codec,
+                                resolution=item.resolution_tag or item_job.options.resolution,
+                                input_bytes=item.in_size,
+                                output_bytes=item.out_size,
+                                duration_sec=float(item.duration_sec),
+                                elapsed_sec=item.elapsed_prep_sec,
+                                peak_ram_bytes=item.peak_ram_bytes,
+                                avg_ram_bytes=item.avg_ram_bytes,
+                                peak_cpu_pct=item.peak_cpu_pct,
+                                avg_cpu_pct=item.avg_cpu_pct,
+                                peak_disk_bytes=item.peak_disk_bytes,
+                            )
+                            if item_job.dedup_key:
+                                await self.db.record_processed_item(
+                                    item_key=item_job.dedup_key,
+                                    title=item_job.filename,
+                                    source_url=item_job.source_url,
+                                    file_size=item.out_size,
+                                    action_kind=item_job.action_kind,
+                                )
+                            with contextlib.suppress(Exception):
+                                if item_job.status_message is not None:
+                                    await item_job.status_message.delete()
+                            item.status = "uploaded"
+                    except JobCancelledError:
+                        item.status = "cancelled"
+                        item.error_summary = "Subida cancelada."
+                    except Exception as up_exc:
+                        err_cat, _ = classify_download_error(up_exc)
+                        item.status = "failed"
+                        item.error_category = err_cat
+                        item.error_summary = _sanitize_summary_for_user(str(up_exc))
+                        logger.error(
+                            "Error subiendo elemento %d del lote %s [%s]: %s",
+                            idx,
+                            batch_id,
+                            err_cat,
+                            up_exc,
+                            exc_info=True,
+                        )
+                    finally:
+                        if item.job_dir is not None:
+                            shutil.rmtree(item.job_dir, ignore_errors=True)
+                        item.files_to_send.clear()
+
+                batch.next_upload_idx = idx + 1
+
+            if batch.next_upload_idx >= batch.total_count:
+                await self._update_batch_summary(batch, final=True)
+                self._batches.pop(batch_id, None)
+            else:
+                await self._update_batch_summary(batch, final=False)

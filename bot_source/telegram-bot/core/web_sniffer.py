@@ -65,6 +65,7 @@ class WebSniffResult:
     cookies: list[dict[str, Any]] = field(default_factory=list)
     cookies_header: str = ""
     page_html: str = ""
+    raw_links: list[tuple[str, str]] = field(default_factory=list)
 
 
 def write_netscape_cookies(cookies: list[dict[str, Any]], dest: Path) -> Path | None:
@@ -358,7 +359,7 @@ async def _host_resolves_dns(
         return False
 
     orig_clean = (original_host or "").strip().rstrip(".").lower()
-    is_original_host = (not orig_clean) or (host == orig_clean)
+    is_original_host = bool(orig_clean) and (host == orig_clean)
 
     if not is_original_host:
         now = time.monotonic()
@@ -370,7 +371,8 @@ async def _host_resolves_dns(
 
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     loop = asyncio.get_running_loop()
-    for attempt in range(1 + _DNS_RETRY_COUNT):
+    max_attempts = (1 + _DNS_RETRY_COUNT) if is_original_host else 1
+    for attempt in range(max_attempts):
         try:
             await asyncio.wait_for(
                 loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
@@ -387,7 +389,7 @@ async def _host_resolves_dns(
                         return True
                 except Exception:
                     pass
-        if attempt < _DNS_RETRY_COUNT:
+        if attempt + 1 < max_attempts:
             await asyncio.sleep(_DNS_RETRY_DELAY_SEC)
 
     if not is_original_host:
@@ -551,6 +553,8 @@ async def sniff_web_media(
     url: str,
     bin_dir: Path | None = None,
     timeout_sec: float = 32.0,
+    *,
+    expand_series_dom: bool = False,
 ) -> WebSniffResult:
     """Abre una página web en Chromium headless (sin usar /tmp) y captura flujos de video, iframes y cookies."""
     url = _validate_external_url(url)
@@ -673,9 +677,20 @@ async def sniff_web_media(
                                 }
                             });
                         });
-                        const anchors = Array.from(document.querySelectorAll('a[href]'))
-                            .filter(a => !isIgnored(a))
-                            .map(a => [a.href, (a.textContent || '').trim()]);
+                        const anchors = Array.from(document.querySelectorAll('a[href], [data-href], [data-url]'))
+                            .filter(el => !isIgnored(el))
+                            .map(el => [
+                                el.href || el.getAttribute('href') || el.getAttribute('data-href') || el.getAttribute('data-url') || '',
+                                (el.textContent || el.getAttribute('title') || '').trim(),
+                            ])
+                            .filter(([u]) => Boolean(u));
+                        document.querySelectorAll('option[value]').forEach(opt => {
+                            if (isIgnored(opt)) return;
+                            const v = (opt.value || '').trim();
+                            if (v && (v.startsWith('http') || v.startsWith('/'))) {
+                                anchors.push([v, (opt.textContent || '').trim()]);
+                            }
+                        });
                         return { urls, embeds, anchors };
                     }"""
                 )
@@ -877,85 +892,150 @@ async def sniff_web_media(
                         await asyncio.sleep(5.0)
                 await _collect_dom_from_frames()
 
-                # Si hay pestañas/servidores de video (Opción 1, 2, Server...), recorrerlos para capturar iframes y streams
-                server_selectors = (
-                    ".TPlayerNv li",
-                    ".player-tabs li",
-                    ".player-tabs button",
-                    ".server-list li",
-                    ".server-list button",
-                    "[data-tplayernv]",
-                    "[class*='server' i] a",
-                    "[class*='server' i] button",
-                    "[class*='option' i]",
-                    "[class*='opcion' i]",
-                    ".aa-tbs a",
-                    ".tabs-video li",
-                )
-                clicked_tabs = 0
-                for sel in server_selectors:
-                    if clicked_tabs >= 6 or _has_hd_or_master_media(captured_media):
-                        break
-                    try:
-                        loc = page.locator(sel)
-                        cnt = min(await loc.count(), 6)
-                        if cnt == 0:
-                            continue
-                        for i in range(cnt):
-                            if _has_hd_or_master_media(captured_media) or clicked_tabs >= 6:
-                                break
-                            try:
-                                tab_el = loc.nth(i)
-                                in_ignored = await tab_el.evaluate(
-                                    "el => Boolean(el.closest(\"section.related, aside, nav, footer, header, .card, [class*='related' i], [class*='recomend' i], [class*='sidebar' i]\"))"
-                                )
-                                if in_ignored:
-                                    continue
-                                await tab_el.click(timeout=1500, force=True)
-                                clicked_tabs += 1
-                                await asyncio.sleep(1.8)
-                                await _collect_dom_from_frames()
-                            except Exception:
-                                logger.warning("Error pulsando pestaña de servidor en sniffer", exc_info=True)
-                                continue
-                    except Exception:
-                        logger.warning("Error localizando pestañas de servidor en sniffer", exc_info=True)
-                        continue
+                if expand_series_dom:
+                    # Esperar hidratación JS y expandir pestañas/acordeones/listas lazy de capítulos sin navegar fuera
+                    with contextlib.suppress(Exception):
+                        await page.wait_for_load_state("networkidle", timeout=4000)
+                    for frac in (0.35, 0.70, 1.0):
+                        with contextlib.suppress(Exception):
+                            await page.evaluate(
+                                f"() => window.scrollTo(0, Math.floor((document.body?.scrollHeight || 0) * {frac}))"
+                            )
+                            await asyncio.sleep(0.45)
 
-                # Pulsa controles de reproducción en la página principal e iframes incrustados si aún no hay stream HD o maestro
-                if not _has_hd_or_master_media(captured_media):
-                    selectors = (
-                        "video",
-                        ".play",
-                        "#play",
-                        ".bigPlay",
-                        "button[aria-label*='Play' i]",
-                        ".vjs-big-play-button",
-                        "[class*='play' i]",
+                    series_expand_selectors = (
+                        ".se-q",
+                        ".se-t",
+                        "[data-season]",
+                        "[data-temporada]",
+                        "[role='tab']",
+                        "summary",
+                        "button[class*='load' i]",
+                        "button[class*='more' i]",
+                        "button[class*='ver' i]",
+                        "button[class*='all' i]",
+                        "[class*='season' i] button",
+                        "[class*='temporada' i] button",
+                        "[class*='load-more' i]",
+                        "[class*='ver-mas' i]",
+                        "[class*='show-all' i]",
                     )
-                    for target_frame in [page.main_frame, *page.frames]:
-                        if _has_hd_or_master_media(captured_media):
+                    clicked_expand = 0
+                    for sel in series_expand_selectors:
+                        if clicked_expand >= 18:
                             break
-                        for selector in selectors:
-                            try:
-                                loc = target_frame.locator(selector).first
-                                if await loc.count() > 0:
-                                    in_ignored = await loc.evaluate(
-                                        "el => Boolean(el.closest(\"section.related, aside, nav, footer, header, .card, [class*='related' i], [class*='recomend' i], [class*='sidebar' i], [class*='trailer' i], .--t\"))"
+                        try:
+                            loc = page.locator(sel)
+                            cnt = min(await loc.count(), 12)
+                            for i in range(cnt):
+                                if clicked_expand >= 18:
+                                    break
+                                try:
+                                    el = loc.nth(i)
+                                    should_skip = await el.evaluate(
+                                        """el => {
+                                            const ign = "section.related, aside, nav, footer, header, [class*='related' i], [class*='recomend' i], [class*='sidebar' i]";
+                                            if (el.closest(ign)) return true;
+                                            const a = el.tagName === 'A' ? el : el.closest('a');
+                                            if (a) {
+                                                const href = (a.getAttribute('href') || '').trim();
+                                                if (href && !href.startsWith('#') && !href.startsWith('javascript:')) return true;
+                                            }
+                                            return false;
+                                        }"""
+                                    )
+                                    if should_skip:
+                                        continue
+                                    await el.click(timeout=1200, force=True)
+                                    clicked_expand += 1
+                                    await asyncio.sleep(0.35)
+                                except Exception:
+                                    continue
+                        except Exception:
+                            continue
+                    if clicked_expand > 0:
+                        await asyncio.sleep(0.8)
+                    await _collect_dom_from_frames()
+                else:
+                    # Si hay pestañas/servidores de video (Opción 1, 2, Server...), recorrerlos para capturar iframes y streams
+                    server_selectors = (
+                        ".TPlayerNv li",
+                        ".player-tabs li",
+                        ".player-tabs button",
+                        ".server-list li",
+                        ".server-list button",
+                        "[data-tplayernv]",
+                        "[class*='server' i] a",
+                        "[class*='server' i] button",
+                        "[class*='option' i]",
+                        "[class*='opcion' i]",
+                        ".aa-tbs a",
+                        ".tabs-video li",
+                    )
+                    clicked_tabs = 0
+                    for sel in server_selectors:
+                        if clicked_tabs >= 6 or _has_hd_or_master_media(captured_media):
+                            break
+                        try:
+                            loc = page.locator(sel)
+                            cnt = min(await loc.count(), 6)
+                            if cnt == 0:
+                                continue
+                            for i in range(cnt):
+                                if _has_hd_or_master_media(captured_media) or clicked_tabs >= 6:
+                                    break
+                                try:
+                                    tab_el = loc.nth(i)
+                                    in_ignored = await tab_el.evaluate(
+                                        "el => Boolean(el.closest(\"section.related, aside, nav, footer, header, .card, [class*='related' i], [class*='recomend' i], [class*='sidebar' i]\"))"
                                     )
                                     if in_ignored:
                                         continue
-                                    await loc.click(timeout=1500, force=True)
-                                    await asyncio.sleep(1.5)
-                                    if not _has_hd_or_master_media(captured_media):
-                                        with contextlib.suppress(Exception):
-                                            await loc.click(timeout=1200, force=True)
+                                    await tab_el.click(timeout=1500, force=True)
+                                    clicked_tabs += 1
+                                    await asyncio.sleep(1.8)
+                                    await _collect_dom_from_frames()
+                                except Exception:
+                                    logger.warning("Error pulsando pestaña de servidor en sniffer", exc_info=True)
+                                    continue
+                        except Exception:
+                            logger.warning("Error localizando pestañas de servidor en sniffer", exc_info=True)
+                            continue
+
+                    # Pulsa controles de reproducción en la página principal e iframes incrustados si aún no hay stream HD o maestro
+                    if not _has_hd_or_master_media(captured_media):
+                        selectors = (
+                            "video",
+                            ".play",
+                            "#play",
+                            ".bigPlay",
+                            "button[aria-label*='Play' i]",
+                            ".vjs-big-play-button",
+                            "[class*='play' i]",
+                        )
+                        for target_frame in [page.main_frame, *page.frames]:
+                            if _has_hd_or_master_media(captured_media):
+                                break
+                            for selector in selectors:
+                                try:
+                                    loc = target_frame.locator(selector).first
+                                    if await loc.count() > 0:
+                                        in_ignored = await loc.evaluate(
+                                            "el => Boolean(el.closest(\"section.related, aside, nav, footer, header, .card, [class*='related' i], [class*='recomend' i], [class*='sidebar' i], [class*='trailer' i], .--t\"))"
+                                        )
+                                        if in_ignored:
+                                            continue
+                                        await loc.click(timeout=1500, force=True)
                                         await asyncio.sleep(1.5)
-                                    if _has_hd_or_master_media(captured_media):
-                                        break
-                            except Exception:
-                                logger.warning("Error pulsando control de reproducción en sniffer", exc_info=True)
-                                continue
+                                        if not _has_hd_or_master_media(captured_media):
+                                            with contextlib.suppress(Exception):
+                                                await loc.click(timeout=1200, force=True)
+                                            await asyncio.sleep(1.5)
+                                        if _has_hd_or_master_media(captured_media):
+                                            break
+                                except Exception:
+                                    logger.warning("Error pulsando control de reproducción en sniffer", exc_info=True)
+                                    continue
 
                 title = (await page.title()) or ""
                 try:
@@ -1015,4 +1095,5 @@ async def sniff_web_media(
         cookies=captured_cookies,
         cookies_header=cookies_hdr,
         page_html=page_html,
+        raw_links=list(dict.fromkeys(raw_links)),
     )

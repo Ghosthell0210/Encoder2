@@ -46,7 +46,13 @@ from core.media_probe import format_mediainfo_report, probe_media
 from core.media_tools import generate_hd_frames, generate_screenshot_grid
 from core.queue_manager import ActionKind, CompressionJob, QueueManager
 from core.resource_monitor import quick_owner_telemetry
-from core.series_extractor import SeriesCatalog, extract_series_catalog, is_likely_series_url
+from core.series_extractor import (
+    SeriesCatalog,
+    SeriesEpisode,
+    extract_series_catalog,
+    is_likely_series_url,
+    parse_series_episode_selection,
+)
 from core.torrent_downloader import is_magnet_link, is_torrent_url
 from core.ui_helpers import (
     DIVIDER,
@@ -98,6 +104,7 @@ def register_user_handlers(
     awaiting_search_users: set[int] = set()
     pending_anime_searches: dict[str, dict[str, Any]] = {}
     awaiting_anime_search_users: set[int] = set()
+    awaiting_series_selection: dict[int, tuple[str, int, int]] = {}
     pending_ls_state: dict[int, tuple[str, list[WorkspaceEntry]]] = {}
 
     async def _authorized(msg_or_cb: Message | CallbackQuery) -> bool:
@@ -234,12 +241,14 @@ def register_user_handlers(
             return
         assert message.from_user is not None
         was_waiting_search = message.from_user.id in awaiting_search_users
+        was_waiting_series = awaiting_series_selection.pop(message.from_user.id, None) is not None
         awaiting_search_users.discard(message.from_user.id)
+        awaiting_anime_search_users.discard(message.from_user.id)
         cnt = await queue_mgr.cancel_user_jobs(message.from_user.id)
         if cnt > 0:
             await message.reply_text(f"🛑 Se han cancelado `{cnt}` de tus trabajos activos o en cola.")
-        elif was_waiting_search:
-            await message.reply_text("❌ Búsqueda cancelada.")
+        elif was_waiting_search or was_waiting_series:
+            await message.reply_text("❌ Operación cancelada.")
         else:
             await message.reply_text("ℹ️ No tienes ningún trabajo activo o en cola para cancelar.")
 
@@ -700,6 +709,168 @@ def register_user_handlers(
 
         await _present_video_menu(message, media, fname, fsize)
 
+    def _series_home_payload(s_job_id: str, ctx: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+        catalog: SeriesCatalog = ctx["catalog"]
+        cur_height = int(ctx.get("max_height") or 0)
+        cur_action: ActionKind = "compress" if ctx.get("action_kind") == "compress" else "leech"
+        defer_upload = bool(ctx.get("defer_upload"))
+        season_summary = ", ".join(
+            f"T{s.season_number} ({len(s.episodes)})" for s in catalog.seasons[:8]
+        )
+        if len(catalog.seasons) > 8:
+            season_summary += f" (+{len(catalog.seasons) - 8} más)"
+        res_lbl = format_series_res_label(cur_height)
+        batch_line = (
+            "📦 Esperar lote completo → Subir en orden"
+            if defer_upload
+            else "⚡ Subir cada capítulo al instante"
+        )
+        txt = (
+            f"📺 **Serie Detectada**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
+            f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
+            f"├ **Capítulos:** `{catalog.total_episodes}` · **Resolución:** `{res_lbl}`\n"
+            f"├ **Entrega:** `{batch_line}`\n"
+            f"└ **Ajusta opciones, re-escanea o elige temporada:**"
+        )
+        kb = build_series_seasons_keyboard(
+            s_job_id,
+            catalog,
+            max_height=cur_height,
+            action_kind=cur_action,
+            defer_upload=defer_upload,
+        )
+        return txt, kb
+
+    def _series_season_payload(
+        s_job_id: str,
+        ctx: dict[str, Any],
+        season_num: int,
+        page: int = 0,
+    ) -> tuple[str, InlineKeyboardMarkup] | None:
+        catalog: SeriesCatalog = ctx["catalog"]
+        season = next((s for s in catalog.seasons if s.season_number == season_num), None)
+        if not season:
+            return None
+        cur_height = int(ctx.get("max_height") or 0)
+        cur_action: ActionKind = "compress" if ctx.get("action_kind") == "compress" else "leech"
+        defer_upload = bool(ctx.get("defer_upload"))
+        select_mode = bool(ctx.get("select_mode"))
+        selected_map: dict[int, set[int]] = ctx.setdefault("selected_by_season", {})
+        sel_indices = {i for i in selected_map.get(season_num, set()) if 0 <= i < len(season.episodes)}
+        selected_map[season_num] = sel_indices
+        res_lbl = format_series_res_label(cur_height)
+        mode_lbl = "Comprimir" if cur_action == "compress" else "Leech (Sin recodificar)"
+        batch_lbl = "Esperar lote → Subir en orden" if defer_upload else "Subir al instante"
+        sel_summary = ""
+        if sel_indices:
+            tags = ", ".join(season.episodes[i].episode_label for i in sorted(sel_indices)[:12])
+            if len(sel_indices) > 12:
+                tags += f" (+{len(sel_indices) - 12})"
+            sel_summary = f"├ **Elegidos ({len(sel_indices)}):** `{tags}`\n"
+        fmt_sample = season.episodes[0].formatted_filename("mp4") if season.episodes else "Serie.mp4"
+        txt = (
+            f"📂 **{safe_code(catalog.series_title, 48, fallback='Serie')} · Temporada {season.season_number}**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Capítulos disponibles:** `{len(season.episodes)}`\n"
+            f"{sel_summary}"
+            f"├ **Resolución:** `{res_lbl}` · **Modo:** `{mode_lbl}`\n"
+            f"├ **Entrega:** `{batch_lbl}`\n"
+            f"└ **Formato:** `{safe_code(fmt_sample, 54)}`"
+        )
+        kb = build_series_episodes_keyboard(
+            s_job_id,
+            season,
+            page=page,
+            max_height=cur_height,
+            action_kind=cur_action,
+            select_mode=select_mode,
+            selected_indices=sel_indices,
+            defer_upload=defer_upload,
+        )
+        return txt, kb
+
+    async def _enqueue_series_episodes(
+        summary_msg: Message,
+        ctx: dict[str, Any],
+        episodes: list[SeriesEpisode],
+        *,
+        title_label: str,
+    ) -> list[int]:
+        catalog: SeriesCatalog = ctx["catalog"]
+        cur_height = int(ctx.get("max_height") or 0)
+        cur_action: ActionKind = "compress" if ctx.get("action_kind") == "compress" else "leech"
+        defer_upload = bool(ctx.get("defer_upload")) and len(episodes) > 1
+        max_h_arg = cur_height if cur_height > 0 else None
+        res_tag = f" · `{cur_height}p`" if max_h_arg else ""
+        mode_lbl = "Comprimir" if cur_action == "compress" else "Leech"
+
+        batch_id = f"b_{secrets.token_hex(4)}" if defer_upload else ""
+        if batch_id:
+            queue_mgr.register_batch(
+                batch_id,
+                user_id=ctx["user_id"],
+                chat_id=ctx["chat_id"],
+                title=catalog.series_title,
+                total_count=len(episodes),
+                summary_message=summary_msg,
+            )
+
+        queued_positions: list[int] = []
+        for idx, ep in enumerate(episodes):
+            sub_id = secrets.token_hex(4)
+            target_name = ep.formatted_filename("mp4")
+            pos = await queue_mgr.enqueue(
+                CompressionJob(
+                    job_id=sub_id,
+                    user_id=ctx["user_id"],
+                    user_label=ctx["user_label"],
+                    chat_id=ctx["chat_id"],
+                    status_message=None,
+                    filename=target_name,
+                    preserve_filename=True,
+                    options=ctx["options"],
+                    source_url=ep.url,
+                    download_max_height=max_h_arg,
+                    download_headers=dict(catalog.headers),
+                    download_cookies=list(catalog.cookies),
+                    action_kind=cur_action,
+                    dedup_key=make_canonical_item_key(ep.url),
+                    batch_id=batch_id,
+                    batch_index=idx,
+                )
+            )
+            queued_positions.append(pos)
+
+        first_name = episodes[0].formatted_filename("mp4")
+        last_name = episodes[-1].formatted_filename("mp4")
+        if batch_id:
+            await safe_edit_text(
+                summary_msg,
+                f"📦 **{title_label} en Lote Ordenado ({mode_lbl})**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Serie:** `{safe_code(catalog.series_title, 48, fallback='Serie')}`\n"
+                f"├ **Capítulos en lote:** `{len(queued_positions)}`{res_tag}\n"
+                f"├ **Primero:** `{safe_code(first_name, 52)}`\n"
+                f"└ **Último:** `{safe_code(last_name, 52)}`\n\n"
+                "⏳ Descargando todos los capítulos primero; al terminar se subirán en orden.",
+                disable_web_page_preview=True,
+            )
+        else:
+            await safe_edit_text(
+                summary_msg,
+                f"📥 **{title_label} Encolados ({mode_lbl})**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Serie:** `{safe_code(catalog.series_title, 48, fallback='Serie')}`\n"
+                f"├ **Capítulos en cola:** `{len(queued_positions)}`{res_tag}\n"
+                f"├ **Desde:** `{safe_code(first_name, 52)}`\n"
+                f"└ **Hasta:** `{safe_code(last_name, 52)}`\n\n"
+                "⏳ Iré publicando el progreso conforme inicie cada capítulo.",
+                disable_web_page_preview=True,
+            )
+        return queued_positions
+
     async def _present_series_catalog(
         wait_msg: Message,
         user_id: int,
@@ -707,37 +878,28 @@ def register_user_handlers(
         chat_id: int,
         opts: CompressionOptions,
         catalog: SeriesCatalog,
+        source_url: str = "",
     ) -> None:
         s_job_id = secrets.token_hex(4)
         pending_series[s_job_id] = {
             "user_id": user_id,
             "user_label": user_label,
             "chat_id": chat_id,
+            "source_url": source_url or catalog.series_url,
+            "panel_message": wait_msg,
             "options": opts,
             "catalog": catalog,
             "max_height": 0,
             "action_kind": "leech",
+            "select_mode": False,
+            "selected_by_season": {},
+            "defer_upload": False,
         }
-        season_summary = ", ".join(
-            f"T{s.season_number} ({len(s.episodes)})" for s in catalog.seasons[:8]
-        )
-        if len(catalog.seasons) > 8:
-            season_summary += f" (+{len(catalog.seasons) - 8} más)"
-        res_lbl = format_series_res_label(0)
+        txt, kb = _series_home_payload(s_job_id, pending_series[s_job_id])
         await safe_edit_text(
             wait_msg,
-            f"📺 **Serie Detectada**\n"
-            f"`{DIVIDER}`\n"
-            f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
-            f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
-            f"├ **Capítulos:** `{catalog.total_episodes}` · **Resolución:** `{res_lbl}`\n"
-            f"└ **Ajusta resolución/modo o elige una temporada:**",
-            reply_markup=build_series_seasons_keyboard(
-                s_job_id,
-                catalog,
-                max_height=0,
-                action_kind="leech",
-            ),
+            txt,
+            reply_markup=kb,
             disable_web_page_preview=True,
         )
 
@@ -776,7 +938,9 @@ def register_user_handlers(
             with contextlib.suppress(Exception):
                 catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
                 if catalog and catalog.seasons:
-                    await _present_series_catalog(wait, user_id, user_label, chat_id, opts, catalog)
+                    await _present_series_catalog(
+                        wait, user_id, user_label, chat_id, opts, catalog, source_url=url
+                    )
                     return
 
         probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
@@ -799,7 +963,9 @@ def register_user_handlers(
                 with contextlib.suppress(Exception):
                     catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
                     if catalog and catalog.total_episodes > 1:
-                        await _present_series_catalog(wait, user_id, user_label, chat_id, opts, catalog)
+                        await _present_series_catalog(
+                            wait, user_id, user_label, chat_id, opts, catalog, source_url=url
+                        )
                         return
 
             with contextlib.suppress(Exception):
@@ -1071,6 +1237,8 @@ def register_user_handlers(
         m_mag = MAGNET_IN_TEXT_RE.search(text)
         if m_mag and is_magnet_link(m_mag.group(0)):
             awaiting_search_users.discard(message.from_user.id)
+            awaiting_anime_search_users.discard(message.from_user.id)
+            awaiting_series_selection.pop(message.from_user.id, None)
             magnet = m_mag.group(0)
             opts = await _load_user_opts(message.from_user.id)
             job_id = secrets.token_hex(4)
@@ -1092,12 +1260,70 @@ def register_user_handlers(
 
         m_url = URL_REGEX.search(text)
         if not m_url:
-            if message.from_user.id in awaiting_anime_search_users:
-                awaiting_anime_search_users.discard(message.from_user.id)
+            uid = message.from_user.id
+            if uid in awaiting_series_selection:
+                s_job_id, season_num, page = awaiting_series_selection[uid]
+                if text.lower() in {"cancel", "cancelar", "salir"}:
+                    awaiting_series_selection.pop(uid, None)
+                    await safe_reply_text(message, "❌ Selección por texto cancelada.")
+                    return
+                ctx = pending_series.get(s_job_id)
+                if not ctx:
+                    awaiting_series_selection.pop(uid, None)
+                    await safe_reply_text(message, "⚠️ El panel de serie expiró. Envía el enlace nuevamente.")
+                    return
+                catalog_obj: SeriesCatalog = ctx["catalog"]
+                season_obj = next((s for s in catalog_obj.seasons if s.season_number == season_num), None)
+                if not season_obj or not season_obj.episodes:
+                    awaiting_series_selection.pop(uid, None)
+                    await safe_reply_text(message, "⚠️ Temporada no disponible.")
+                    return
+                matched_indices, invalid_tokens = parse_series_episode_selection(text, season_obj.episodes)
+                if not matched_indices:
+                    await safe_reply_text(
+                        message,
+                        "⚠️ No encontré capítulos válidos en esa lista.\n"
+                        "Escribe números o rangos existentes (ej: `1,3,7,9` o `1,3,5-8`, o `cancelar`).",
+                    )
+                    return
+                awaiting_series_selection.pop(uid, None)
+                sel_map: dict[int, set[int]] = ctx.setdefault("selected_by_season", {})
+                sel_map[season_num] = set(matched_indices)
+                ctx["select_mode"] = True
+                target_page = matched_indices[0] // 16 if matched_indices else page
+                rendered = _series_season_payload(s_job_id, ctx, season_num, page=target_page)
+                if rendered is not None:
+                    panel_txt, panel_kb = rendered
+                    old_panel = ctx.get("panel_message")
+                    if old_panel is not None:
+                        with contextlib.suppress(Exception):
+                            await safe_edit_text(
+                                old_panel,
+                                panel_txt,
+                                reply_markup=panel_kb,
+                                disable_web_page_preview=True,
+                            )
+                    new_panel = await safe_reply_text(
+                        message,
+                        panel_txt,
+                        reply_markup=panel_kb,
+                        disable_web_page_preview=True,
+                    )
+                    ctx["panel_message"] = new_panel
+                if invalid_tokens:
+                    inv_lbl = ", ".join(invalid_tokens[:8])
+                    await safe_reply_text(
+                        message,
+                        f"✅ Marcados `{len(matched_indices)}` capítulos. Ignorados (no existen): `{safe_code(inv_lbl, 80)}`.",
+                    )
+                return
+
+            if uid in awaiting_anime_search_users:
+                awaiting_anime_search_users.discard(uid)
                 await _run_anime_search(message, text)
                 return
-            if message.from_user.id in awaiting_search_users:
-                awaiting_search_users.discard(message.from_user.id)
+            if uid in awaiting_search_users:
+                awaiting_search_users.discard(uid)
                 await _run_compucali_search(message, text)
                 return
             if (
@@ -1111,6 +1337,7 @@ def register_user_handlers(
 
         awaiting_search_users.discard(message.from_user.id)
         awaiting_anime_search_users.discard(message.from_user.id)
+        awaiting_series_selection.pop(message.from_user.id, None)
         url = m_url.group(0)
         opts = await _load_user_opts(message.from_user.id)
         await _analyze_and_present_url(
@@ -1570,56 +1797,31 @@ def register_user_handlers(
         if not ctx:
             await query.answer("Catálogo de serie expirado. Envía el enlace nuevamente.", show_alert=True)
             return
+        ctx["panel_message"] = query.message
         catalog: SeriesCatalog = ctx["catalog"]
 
         cur_height = int(ctx.get("max_height") or 0)
         cur_action: ActionKind = "compress" if ctx.get("action_kind") == "compress" else "leech"
 
         async def _render_series_home() -> None:
-            season_summary = ", ".join(
-                f"T{s.season_number} ({len(s.episodes)})" for s in catalog.seasons[:8]
-            )
-            if len(catalog.seasons) > 8:
-                season_summary += f" (+{len(catalog.seasons) - 8} más)"
-            res_lbl = format_series_res_label(cur_height)
+            txt, kb = _series_home_payload(job_id, ctx)
             await safe_edit_text(
                 query.message,
-                f"📺 **Serie Detectada**\n"
-                f"`{DIVIDER}`\n"
-                f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
-                f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
-                f"├ **Capítulos:** `{catalog.total_episodes}` · **Resolución:** `{res_lbl}`\n"
-                f"└ **Ajusta resolución/modo o elige una temporada:**",
-                reply_markup=build_series_seasons_keyboard(
-                    job_id,
-                    catalog,
-                    max_height=cur_height,
-                    action_kind=cur_action,
-                ),
+                txt,
+                reply_markup=kb,
                 disable_web_page_preview=True,
             )
 
         async def _render_season_view(season_num: int, page: int = 0) -> bool:
-            season = next((s for s in catalog.seasons if s.season_number == season_num), None)
-            if not season:
+            rendered = _series_season_payload(job_id, ctx, season_num, page=page)
+            if rendered is None:
                 await query.answer("Temporada no encontrada.", show_alert=True)
                 return False
-            res_lbl = format_series_res_label(cur_height)
-            mode_lbl = "Comprimir" if cur_action == "compress" else "Leech (Sin recodificar)"
+            txt, kb = rendered
             await safe_edit_text(
                 query.message,
-                f"📂 **{safe_code(catalog.series_title, 48, fallback='Serie')} · Temporada {season.season_number}**\n"
-                f"`{DIVIDER}`\n"
-                f"├ **Capítulos disponibles:** `{len(season.episodes)}`\n"
-                f"├ **Resolución:** `{res_lbl}` · **Modo:** `{mode_lbl}`\n"
-                f"└ **Formato:** `{safe_code(season.episodes[0].formatted_filename('mp4'), 54)}`",
-                reply_markup=build_series_episodes_keyboard(
-                    job_id,
-                    season,
-                    page=page,
-                    max_height=cur_height,
-                    action_kind=cur_action,
-                ),
+                txt,
+                reply_markup=kb,
                 disable_web_page_preview=True,
             )
             return True
@@ -1630,13 +1832,67 @@ def register_user_handlers(
 
         if action == "cancel":
             pending_series.pop(job_id, None)
+            awaiting_series_selection.pop(query.from_user.id, None)
             await safe_edit_text(query.message, "❌ Selección de serie cancelada.")
             await query.answer()
             return
 
         if action == "back":
+            awaiting_series_selection.pop(query.from_user.id, None)
             await _render_series_home()
             await query.answer()
+            return
+
+        if action == "rescan":
+            awaiting_series_selection.pop(query.from_user.id, None)
+            rescan_url = str(catalog.series_url or ctx.get("source_url") or "").strip()
+            if not rescan_url:
+                await query.answer("No hay URL disponible para re-escanear.", show_alert=True)
+                return
+            await query.answer("Re-escaneando con Playwright...")
+            await safe_edit_text(
+                query.message,
+                "🔄 **Re-escaneando serie con Playwright...**\n"
+                f"`{DIVIDER}`\n"
+                "Expandiendo pestañas y listas dinámicas; espera un momento.",
+                disable_web_page_preview=True,
+            )
+            old_selected_ep_nums: dict[int, set[int]] = {}
+            for sn, idx_set in (ctx.get("selected_by_season") or {}).items():
+                old_sea = next((s for s in catalog.seasons if s.season_number == sn), None)
+                if old_sea:
+                    old_selected_ep_nums[sn] = {
+                        old_sea.episodes[i].episode
+                        for i in idx_set
+                        if 0 <= i < len(old_sea.episodes)
+                    }
+
+            new_catalog = None
+            with contextlib.suppress(Exception):
+                new_catalog = await extract_series_catalog(
+                    rescan_url,
+                    bin_dir=config.bin_dir,
+                    force_playwright=True,
+                )
+            if new_catalog and new_catalog.seasons:
+                ctx["catalog"] = new_catalog
+                catalog = new_catalog
+                remapped: dict[int, set[int]] = {}
+                for new_sea in new_catalog.seasons:
+                    wanted_nums = old_selected_ep_nums.get(new_sea.season_number)
+                    if wanted_nums:
+                        remapped[new_sea.season_number] = {
+                            i for i, ep in enumerate(new_sea.episodes) if ep.episode in wanted_nums
+                        }
+                ctx["selected_by_season"] = remapped
+
+            if len(parts) > 3 and parts[3].isdigit():
+                s_num = int(parts[3])
+                pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+                if next((s for s in catalog.seasons if s.season_number == s_num), None) is not None:
+                    await _render_season_view(s_num, pg)
+                    return
+            await _render_series_home()
             return
 
         if action == "res":
@@ -1666,6 +1922,70 @@ def register_user_handlers(
             await query.answer(f"Modo: {'Comprimir' if cur_action == 'compress' else 'Leech'}")
             return
 
+        if action == "batch":
+            new_defer = not bool(ctx.get("defer_upload"))
+            ctx["defer_upload"] = new_defer
+            if len(parts) > 3 and parts[3].isdigit():
+                s_num = int(parts[3])
+                pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+                if not await _render_season_view(s_num, pg):
+                    return
+            else:
+                await _render_series_home()
+            await query.answer(
+                "Entrega: Esperar lote y subir en orden" if new_defer else "Entrega: Subir cada capítulo al instante"
+            )
+            return
+
+        if action == "msel" and len(parts) > 3 and parts[3].isdigit():
+            s_num = int(parts[3])
+            pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+            new_msel = not bool(ctx.get("select_mode"))
+            ctx["select_mode"] = new_msel
+            if await _render_season_view(s_num, pg):
+                await query.answer("Modo selección múltiple ACTIVADO" if new_msel else "Modo selección múltiple DESACTIVADO")
+            return
+
+        if action == "txt" and len(parts) > 3 and parts[3].isdigit():
+            s_num = int(parts[3])
+            pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+            season = next((s for s in catalog.seasons if s.season_number == s_num), None)
+            if not season:
+                await query.answer("Temporada no encontrada.", show_alert=True)
+                return
+            awaiting_series_selection[query.from_user.id] = (job_id, s_num, pg)
+            await safe_reply_text(
+                query.message,
+                f"⌨️ **Selección manual · Temporada {s_num}**\n"
+                f"`{DIVIDER}`\n"
+                "Envía los capítulos exactos que quieres bajar separados por coma o rango.\n"
+                "• Ejemplos: `1,3,7,9` · `1,3,5-8` · `todos`\n"
+                "• Escribe `cancelar` para salir sin cambios.",
+            )
+            await query.answer("Escribe los números en el chat.")
+            return
+
+        if action == "selall" and len(parts) > 3 and parts[3].isdigit():
+            s_num = int(parts[3])
+            pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+            season = next((s for s in catalog.seasons if s.season_number == s_num), None)
+            if not season:
+                await query.answer("Temporada no encontrada.", show_alert=True)
+                return
+            ctx.setdefault("selected_by_season", {})[s_num] = set(range(len(season.episodes)))
+            ctx["select_mode"] = True
+            if await _render_season_view(s_num, pg):
+                await query.answer(f"Marcados {len(season.episodes)} capítulos.")
+            return
+
+        if action == "clear" and len(parts) > 3 and parts[3].isdigit():
+            s_num = int(parts[3])
+            pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+            ctx.setdefault("selected_by_season", {})[s_num] = set()
+            if await _render_season_view(s_num, pg):
+                await query.answer("Selección limpiada.")
+            return
+
         if action in {"s", "p"} and len(parts) > 3 and parts[3].isdigit():
             season_num = int(parts[3])
             page = int(parts[4]) if action == "p" and len(parts) > 4 and parts[4].isdigit() else 0
@@ -1676,6 +1996,32 @@ def register_user_handlers(
         max_h_arg = cur_height if cur_height > 0 else None
         res_tag = f" · `{cur_height}p`" if max_h_arg else ""
 
+        if action == "selgo" and len(parts) > 3 and parts[3].isdigit():
+            season_num = int(parts[3])
+            season = next((s for s in catalog.seasons if s.season_number == season_num), None)
+            if not season or not season.episodes:
+                await query.answer("No hay capítulos en esta temporada.", show_alert=True)
+                return
+            sel_indices = sorted(
+                i for i in (ctx.get("selected_by_season") or {}).get(season_num, set())
+                if 0 <= i < len(season.episodes)
+            )
+            if not sel_indices:
+                await query.answer("Selecciona al menos un capítulo primero.", show_alert=True)
+                return
+            pending_series.pop(job_id, None)
+            awaiting_series_selection.pop(query.from_user.id, None)
+            chosen_eps = [season.episodes[i] for i in sel_indices]
+            queued_positions = await _enqueue_series_episodes(
+                query.message,
+                ctx,
+                chosen_eps,
+                title_label=f"Selección T{season.season_number} ({len(chosen_eps)} caps)",
+            )
+            mode_lbl = "Comprimir" if cur_action == "compress" else "Leech"
+            await query.answer(f"Encolados {len(queued_positions)} capítulos ({mode_lbl}).")
+            return
+
         if action == "all" and len(parts) > 3 and parts[3].isdigit():
             season_num = int(parts[3])
             season = next((s for s in catalog.seasons if s.season_number == season_num), None)
@@ -1683,42 +2029,14 @@ def register_user_handlers(
                 await query.answer("No hay capítulos en esta temporada.", show_alert=True)
                 return
             pending_series.pop(job_id, None)
-            queued_positions: list[int] = []
-            for ep in season.episodes:
-                sub_id = secrets.token_hex(4)
-                target_name = ep.formatted_filename("mp4")
-                pos = await queue_mgr.enqueue(
-                    CompressionJob(
-                        job_id=sub_id,
-                        user_id=ctx["user_id"],
-                        user_label=ctx["user_label"],
-                        chat_id=ctx["chat_id"],
-                        status_message=None,
-                        filename=target_name,
-                        preserve_filename=True,
-                        options=ctx["options"],
-                        source_url=ep.url,
-                        download_max_height=max_h_arg,
-                        download_headers=dict(catalog.headers),
-                        download_cookies=list(catalog.cookies),
-                        action_kind=cur_action,
-                        dedup_key=make_canonical_item_key(ep.url),
-                    )
-                )
-                queued_positions.append(pos)
-            first_name = season.episodes[0].formatted_filename("mp4")
-            last_name = season.episodes[-1].formatted_filename("mp4")
-            mode_lbl = "Comprimir" if cur_action == "compress" else "Leech"
-            await safe_edit_text(
+            awaiting_series_selection.pop(query.from_user.id, None)
+            queued_positions = await _enqueue_series_episodes(
                 query.message,
-                f"📥 **Temporada {season.season_number} Encolada ({mode_lbl})**\n"
-                f"`{DIVIDER}`\n"
-                f"├ **Serie:** `{safe_code(catalog.series_title, 48, fallback='Serie')}`\n"
-                f"├ **Capítulos en cola:** `{len(queued_positions)}`{res_tag}\n"
-                f"├ **Desde:** `{safe_code(first_name, 52)}`\n"
-                f"└ **Hasta:** `{safe_code(last_name, 52)}`\n\n"
-                "⏳ Iré publicando el progreso conforme inicie cada capítulo.",
+                ctx,
+                season.episodes,
+                title_label=f"Temporada {season.season_number}",
             )
+            mode_lbl = "Comprimir" if cur_action == "compress" else "Leech"
             await query.answer(f"Encolados {len(queued_positions)} capítulos ({mode_lbl}).")
             return
 
@@ -1730,6 +2048,19 @@ def register_user_handlers(
                 await query.answer("Capítulo no encontrado.", show_alert=True)
                 return
             ep = season.episodes[abs_idx]
+            if ctx.get("select_mode"):
+                sel_set = ctx.setdefault("selected_by_season", {}).setdefault(season_num, set())
+                if abs_idx in sel_set:
+                    sel_set.remove(abs_idx)
+                    ans_txt = f"▫️ Desmarcado {ep.episode_label}"
+                else:
+                    sel_set.add(abs_idx)
+                    ans_txt = f"✅ Marcado {ep.episode_label} ({len(sel_set)} elegidos)"
+                pg = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else (abs_idx // 16)
+                await _render_season_view(season_num, pg)
+                await query.answer(ans_txt)
+                return
+
             sub_id = secrets.token_hex(4)
             target_name = ep.formatted_filename("mp4")
             mode_lbl = "Comprimir" if cur_action == "compress" else "Leech"
@@ -1768,6 +2099,7 @@ def register_user_handlers(
                 await query.answer("No hay capítulo directo activo.", show_alert=True)
                 return
             pending_series.pop(job_id, None)
+            awaiting_series_selection.pop(query.from_user.id, None)
             sub_id = secrets.token_hex(4)
             target_name = cur_ep.formatted_filename("mp4")
             akind: ActionKind = "compress" if action == "cur_comp" else "leech"

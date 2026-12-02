@@ -195,9 +195,10 @@ def _ensure_external_stubs() -> None:
 
 _ensure_external_stubs()
 
-from core import net_guard, queue_manager, web_sniffer  # noqa: E402
+from core import net_guard, queue_manager, series_extractor, uploader, web_sniffer  # noqa: E402
 from core.error_classify import classify_download_error  # noqa: E402
 from core.ffmpeg_engine import CompressionOptions  # noqa: E402
+from sites import base as sites_base  # noqa: E402
 
 
 class TestDnsRetryAndCachePolicy(unittest.TestCase):
@@ -230,7 +231,10 @@ class TestDnsRetryAndCachePolicy(unittest.TestCase):
                 mock.patch.object(web_sniffer, "resolve_host_doh", return_value=[]),
                 mock.patch.object(web_sniffer.asyncio, "sleep", side_effect=_fake_sleep),
             ):
-                ok = await web_sniffer._host_resolves_dns("https://seriesdonghua.com/ep/114")
+                ok = await web_sniffer._host_resolves_dns(
+                    "https://seriesdonghua.com/ep/114",
+                    original_host="seriesdonghua.com",
+                )
 
             self.assertTrue(ok)
             self.assertEqual(calls, 3)
@@ -258,7 +262,7 @@ class TestDnsRetryAndCachePolicy(unittest.TestCase):
                 mock.patch.object(web_sniffer, "resolve_host_doh", return_value=[]),
                 mock.patch.object(web_sniffer.asyncio, "sleep", side_effect=_fake_sleep),
             ):
-                # 1) Host original de la URL del usuario: agota 1 + 2 reintentos y NO se guarda en caché
+                # 1) Host original pasado explícitamente: 1 + 2 reintentos (1s) y NO se cachea
                 ok_orig = await web_sniffer._host_resolves_dns(
                     "https://seriesdonghua.com/ep/1",
                     original_host="seriesdonghua.com",
@@ -268,7 +272,7 @@ class TestDnsRetryAndCachePolicy(unittest.TestCase):
                 self.assertEqual(sleeps, [1.0, 1.0])
                 self.assertNotIn("seriesdonghua.com", web_sniffer._FAILED_DNS_CACHE)
 
-                # 2) Otro host (p.ej. espejo): sí se cachea, pero máximo 45s aunque no sea timeout
+                # 2) Otro host distinto al original: único intento (sin sleep) y caché máx. 45s
                 t_before = time.monotonic()
                 ok_other = await web_sniffer._host_resolves_dns(
                     "https://www.seriesdonghua.com/ep/1",
@@ -276,11 +280,48 @@ class TestDnsRetryAndCachePolicy(unittest.TestCase):
                 )
                 t_after = time.monotonic()
                 self.assertFalse(ok_other)
-                self.assertEqual(calls, 6)
+                self.assertEqual(calls, 4)
+                self.assertEqual(sleeps, [1.0, 1.0])
                 self.assertIn("www.seriesdonghua.com", web_sniffer._FAILED_DNS_CACHE)
                 ttl = web_sniffer._FAILED_DNS_CACHE["www.seriesdonghua.com"] - t_before
                 self.assertLessEqual(ttl, 45.0 + (t_after - t_before))
                 self.assertGreater(ttl, 0.0)
+
+                # 3) original_host=None se trata como NO original: único intento (sin sleep) y caché 45s
+                t_before_none = time.monotonic()
+                ok_none = await web_sniffer._host_resolves_dns("https://mirror.example.invalid/ep/1")
+                t_after_none = time.monotonic()
+                self.assertFalse(ok_none)
+                self.assertEqual(calls, 5)
+                self.assertEqual(sleeps, [1.0, 1.0])
+                self.assertIn("mirror.example.invalid", web_sniffer._FAILED_DNS_CACHE)
+                ttl_none = web_sniffer._FAILED_DNS_CACHE["mirror.example.invalid"] - t_before_none
+                self.assertLessEqual(ttl_none, 45.0 + (t_after_none - t_before_none))
+                self.assertGreater(ttl_none, 0.0)
+
+        asyncio.run(_run())
+
+    def test_fetch_page_html_passes_original_host(self) -> None:
+        async def _run() -> None:
+            seen_calls: list[tuple[str, str | None]] = []
+
+            async def _fake_dns(cand_url: str, timeout_sec: float = 2.0, *, original_host: str | None = None) -> bool:
+                seen_calls.append((cand_url, original_host))
+                return False
+
+            with mock.patch.object(series_extractor, "_host_resolves_dns", side_effect=_fake_dns):
+                html_txt, _hdrs, _cookies = await series_extractor._fetch_page_html(
+                    "https://www.seriesdonghua.com/doupo-cangqiong-7/"
+                )
+
+            self.assertEqual(html_txt, "")
+            self.assertEqual(
+                seen_calls,
+                [
+                    ("https://www.seriesdonghua.com/doupo-cangqiong-7/", "www.seriesdonghua.com"),
+                    ("https://seriesdonghua.com/doupo-cangqiong-7/", "www.seriesdonghua.com"),
+                ],
+            )
 
         asyncio.run(_run())
 
@@ -290,10 +331,13 @@ class TestErrorClassifyAndQueueReason(unittest.TestCase):
         self.assertEqual(classify_download_error("DNS no resuelve"), ("dns", True))
         self.assertEqual(classify_download_error("HTTP Error 403: Forbidden"), ("antibot", True))
         self.assertEqual(classify_download_error("ERR_NAME_NOT_RESOLVED"), ("dns", True))
-        self.assertEqual(classify_download_error("sin fuentes válidas"), ("no_players", False))
-
+        self.assertEqual(classify_download_error("sin fuentes válidas"), ("other", True))
         self.assertEqual(
             classify_download_error("No se pudo descargar desde seriesdonghua: sin fuentes válidas."),
+            ("other", True),
+        )
+        self.assertEqual(
+            classify_download_error("ERROR: Unsupported URL: https://seriesdonghua.com/player/1"),
             ("no_players", False),
         )
         self.assertEqual(
@@ -302,7 +346,21 @@ class TestErrorClassifyAndQueueReason(unittest.TestCase):
         )
         self.assertEqual(classify_download_error("Cloudflare / Just a moment"), ("antibot", True))
         self.assertEqual(classify_download_error("HTTP Error 404: Not Found"), ("not_found", False))
+        self.assertEqual(
+            classify_download_error("HTTP Error 404: Not Found (cloudflare)"),
+            ("not_found", False),
+        )
+        self.assertEqual(
+            classify_download_error("Cloudflare devolvió HTTP 404"),
+            ("not_found", False),
+        )
+        self.assertEqual(
+            classify_download_error("Error 404 - Cloudflare"),
+            ("not_found", False),
+        )
+        self.assertEqual(classify_download_error("No se encontró el subtítulo"), ("other", False))
         self.assertEqual(classify_download_error("Página no encontrada"), ("not_found", False))
+        self.assertEqual(classify_download_error("El archivo solicitado no existe"), ("not_found", False))
         self.assertEqual(classify_download_error(asyncio.TimeoutError()), ("timeout", True))
         self.assertEqual(classify_download_error("Timeout 32000ms exceeded"), ("timeout", True))
         self.assertEqual(classify_download_error(socket.gaierror(-2, "fail")), ("dns", True))
@@ -363,7 +421,7 @@ class TestErrorClassifyAndQueueReason(unittest.TestCase):
                     action_kind="leech",
                 )
 
-                dl_mock = mock.AsyncMock(side_effect=RuntimeError("HTTP Error 403: Forbidden"))
+                dl_mock = mock.AsyncMock(side_effect=RuntimeError("HTTP Error 404: Not Found"))
                 with (
                     mock.patch.object(queue_manager, "download_from_url", dl_mock),
                     self.assertLogs("hydrocompress.queue", level="ERROR") as log_cm,
@@ -371,11 +429,232 @@ class TestErrorClassifyAndQueueReason(unittest.TestCase):
                     await mgr._execute_job(job)
 
                 self.assertEqual(dl_mock.await_count, 1)
-                self.assertTrue(any("[antibot" in line for line in log_cm.output))
+                self.assertTrue(any("[not_found" in line for line in log_cm.output))
                 self.assertTrue(st_msg.edits)
                 last_msg = st_msg.edits[-1]
                 self.assertIn("Motivo:", last_msg)
-                self.assertIn("antibot", last_msg)
+                self.assertIn("not_found", last_msg)
+
+        asyncio.run(_run())
+
+
+class TestSiteHandlerDownloadDiagnostics(unittest.TestCase):
+    def test_403_retries_once_with_impersonate_and_embed_skips_ffmpeg(self) -> None:
+        class _DummyHandler(sites_base.SiteHandler):
+            name = "seriesdonghua"
+
+            def matches(self, url: str) -> bool:
+                return True
+
+            async def get_options(self, url: str, bin_dir: Path | None = None):
+                return []
+
+        embed_url = "https://rumble.com/embed/v75s1xa/?pub=4m2typ"
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                ok_file = td_path / "video.mp4"
+                ok_file.write_bytes(b"mp4data")
+
+                calls: list[tuple[str, bool]] = []
+
+                async def _fake_ytdlp(
+                    _ytdlp,
+                    url,
+                    _dest_dir,
+                    _cancel,
+                    _max_h,
+                    _hdrs,
+                    cookies_file=None,
+                    impersonate=False,
+                    on_progress=None,
+                    audio_lang=None,
+                ):
+                    calls.append((url, impersonate))
+                    if not impersonate:
+                        return 1, None, "ERROR: unable to download webpage: HTTP Error 403: Forbidden\n"
+                    return 0, ok_file, ""
+
+                ff_mock = mock.AsyncMock(side_effect=AssertionError("No debe llamar ffmpeg para embed HTML"))
+                with (
+                    mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                    mock.patch.object(uploader, "ensure_ytdlp", return_value="yt-dlp"),
+                    mock.patch.object(uploader, "_run_ytdlp_download", side_effect=_fake_ytdlp),
+                    mock.patch.object(uploader, "_ffmpeg_stream_copy_download", ff_mock),
+                    self.assertLogs("hydrocompress.uploader", level="WARNING") as log_cm,
+                ):
+                    out = await uploader._download_with_site_handler(
+                        _DummyHandler(),
+                        [sites_base.SiteOption(url=embed_url, height=1080, is_direct_file=False)],
+                        td_path,
+                        td_path,
+                        asyncio.Event(),
+                        1080,
+                        "Ep01.mp4",
+                        {},
+                        None,
+                        None,
+                    )
+
+                self.assertEqual(out, ok_file)
+                self.assertEqual(calls, [(embed_url, False), (embed_url, True)])
+                ff_mock.assert_not_called()
+                embed_url_no_q = embed_url.split("?", 1)[0]
+                self.assertTrue(
+                    any(
+                        embed_url_no_q in line and "antibot" in line and "HTTP Error 403: Forbidden" in line
+                        for line in log_cm.output
+                    )
+                )
+                self.assertFalse(any("?pub=4m2typ" in line for line in log_cm.output))
+
+        asyncio.run(_run())
+
+    def test_embed_failure_skips_ffmpeg_logs_last_3_lines_and_raises_reason(self) -> None:
+        class _DummyHandler(sites_base.SiteHandler):
+            name = "seriesdonghua"
+
+            def matches(self, url: str) -> bool:
+                return True
+
+            async def get_options(self, url: str, bin_dir: Path | None = None):
+                return []
+
+        embed_url = "https://voe.sx/e/abcdef123?next=.m3u8"
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                calls: list[tuple[str, bool]] = []
+
+                async def _fake_ytdlp(
+                    _ytdlp,
+                    url,
+                    _dest_dir,
+                    _cancel,
+                    _max_h,
+                    _hdrs,
+                    cookies_file=None,
+                    impersonate=False,
+                    on_progress=None,
+                    audio_lang=None,
+                ):
+                    calls.append((url, impersonate))
+                    stderr_txt = (
+                        "linea_antigua_descartada\n\n"
+                        "[generic] Extrayendo embed\n"
+                        "WARNING: retrying request\n"
+                        "ERROR: HTTP Error 403: Forbidden\n"
+                    )
+                    return 1, None, stderr_txt
+
+                ff_mock = mock.AsyncMock(side_effect=AssertionError("No debe llamar ffmpeg en embed HTML"))
+                hls_mock = mock.AsyncMock(side_effect=AssertionError("No debe resolver HLS en embed HTML"))
+                with (
+                    mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                    mock.patch.object(uploader, "ensure_ytdlp", return_value="yt-dlp"),
+                    mock.patch.object(uploader, "_run_ytdlp_download", side_effect=_fake_ytdlp),
+                    mock.patch.object(uploader, "_ffmpeg_stream_copy_download", ff_mock),
+                    mock.patch.object(uploader, "_resolve_hls_variant_for_height", hls_mock),
+                    self.assertLogs("hydrocompress.uploader", level="WARNING") as log_cm,
+                ):
+                    with self.assertRaises(RuntimeError) as exc_ctx:
+                        await uploader._download_with_site_handler(
+                            _DummyHandler(),
+                            [sites_base.SiteOption(url=embed_url, height=1080, is_direct_file=False)],
+                            td_path,
+                            td_path,
+                            asyncio.Event(),
+                            1080,
+                            "Ep01.mp4",
+                            {},
+                            None,
+                            None,
+                        )
+
+                self.assertEqual(calls, [(embed_url, False), (embed_url, True)])
+                ff_mock.assert_not_called()
+                hls_mock.assert_not_called()
+
+                warn_joined = "\n".join(log_cm.output)
+                self.assertIn(embed_url.split("?", 1)[0], warn_joined)
+                self.assertNotIn("?next=.m3u8", warn_joined)
+                self.assertIn("antibot", warn_joined)
+                self.assertIn("[generic] Extrayendo embed", warn_joined)
+                self.assertIn("WARNING: retrying request", warn_joined)
+                self.assertIn("ERROR: HTTP Error 403: Forbidden", warn_joined)
+                self.assertNotIn("linea_antigua_descartada", warn_joined)
+
+                err_msg = str(exc_ctx.exception)
+                self.assertIn("sin fuentes válidas", err_msg)
+                self.assertIn("antibot", err_msg)
+                self.assertIn("HTTP Error 403: Forbidden", err_msg)
+
+        asyncio.run(_run())
+
+    def test_stream_url_still_uses_ffmpeg_fallback_after_ytdlp_fails(self) -> None:
+        class _DummyHandler(sites_base.SiteHandler):
+            name = "dummy"
+
+            def matches(self, url: str) -> bool:
+                return True
+
+            async def get_options(self, url: str, bin_dir: Path | None = None):
+                return []
+
+        stream_url = "https://cdn.example.com/hls/master.m3u8?token=abc"
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                ff_out = td_path / "Ep01.mp4"
+                ff_out.write_bytes(b"tsdata")
+
+                calls: list[tuple[str, bool]] = []
+
+                async def _fake_ytdlp(
+                    _ytdlp,
+                    url,
+                    _dest_dir,
+                    _cancel,
+                    _max_h,
+                    _hdrs,
+                    cookies_file=None,
+                    impersonate=False,
+                    on_progress=None,
+                    audio_lang=None,
+                ):
+                    calls.append((url, impersonate))
+                    return 1, None, "ERROR: Unsupported URL"
+
+                with (
+                    mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                    mock.patch.object(uploader, "ensure_ytdlp", return_value="yt-dlp"),
+                    mock.patch.object(uploader, "_run_ytdlp_download", side_effect=_fake_ytdlp),
+                    mock.patch.object(uploader, "_resolve_hls_variant_for_height", return_value=stream_url),
+                    mock.patch.object(uploader, "_ffmpeg_stream_copy_download", return_value=ff_out) as ff_mock,
+                    self.assertLogs("hydrocompress.uploader", level="WARNING") as log_cm,
+                ):
+                    out = await uploader._download_with_site_handler(
+                        _DummyHandler(),
+                        [sites_base.SiteOption(url=stream_url, height=1080, is_direct_file=False)],
+                        td_path,
+                        td_path,
+                        asyncio.Event(),
+                        1080,
+                        "Ep01.mp4",
+                        {},
+                        None,
+                        None,
+                    )
+
+                self.assertEqual(out, ff_out)
+                self.assertEqual(calls, [(stream_url, False)])
+                ff_mock.assert_called_once()
+                self.assertTrue(
+                    any("no_players" in line and "Unsupported URL" in line for line in log_cm.output)
+                )
 
         asyncio.run(_run())
 

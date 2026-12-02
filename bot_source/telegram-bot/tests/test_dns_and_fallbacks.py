@@ -147,7 +147,7 @@ class TestDnsAndFallbacks(unittest.TestCase):
         )
 
     def test_non_resolving_host_is_skipped_under_1s_and_cached_1h(self) -> None:
-        self.assertEqual(web_sniffer._DNS_CACHE_TTL_SEC, 3600.0)
+        self.assertEqual(web_sniffer._DNS_CACHE_TTL_SEC, 45.0)
         self.assertEqual(web_sniffer._DNS_CHECK_TIMEOUT_SEC, 2.0)
 
         calls = 0
@@ -161,8 +161,12 @@ class TestDnsAndFallbacks(unittest.TestCase):
                 calls += 1
                 raise socket.gaierror(-2, "Name or service not known")
 
+            async def _fake_sleep(_sec: float) -> None:
+                return None
+
             with (
                 mock.patch.object(loop, "getaddrinfo", side_effect=_fake_getaddrinfo),
+                mock.patch.object(web_sniffer.asyncio, "sleep", side_effect=_fake_sleep),
                 mock.patch.object(series_extractor, "has_curl_cffi", return_value=False),
                 mock.patch.object(
                     series_extractor.aiohttp,
@@ -182,14 +186,21 @@ class TestDnsAndFallbacks(unittest.TestCase):
                 elapsed = time.monotonic() - t0
                 self.assertEqual(html_res, "")
                 self.assertLess(elapsed, 1.0)
-                self.assertEqual(calls, 1)
+                self.assertEqual(calls, 3)
 
-                # Segunda llamada dentro de 1 hora: usa caché sin invocar getaddrinfo
-                ok_cached = await web_sniffer._host_resolves_dns(
+                # Con original_host=None (no original): 1 intento y cachea 45s
+                ok_uncached = await web_sniffer._host_resolves_dns(
                     "https://old.no-existe-este-host.invalid/episode/2"
                 )
+                self.assertFalse(ok_uncached)
+                self.assertEqual(calls, 4)
+
+                # Siguiente llamada dentro de 45s: usa caché sin invocar getaddrinfo
+                ok_cached = await web_sniffer._host_resolves_dns(
+                    "https://old.no-existe-este-host.invalid/episode/3"
+                )
                 self.assertFalse(ok_cached)
-                self.assertEqual(calls, 1)
+                self.assertEqual(calls, 4)
 
         asyncio.run(_run())
 
@@ -360,6 +371,9 @@ class TestDnsAndFallbacks(unittest.TestCase):
                     async def _fail_dns(*a, **kw):
                         raise socket.gaierror(-2, "Name or service not known")
 
+                    async def _fake_sleep(_sec: float) -> None:
+                        return None
+
                     fake_page.goto = mock.AsyncMock(side_effect=AssertionError("No debe llamar page.goto si DNS falla"))
                     with (
                         mock.patch.dict(web_sniffer.os.environ, {}, clear=False),
@@ -370,6 +384,7 @@ class TestDnsAndFallbacks(unittest.TestCase):
                         mock.patch.object(web_sniffer, "build_disk_safe_env", return_value={"TMPDIR": td, "TEMP": td, "TMP": td, "XDG_CACHE_HOME": td, "XDG_CONFIG_HOME": td, "XDG_DATA_HOME": td, "PIP_CACHE_DIR": td, "PLAYWRIGHT_BROWSERS_PATH": td, "PLAYWRIGHT_SKIP_BROWSER_GC": "1", "npm_config_cache": td}),
                         mock.patch.object(web_sniffer, "_validate_external_url", side_effect=lambda u: u),
                         mock.patch.object(web_sniffer, "resolve_host_doh", return_value=[]),
+                        mock.patch.object(web_sniffer.asyncio, "sleep", side_effect=_fake_sleep),
                         mock.patch.object(loop, "getaddrinfo", side_effect=_fail_dns),
                     ):
                         t0 = time.monotonic()

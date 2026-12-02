@@ -483,10 +483,13 @@ def build_series_seasons_keyboard(
     catalog: SeriesCatalog,
     max_height: int = 0,
     action_kind: str = "leech",
+    *,
+    defer_upload: bool = False,
 ) -> InlineKeyboardMarkup:
     res_lbl = format_series_res_label(max_height, short=False)
     res_short = format_series_res_label(max_height, short=True)
     mode_lbl = "🎬 Comprimir" if action_kind == "compress" else "⚡ Leech"
+    batch_lbl = "📦 Esperar lote → En orden" if defer_upload else "⚡ Subir al instante"
     rows: list[list[InlineKeyboardButton]] = []
     if catalog.current_episode is not None:
         cur = catalog.current_episode
@@ -510,6 +513,11 @@ def build_series_seasons_keyboard(
             InlineKeyboardButton(f"⚙️ Modo: {mode_lbl}", callback_data=f"ser:act:{job_id}"),
         ]
     )
+    rows.append(
+        [
+            InlineKeyboardButton(f"📦 Entrega: {batch_lbl}", callback_data=f"ser:batch:{job_id}"),
+        ]
+    )
 
     chunk: list[InlineKeyboardButton] = []
     for sea in catalog.seasons[:20]:
@@ -526,7 +534,12 @@ def build_series_seasons_keyboard(
     if chunk:
         rows.append(chunk)
 
-    rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"ser:cancel:{job_id}")])
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 Re-escanear (Playwright)", callback_data=f"ser:rescan:{job_id}"),
+            InlineKeyboardButton("❌ Cancelar", callback_data=f"ser:cancel:{job_id}"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
@@ -537,6 +550,10 @@ def build_series_episodes_keyboard(
     per_page: int = 16,
     max_height: int = 0,
     action_kind: str = "leech",
+    *,
+    select_mode: bool = False,
+    selected_indices: set[int] | None = None,
+    defer_upload: bool = False,
 ) -> InlineKeyboardMarkup:
     eps = season.episodes
     total = len(eps)
@@ -551,6 +568,13 @@ def build_series_episodes_keyboard(
     mode_lbl = "🎬 Comprimir" if is_comp else "⚡ Leech"
     act_emoji = "🎬" if is_comp else "📥"
     act_word = "Comprimir" if is_comp else "Leech"
+    sel_verb = "Comprimir" if is_comp else "Descargar"
+    batch_lbl = "📦 Esperar lote → En orden" if defer_upload else "⚡ Subir al instante"
+
+    sel_set = {i for i in (selected_indices or set()) if 0 <= i < total}
+    sel_count = len(sel_set)
+    show_checks = bool(select_mode or sel_count > 0)
+    msel_lbl = "☑️ Selección: ON" if select_mode else "☑️ Modo Selección"
 
     rows: list[list[InlineKeyboardButton]] = [
         [
@@ -565,19 +589,34 @@ def build_series_episodes_keyboard(
         ],
         [
             InlineKeyboardButton(
-                f"{act_emoji} Temporada {season.season_number} ({total} caps · {act_word} · {res_short})",
-                callback_data=f"ser:all:{job_id}:{season.season_number}",
-            )
+                f"📦 Entrega: {batch_lbl}",
+                callback_data=f"ser:batch:{job_id}:{season.season_number}:{page}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                msel_lbl,
+                callback_data=f"ser:msel:{job_id}:{season.season_number}:{page}",
+            ),
+            InlineKeyboardButton(
+                "⌨️ Escribir ej. 1,3,7,9",
+                callback_data=f"ser:txt:{job_id}:{season.season_number}:{page}",
+            ),
         ],
     ]
 
     chunk: list[InlineKeyboardButton] = []
     for offset, ep in enumerate(slice_eps):
         abs_idx = start + offset
+        if show_checks:
+            mark = "✅" if abs_idx in sel_set else "▫️"
+            btn_lbl = f"{mark} E{ep.episode:02d}"
+        else:
+            btn_lbl = f"T{ep.season:02d}{ep.episode_label}"
         chunk.append(
             InlineKeyboardButton(
-                f"T{ep.season:02d}{ep.episode_label}",
-                callback_data=f"ser:ep:{job_id}:{season.season_number}:{abs_idx}",
+                btn_lbl,
+                callback_data=f"ser:ep:{job_id}:{season.season_number}:{abs_idx}:{page}",
             )
         )
         if len(chunk) == 4:
@@ -595,9 +634,49 @@ def build_series_episodes_keyboard(
             nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"ser:p:{job_id}:{season.season_number}:{page + 1}"))
         rows.append(nav)
 
+    if sel_count > 0:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{act_emoji} {sel_verb} elegidos ({sel_count})",
+                    callback_data=f"ser:selgo:{job_id}:{season.season_number}",
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "☑️ Marcar todos",
+                    callback_data=f"ser:selall:{job_id}:{season.season_number}:{page}",
+                ),
+                InlineKeyboardButton(
+                    "🧹 Limpiar",
+                    callback_data=f"ser:clear:{job_id}:{season.season_number}:{page}",
+                ),
+            ]
+        )
+    elif select_mode:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"☑️ Marcar todos ({total})",
+                    callback_data=f"ser:selall:{job_id}:{season.season_number}:{page}",
+                )
+            ]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"{act_emoji} Toda la T{season.season_number} ({total} caps · {act_word} · {res_short})",
+                callback_data=f"ser:all:{job_id}:{season.season_number}",
+            )
+        ]
+    )
     rows.append(
         [
             InlineKeyboardButton("🔙 Temporadas", callback_data=f"ser:back:{job_id}"),
+            InlineKeyboardButton("🔄 Re-escanear", callback_data=f"ser:rescan:{job_id}:{season.season_number}:{page}"),
             InlineKeyboardButton("❌ Cerrar", callback_data=f"ser:cancel:{job_id}"),
         ]
     )

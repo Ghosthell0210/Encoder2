@@ -19,8 +19,12 @@ _ANTIBOT_STATUS_RE = re.compile(
 _NOT_FOUND_STATUS_RE = re.compile(
     r"(?:http(?:\s+error)?\s*[:=]?\s*(?:404|410)\b|"
     r"\b(?:404|410)\s+(?:not found|gone)\b|"
-    r"\berror\s*404\b|"
-    r"status[_\s=:]*(?:404|410)\b)",
+    r"\berror\s*[:=]?\s*(?:404|410)\b|"
+    r"status(?:[_\s:=]+code)?[_\s=:]+(?:404|410)\b|"
+    r"(?:c[oó]digo|respuesta|devolvi[oó])\s+(?:http\s+)?(?:404|410)\b|"
+    r"[\(\[]\s*404\s*[\)\]]|"
+    r"\bcloudflare\b[^.\n]{0,30}\b404\b|"
+    r"\b404\b[^.\n]{0,30}\bcloudflare\b)",
     re.IGNORECASE,
 )
 
@@ -60,12 +64,12 @@ _NOT_FOUND_MARKERS = (
     "pagina no encontrada",
     "page not found",
     "nothing found",
-    "no se encontró",
-    "no se encontro",
     "el archivo solicitado no existe",
     "enlace expirado o inexistente",
     "video not found",
     "file not found",
+    "episode not found",
+    "content not found",
 )
 
 _TIMEOUT_MARKERS = (
@@ -81,8 +85,7 @@ _TIMEOUT_MARKERS = (
 )
 
 _NO_PLAYERS_MARKERS = (
-    "sin fuentes válidas",
-    "sin fuentes validas",
+    "unsupported url",
     "sin fuentes disponibles",
     "sin streams ni embeds válidos",
     "sin streams ni embeds validos",
@@ -94,6 +97,11 @@ _NO_PLAYERS_MARKERS = (
     "no se encontro el enlace directo",
     "no se encontró enlace directo",
     "no se encontro enlace directo",
+)
+
+_TRANSIENT_OTHER_MARKERS = (
+    "sin fuentes válidas",
+    "sin fuentes validas",
 )
 
 
@@ -122,10 +130,13 @@ def classify_download_error(exc_or_msg: BaseException | str | None) -> tuple[Err
     if any(marker in low for marker in _DNS_MARKERS):
         return ("dns", True)
 
+    if _NOT_FOUND_STATUS_RE.search(low):
+        return ("not_found", False)
+
     if _ANTIBOT_STATUS_RE.search(low) or any(marker in low for marker in _ANTIBOT_MARKERS):
         return ("antibot", True)
 
-    if _NOT_FOUND_STATUS_RE.search(low) or any(marker in low for marker in _NOT_FOUND_MARKERS):
+    if any(marker in low for marker in _NOT_FOUND_MARKERS):
         return ("not_found", False)
 
     if any(marker in low for marker in _TIMEOUT_MARKERS):
@@ -133,5 +144,8 @@ def classify_download_error(exc_or_msg: BaseException | str | None) -> tuple[Err
 
     if any(marker in low for marker in _NO_PLAYERS_MARKERS):
         return ("no_players", False)
+
+    if any(marker in low for marker in _TRANSIENT_OTHER_MARKERS):
+        return ("other", True)
 
     return ("other", False)

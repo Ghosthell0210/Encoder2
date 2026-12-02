@@ -47,6 +47,7 @@ except ImportError:
     def rank_animeyt_sources(*args: Any, **kwargs: Any) -> tuple[list[str], list[str], list[str]]:  # type: ignore
         return [], [], []
 from core import net_guard
+from core.error_classify import classify_download_error
 from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_curl_cffi, ensure_ytdlp, has_curl_cffi
 from core.ffmpeg_engine import JobCancelledError
 from core.host_extractors import identify_file_host, resolve_host_link
@@ -595,8 +596,11 @@ async def _download_with_site_handler(
         ),
     )
     ytdlp_site = await asyncio.to_thread(ensure_ytdlp, bin_dir)
+    cand_failures: list[tuple[str, str, bool, str]] = []
     for opt in sorted_opts:
         cand_url = _validate_external_url(opt.url)
+        cand_url_log = cand_url.split("?", 1)[0].split("#", 1)[0]
+        cand_host = (urlparse(cand_url).hostname or cand_url_log).lower()
         cand_hdrs = {**extra_headers, **opt.headers}
         cand_name = (
             "".join(
@@ -605,6 +609,9 @@ async def _download_with_site_handler(
             ).strip(" .")
             or "download.mp4"
         )
+        cand_cat = "other"
+        cand_transient = False
+        cand_reason = ""
         if opt.is_direct_file or (
             any(ext in cand_url.lower() for ext in (".mp4", ".webm", ".mkv"))
             and ".m3u8" not in cand_url.lower()
@@ -621,10 +628,12 @@ async def _download_with_site_handler(
             except (JobCancelledError, ValueError):
                 raise
             except Exception as exc:
-                logger.warning("SiteHandler descarga directa falló (%s): %s", cand_url[:60], exc)
+                cand_cat, cand_transient = classify_download_error(exc)
+                cand_reason = str(exc) or type(exc).__name__
+                logger.warning("SiteHandler descarga directa falló (%s): %s", cand_url_log, exc)
         if ytdlp_site:
             try:
-                rc_s, f_s, _ = await _run_ytdlp_download(
+                rc_s, f_s, err_s = await _run_ytdlp_download(
                     ytdlp_site,
                     cand_url,
                     dest_dir,
@@ -636,29 +645,95 @@ async def _download_with_site_handler(
                 )
                 if rc_s == 0 and f_s is not None:
                     return f_s
-                logger.warning("SiteHandler yt-dlp falló (%s, rc=%s)", cand_url[:60], rc_s)
+                err_lines = [ln.strip() for ln in (err_s or "").splitlines() if ln.strip()]
+                err_tail = " | ".join(err_lines[-3:]) if err_lines else f"rc={rc_s}"
+                cat_s, trans_s = classify_download_error(err_s or f"rc={rc_s}")
+                cand_cat, cand_transient, cand_reason = cat_s, trans_s, err_tail
+                logger.warning(
+                    "SiteHandler yt-dlp falló (%s) [%s]: %s",
+                    cand_url_log,
+                    cat_s,
+                    err_tail,
+                )
+                if cat_s == "antibot":
+                    rc_imp, f_imp, err_imp = await _run_ytdlp_download(
+                        ytdlp_site,
+                        cand_url,
+                        dest_dir,
+                        cancel_event,
+                        max_height,
+                        cand_hdrs,
+                        impersonate=True,
+                        on_progress=on_progress,
+                        audio_lang=audio_lang,
+                    )
+                    if rc_imp == 0 and f_imp is not None:
+                        return f_imp
+                    imp_lines = [ln.strip() for ln in (err_imp or "").splitlines() if ln.strip()]
+                    imp_tail = " | ".join(imp_lines[-3:]) if imp_lines else f"rc={rc_imp}"
+                    imp_cat, imp_trans = classify_download_error(err_imp or f"rc={rc_imp}")
+                    cand_cat, cand_transient, cand_reason = imp_cat, imp_trans, imp_tail
+                    logger.warning(
+                        "SiteHandler yt-dlp impersonate falló (%s) [%s]: %s",
+                        cand_url_log,
+                        imp_cat,
+                        imp_tail,
+                    )
             except (JobCancelledError, ValueError):
                 raise
             except Exception as exc:
-                logger.warning("SiteHandler yt-dlp lanzó excepción (%s): %s", cand_url[:60], exc)
-        try:
-            resolved_s = _validate_external_url(
-                await _resolve_hls_variant_for_height(cand_url, cand_hdrs, max_height)
-            )
-            ff_s = await _ffmpeg_stream_copy_download(
-                resolved_s,
-                dest_dir / f"{Path(cand_name).stem or 'video'}.mp4",
-                cand_hdrs,
-                cancel_event,
-            )
-            if ff_s is not None:
-                return ff_s
-            logger.warning("SiteHandler ffmpeg falló (%s)", cand_url[:60])
-        except (JobCancelledError, ValueError):
-            raise
-        except Exception as exc:
-            logger.warning("SiteHandler ffmpeg lanzó excepción (%s): %s", cand_url[:60], exc)
-    raise RuntimeError(f"No se pudo descargar desde {site_handler.name or 'el sitio'}: sin fuentes válidas.")
+                cand_cat, cand_transient = classify_download_error(exc)
+                cand_reason = str(exc) or type(exc).__name__
+                logger.warning("SiteHandler yt-dlp lanzó excepción (%s) [%s]: %s", cand_url_log, cand_cat, exc)
+        cand_path = (urlparse(cand_url).path or "").lower()
+        if any(ext in cand_path for ext in (".m3u8", ".mp4", ".webm", ".mpd")):
+            try:
+                resolved_s = _validate_external_url(
+                    await _resolve_hls_variant_for_height(cand_url, cand_hdrs, max_height)
+                )
+                ff_s = await _ffmpeg_stream_copy_download(
+                    resolved_s,
+                    dest_dir / f"{Path(cand_name).stem or 'video'}.mp4",
+                    cand_hdrs,
+                    cancel_event,
+                )
+                if ff_s is not None:
+                    return ff_s
+                if not cand_reason:
+                    cand_reason = "ffmpeg falló"
+                logger.warning("SiteHandler ffmpeg falló (%s)", cand_url_log)
+            except (JobCancelledError, ValueError):
+                raise
+            except Exception as exc:
+                cand_cat, cand_transient = classify_download_error(exc)
+                cand_reason = str(exc) or type(exc).__name__
+                logger.warning("SiteHandler ffmpeg lanzó excepción (%s): %s", cand_url_log, exc)
+        cand_failures.append((cand_host, cand_cat, cand_transient, cand_reason))
+
+    transient_hits = [
+        item for item in cand_failures if item[2] and item[1] in {"dns", "antibot", "timeout"}
+    ]
+    if transient_hits:
+        final_cat = transient_hits[0][1]
+        final_reason = transient_hits[0][3]
+    elif cand_failures:
+        final_cat = cand_failures[-1][1]
+        final_reason = cand_failures[-1][3]
+    else:
+        final_cat = "other"
+        final_reason = ""
+    cand_summary = " | ".join(f"{h}: {c}" for h, c, _tr, _rs in cand_failures)
+    if cand_summary and final_reason:
+        detail = f" [{final_cat}: {cand_summary}] ({final_reason})"
+    elif cand_summary:
+        detail = f" [{final_cat}: {cand_summary}]"
+    elif final_reason:
+        detail = f" [{final_cat}: {final_reason}]"
+    else:
+        detail = f" [{final_cat}]"
+    raise RuntimeError(
+        f"No se pudo descargar desde {site_handler.name or 'el sitio'}: sin fuentes válidas{detail}."
+    )
 
 
 async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
