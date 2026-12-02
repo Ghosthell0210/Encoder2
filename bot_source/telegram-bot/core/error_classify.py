@@ -102,6 +102,12 @@ _NO_PLAYERS_MARKERS = (
 _TRANSIENT_OTHER_MARKERS = (
     "sin fuentes válidas",
     "sin fuentes validas",
+    "página html en lugar del archivo",
+    "pagina html en lugar del archivo",
+    "página html",
+    "html en lugar del",
+    "caducó",
+    "caduco",
 )
 
 
