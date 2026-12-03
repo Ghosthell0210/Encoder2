@@ -188,6 +188,53 @@ async def split_video_parts(
     return parts or [input_path]
 
 
+async def split_file_parts(
+    input_path: Path,
+    out_dir: Path,
+    duration_sec: float = 0.0,
+    max_part_bytes: int = 1900 * 1024 * 1024,
+) -> list[Path]:
+    """Divide un archivo grande (video o binario/zip) en partes por debajo de max_part_bytes."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    size = input_path.stat().st_size
+    if size <= max_part_bytes:
+        return [input_path]
+
+    if duration_sec > 5 and input_path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".ts", ".avi"}:
+        try:
+            parts = await split_video_parts(input_path, out_dir, duration_sec, max_part_bytes=max_part_bytes)
+            if len(parts) > 1 and all(p.is_file() for p in parts):
+                return parts
+        except Exception:
+            pass
+
+    parts: list[Path] = []
+    ext = input_path.suffix or ".bin"
+    stem = input_path.stem or "file"
+    buf_size = 4 * 1024 * 1024
+    with input_path.open("rb") as src:
+        part_idx = 1
+        while True:
+            part_path = out_dir / f"{stem}.part{part_idx:03d}{ext}"
+            bytes_written = 0
+            with part_path.open("wb") as dst:
+                while bytes_written < max_part_bytes:
+                    chunk = src.read(min(buf_size, max_part_bytes - bytes_written))
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    bytes_written += len(chunk)
+            if bytes_written == 0:
+                part_path.unlink(missing_ok=True)
+                break
+            parts.append(part_path)
+            part_idx += 1
+            if bytes_written < max_part_bytes:
+                break
+    return parts or [input_path]
+
+
+
 def copy_file_slice(src_path: Path, dst_path: Path, offset: int, length: int) -> int:
     """Copia un segmento exacto de bytes desde src_path a dst_path."""
     dst_path.parent.mkdir(parents=True, exist_ok=True)

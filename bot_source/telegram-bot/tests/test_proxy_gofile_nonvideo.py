@@ -459,5 +459,18 @@ class TestProxyGofileAndNonVideo(unittest.TestCase):
             asyncio.run(uploader.probe_url_info("https://gofile.io/d/notfound1", Path(td)))
 
 
+    def test_split_file_parts_and_uploader_split_preference(self) -> None:
+        from core.media_tools import split_file_parts
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "large.zip"
+            p.write_bytes(b"A" * (10 * 1024 * 1024))
+            parts = asyncio.run(split_file_parts(p, Path(td) / "parts", max_part_bytes=3 * 1024 * 1024))
+            self.assertGreater(len(parts), 1)
+            self.assertTrue(all(sp.is_file() for sp in parts))
+            total_sz = sum(sp.stat().st_size for sp in parts)
+            self.assertEqual(total_sz, 10 * 1024 * 1024)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,7 @@ from core.media_tools import (
     extract_audio_track,
     generate_thumbnail_frame,
     remux_container,
+    split_file_parts,
     split_video_parts,
     verify_video_segment,
 )
@@ -511,6 +512,20 @@ class QueueManager:
         uploader_pref = await self.db.get_setting("large_file_uploader", self.config.large_file_uploader)
         delivered_via_link = False
         res_txt = f"{width}×{height}" if width > 0 and height > 0 else self._job_res_label(job)
+
+        if uploader_pref == "split":
+            expanded_files: list[Path] = []
+            for fp in files_to_send:
+                if fp.is_file() and fp.stat().st_size > max_tg_bytes:
+                    sub_dir = fp.parent / f"split_sub_{fp.stem}"
+                    sub_parts = await split_file_parts(
+                        fp, sub_dir, duration_sec=float(duration_sec), max_part_bytes=max_tg_bytes - 10 * 1024 * 1024
+                    )
+                    expanded_files.extend(sub_parts)
+                else:
+                    expanded_files.append(fp)
+            files_to_send = expanded_files
+
         total_parts_cnt = total_parts_override or len(files_to_send)
 
         async def _fallback_to_origin(reason: str) -> None:
@@ -1330,8 +1345,9 @@ class QueueManager:
 
                 # 5) DIVISIÓN SI EXCEDE LÍMITE Y NO SE USA SUBIDA EXTERNA
                 files_to_send = [output_path]
-                if out_size > max_tg and uploader_pref == "split":
-                    files_to_send = await split_video_parts(
+                user_wants_parts = getattr(job.options, "split_parts_mb", 0) != 0
+                if out_size > max_tg and (uploader_pref == "split" or user_wants_parts):
+                    files_to_send = await split_file_parts(
                         output_path, job_dir / "parts", info.duration, max_part_bytes=max_tg - 10 * 1024 * 1024
                     )
 
