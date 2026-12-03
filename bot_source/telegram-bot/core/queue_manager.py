@@ -1001,14 +1001,15 @@ class QueueManager:
                 output_path = await extract_audio_track(input_path, output_path, codec=codec)
                 action_label = f"Audio {codec.upper()}"
             else:
-                # Comprobar si el disco libre requiere modo incremental por partes verificadas
+                # Comprobar si el usuario activó modo por partes o si el disco libre requiere modo incremental
                 usable_free = self._free_disk_bytes()
+                user_wants_parts = getattr(job.options, "split_parts_mb", 0) != 0
+                disk_low_for_full = usable_free < (int(in_size * 0.90) + 512 * 1024 * 1024)
                 needs_incremental = (
                     job.action_kind == "compress"
                     and job.options.sample_sec == 0
-                    and job.options.target_mb == 0
                     and info.duration > 30.0
-                    and usable_free < (int(in_size * 0.90) + 512 * 1024 * 1024)
+                    and (user_wants_parts or (job.options.target_mb == 0 and disk_low_for_full))
                 )
 
                 threads = self.threads_per_job()
@@ -1020,12 +1021,37 @@ class QueueManager:
                 if needs_incremental:
                     incremental_done = True
                     job.stage = "Compresión incremental verificada"
-                    est_total_out = max(128 * 1024 * 1024, int(in_size * 0.55))
-                    # Mantener cada segmento por debajo del espacio libre seguro y del tope Telegram
+                    if job.options.target_mb > 0:
+                        est_total_out = max(64 * 1024 * 1024, int(job.options.target_mb) * 1024 * 1024)
+                    else:
+                        est_total_out = max(128 * 1024 * 1024, int(in_size * 0.55))
+                    # Mantener cada segmento por debajo del límite elegido, del espacio libre seguro y del tope Telegram
                     safe_disk_cap = max(150 * 1024 * 1024, int(usable_free * 0.65))
-                    part_budget = min(int(max_tg * 0.85), safe_disk_cap)
-                    num_chunks = max(2, min(max(2, int(info.duration // 20)), math.ceil(est_total_out / max(1, part_budget))))
+                    tg_cap = int(max_tg * 0.85)
+                    req_mb = int(getattr(job.options, "split_parts_mb", 0) or 0)
+                    if req_mb > 0:
+                        req_part_bytes = max(64 * 1024 * 1024, req_mb * 1024 * 1024)
+                        part_budget = min(tg_cap, safe_disk_cap, req_part_bytes)
+                    elif req_mb < 0:
+                        part_budget = min(tg_cap, safe_disk_cap, 900 * 1024 * 1024)
+                    else:
+                        part_budget = min(tg_cap, safe_disk_cap)
+
+                    num_chunks = max(
+                        2,
+                        min(max(2, int(info.duration // 20)), math.ceil(est_total_out / max(1, part_budget))),
+                    )
                     chunk_dur = info.duration / num_chunks
+                    seg_opts = job.options
+                    if job.options.target_mb > 0:
+                        seg_opts = CompressionOptions.from_saved_dict(
+                            job.options.to_dict(),
+                            watermark_text=job.options.watermark_text,
+                            watermark_pos=job.options.watermark_pos,
+                            send_as_document=job.options.send_as_document,
+                        )
+                        seg_opts.target_mb = max(20, round(job.options.target_mb / num_chunks))
+                        seg_opts.sample_sec = 0
 
                     custom_thumb_id = await self.db.get_custom_thumb(job.user_id)
                     if custom_thumb_id:
@@ -1040,7 +1066,7 @@ class QueueManager:
                             input_path, job_dir / "auto_thumb.jpg", info.duration
                         )
 
-                    action_label = f"Comprimido Incremental Verificado ({job.options.summary_tag()})"
+                    action_label = f"Comprimido por Partes Verificadas ({job.options.summary_tag()})"
                     seg_out_total = 0
 
                     for part_idx in range(1, num_chunks + 1):
@@ -1076,7 +1102,7 @@ class QueueManager:
                                 percent=(part_idx - 1) / num_chunks * 100.0,
                                 speed_text="Iniciando FFmpeg...",
                                 resolution=res_lbl,
-                                extra_line="**Modo:** `Ahorro de disco + verificación por parte`",
+                                extra_line="**Modo:** `Ahorro de disco + subida por parte`",
                                 job_id=job.job_id,
                                 owner_telemetry=self._owner_telemetry(job),
                             ),
@@ -1092,7 +1118,7 @@ class QueueManager:
                                 input_path=input_path,
                                 output_path=seg_path,
                                 info=info,
-                                opts=job.options,
+                                opts=seg_opts,
                                 threads=threads,
                                 cancel_event=job.cancel_event,
                                 on_progress=_seg_ff_prog,
@@ -1120,31 +1146,38 @@ class QueueManager:
                             f"• **Acción:** `{safe_code(action_label, 72)}`\n"
                             f"• **Tamaño parte:** `{human_size(seg_size)}` · **Integridad:** `Verificada ✓`"
                         )
+                        subparts_dir = job_dir / f"subparts_{part_idx}"
                         seg_files = [seg_path]
-                        if seg_size > max_tg and uploader_pref == "split":
+                        if seg_size > max_tg and (uploader_pref == "split" or user_wants_parts):
                             seg_files = await split_video_parts(
-                                seg_path, job_dir / f"subparts_{part_idx}", seg_len, max_part_bytes=max_tg - 10 * 1024 * 1024
+                                seg_path, subparts_dir, seg_len, max_part_bytes=max_tg - 10 * 1024 * 1024
                             )
 
-                        via_link = await self._deliver_raw_stream_parts(
-                            job=job,
-                            files_to_send=seg_files,
-                            caption=seg_cap,
-                            thumb_path=thumb_path,
-                            duration_sec=int(seg_len),
-                            width=int(info.width),
-                            height=int(info.height),
-                            updater=updater,
-                            part_index_override=part_idx,
-                            total_parts_override=num_chunks,
-                            notify_dest_summary=(part_idx == num_chunks),
-                        )
-                        delivered_via_link = delivered_via_link or via_link
-                        for sp in seg_files:
-                            if sp != input_path:
-                                sp.unlink(missing_ok=True)
-                        seg_path.unlink(missing_ok=True)
+                        try:
+                            via_link = await self._deliver_raw_stream_parts(
+                                job=job,
+                                files_to_send=seg_files,
+                                caption=seg_cap,
+                                thumb_path=thumb_path,
+                                duration_sec=int(seg_len),
+                                width=int(info.width),
+                                height=int(info.height),
+                                updater=updater,
+                                part_index_override=part_idx,
+                                total_parts_override=num_chunks,
+                                notify_dest_summary=(part_idx == num_chunks),
+                            )
+                            delivered_via_link = delivered_via_link or via_link
+                        finally:
+                            for sp in seg_files:
+                                if sp != input_path:
+                                    sp.unlink(missing_ok=True)
+                            seg_path.unlink(missing_ok=True)
+                            shutil.rmtree(subparts_dir, ignore_errors=True)
 
+                    if job.local_input_path is None:
+                        with contextlib.suppress(OSError):
+                            input_path.unlink(missing_ok=True)
                     out_size = seg_out_total
                     output_path = input_path
                 else:

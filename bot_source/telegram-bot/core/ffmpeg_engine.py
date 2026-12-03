@@ -60,6 +60,7 @@ class CompressionOptions:
     send_as_document: bool = False
     anti_bloat: bool = True
     preferred_audio_lang: str = ""
+    split_parts_mb: int = 0       # 0=Auto solo si falta disco | -1=Siempre en partes (Auto) | >0=Máx MB por parte
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -96,9 +97,12 @@ class CompressionOptions:
             "target_mb",
             "anti_bloat",
             "preferred_audio_lang",
+            "split_parts_mb",
         ):
             if key in raw and raw[key] is not None:
                 setattr(opts, key, raw[key])
+        with contextlib.suppress(TypeError, ValueError):
+            opts.split_parts_mb = int(opts.split_parts_mb)
         if watermark_text:
             opts.watermark_text = watermark_text
         if watermark_pos in {"tl", "tr", "bl", "br"}:
@@ -110,7 +114,12 @@ class CompressionOptions:
         codec_lbl = {"x265": "H.265", "x264": "H.264", "av1": "AV1"}.get(self.codec, self.codec)
         res_lbl = "Original" if self.resolution == "original" else f"{self.resolution}p"
         rate_lbl = f"{self.target_mb}MB (2-Pass)" if self.target_mb > 0 else f"CRF {self.crf}"
-        return f"{codec_lbl} · {res_lbl} · {rate_lbl} · {self.container.upper()}"
+        parts_lbl = ""
+        if self.split_parts_mb < 0:
+            parts_lbl = " · Partes Auto"
+        elif self.split_parts_mb > 0:
+            parts_lbl = f" · Partes {self.split_parts_mb}MB"
+        return f"{codec_lbl} · {res_lbl} · {rate_lbl} · {self.container.upper()}{parts_lbl}"
 
 
 _ENCODER_CACHE: dict[str, bool] = {}
@@ -496,39 +505,44 @@ async def compress_video(
             "-f", "null",
             os.devnull,
         ]
-        await _run_ffmpeg_process(
-            cmd_p1,
-            total_duration=effective_duration,
-            cancel_event=cancel_event,
-            on_progress=on_progress,
-            on_pid=on_pid,
-            pass_offset=0.0,
-            pass_weight=0.45,
-        )
+        try:
+            await _run_ffmpeg_process(
+                cmd_p1,
+                total_duration=effective_duration,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                on_pid=on_pid,
+                pass_offset=0.0,
+                pass_weight=0.45,
+            )
 
-        map_args = ["-map", "0:v:0", "-map", audio_map_spec]
-        if not opts.burn_subtitles and opts.container == "mkv" and info.has_subtitles:
-            map_args.extend(["-map", "0:s?", "-c:s", "copy"])
+            map_args = ["-map", "0:v:0", "-map", audio_map_spec]
+            if not opts.burn_subtitles and opts.container == "mkv" and info.has_subtitles:
+                map_args.extend(["-map", "0:s?", "-c:s", "copy"])
 
-        cmd_p2 = [
-            *common_in,
-            *map_args,
-            *vf_args,
-            *_codec_args(pass_num=2, passlog=passlog, video_bitrate_k=video_kbps),
-            *audio_args,
-            *movflags,
-            "-progress", "pipe:1",
-            str(output_path),
-        ]
-        await _run_ffmpeg_process(
-            cmd_p2,
-            total_duration=effective_duration,
-            cancel_event=cancel_event,
-            on_progress=on_progress,
-            on_pid=on_pid,
-            pass_offset=45.0,
-            pass_weight=0.55,
-        )
+            cmd_p2 = [
+                *common_in,
+                *map_args,
+                *vf_args,
+                *_codec_args(pass_num=2, passlog=passlog, video_bitrate_k=video_kbps),
+                *audio_args,
+                *movflags,
+                "-progress", "pipe:1",
+                str(output_path),
+            ]
+            await _run_ffmpeg_process(
+                cmd_p2,
+                total_duration=effective_duration,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                on_pid=on_pid,
+                pass_offset=45.0,
+                pass_weight=0.55,
+            )
+        finally:
+            for log_f in output_path.parent.glob(f"{passlog.name}*"):
+                with contextlib.suppress(OSError):
+                    log_f.unlink(missing_ok=True)
     else:
         map_args = ["-map", "0:v:0", "-map", audio_map_spec]
         if not opts.burn_subtitles and opts.container == "mkv" and info.has_subtitles:

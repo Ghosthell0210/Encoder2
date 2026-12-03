@@ -306,6 +306,17 @@ def build_live_recording_keyboard(job_id: str) -> InlineKeyboardMarkup:
     )
 
 
+PART_SIZE_CYCLE: tuple[int, ...] = (0, -1, 250, 500, 950, 1500)
+
+
+def format_parts_mode_label(split_parts_mb: int, *, short: bool = False) -> str:
+    if split_parts_mb < 0:
+        return "Auto" if short else "Auto (TG/Disco)"
+    if split_parts_mb > 0:
+        return f"{split_parts_mb} MB"
+    return "OFF" if short else "OFF (Solo falta disco)"
+
+
 def build_compress_options_keyboard(job_id: str, opts: CompressionOptions) -> InlineKeyboardMarkup:
     codec_lbl = {"x265": "H.265", "x264": "H.264", "av1": "AV1 10-bit"}.get(opts.codec, opts.codec)
     res_lbl = "Original" if opts.resolution == "original" else f"{opts.resolution}p"
@@ -319,6 +330,7 @@ def build_compress_options_keyboard(job_id: str, opts: CompressionOptions) -> In
     }.get(opts.audio_mode, opts.audio_mode)
     fps_lbl = "Orig FPS" if opts.fps_limit == 0 else f"{opts.fps_limit} FPS"
     send_lbl = "📄 Documento" if opts.send_as_document else "🎬 Video"
+    parts_lbl = format_parts_mode_label(getattr(opts, "split_parts_mb", 0))
 
     return InlineKeyboardMarkup(
         [
@@ -371,6 +383,9 @@ def build_compress_options_keyboard(job_id: str, opts: CompressionOptions) -> In
                 ),
             ],
             [
+                InlineKeyboardButton(f"🧩 Partes al vuelo: {parts_lbl}", callback_data=f"opt:parts:{job_id}"),
+            ],
+            [
                 InlineKeyboardButton("⚡ Solo Remux MP4", callback_data=f"opt:remux_mp4:{job_id}"),
                 InlineKeyboardButton("🎵 Extraer Audio", callback_data=f"opt:audio_mp3:{job_id}"),
             ],
@@ -389,6 +404,7 @@ def build_url_quality_keyboard(
     audio_tracks: list[AudioTrackOption] | None = None,
     selected_audio_lang: str = "",
     is_non_video: bool = False,
+    split_parts_mb: int = 0,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if is_non_video:
@@ -432,6 +448,15 @@ def build_url_quality_keyboard(
         [
             InlineKeyboardButton("🎬 Mejor → Comprimir", callback_data=f"urlq:comp:{job_id}:0"),
             InlineKeyboardButton("📥 Mejor → Leech", callback_data=f"urlq:raw:{job_id}:0"),
+        ]
+    )
+    parts_lbl = format_parts_mode_label(split_parts_mb)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"🧩 Comprimir en partes: {parts_lbl}",
+                callback_data=f"urlq:parts:{job_id}",
+            )
         ]
     )
     if has_chapters:

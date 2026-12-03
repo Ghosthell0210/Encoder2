@@ -56,6 +56,7 @@ from core.series_extractor import (
 from core.torrent_downloader import is_magnet_link, is_torrent_url
 from core.ui_helpers import (
     DIVIDER,
+    PART_SIZE_CYCLE,
     SERIES_RESOLUTION_CYCLE,
     build_channels_keyboard,
     build_animeyt_search_keyboard,
@@ -67,6 +68,7 @@ from core.ui_helpers import (
     build_series_seasons_keyboard,
     build_sniffer_chapters_keyboard,
     build_url_quality_keyboard,
+    format_parts_mode_label,
     format_series_res_label,
     human_duration,
     human_size,
@@ -1051,6 +1053,7 @@ def register_user_handlers(
                 has_chapters=bool(chapters),
                 audio_tracks=audio_tracks,
                 selected_audio_lang=default_audio_lang,
+                split_parts_mb=getattr(opts, "split_parts_mb", 0),
             ),
             disable_web_page_preview=True,
         )
@@ -1574,6 +1577,13 @@ def register_user_handlers(
             opts.deband = not opts.deband
         elif action == "bloat":
             opts.anti_bloat = not opts.anti_bloat
+        elif action == "parts":
+            cur_p = int(getattr(opts, "split_parts_mb", 0) or 0)
+            opts.split_parts_mb = (
+                PART_SIZE_CYCLE[(PART_SIZE_CYCLE.index(cur_p) + 1) % len(PART_SIZE_CYCLE)]
+                if cur_p in PART_SIZE_CYCLE
+                else -1
+            )
         elif action == "save":
             await db.save_default_options(ctx["user_id"], opts.to_dict())
             await query.answer("✅ Preset guardado como predeterminado.", show_alert=True)
@@ -1653,6 +1663,38 @@ def register_user_handlers(
                 with contextlib.suppress(Exception):
                     await query.message.edit_reply_markup(InlineKeyboardMarkup(new_rows))
             await query.answer(f"Idioma de audio: {chosen_lang or 'Predeterminado'}")
+            return
+
+        if action == "parts":
+            u_opts: CompressionOptions = ctx["options"]
+            cur_p = int(getattr(u_opts, "split_parts_mb", 0) or 0)
+            next_p = (
+                PART_SIZE_CYCLE[(PART_SIZE_CYCLE.index(cur_p) + 1) % len(PART_SIZE_CYCLE)]
+                if cur_p in PART_SIZE_CYCLE
+                else -1
+            )
+            u_opts.split_parts_mb = next_p
+            parts_lbl = format_parts_mode_label(next_p)
+            old_kb = getattr(query.message, "reply_markup", None)
+            if old_kb and getattr(old_kb, "inline_keyboard", None):
+                new_rows = []
+                for row in old_kb.inline_keyboard:
+                    new_row = []
+                    for btn in row:
+                        cb = getattr(btn, "callback_data", "") or ""
+                        if cb == f"urlq:parts:{job_id}":
+                            new_row.append(
+                                InlineKeyboardButton(
+                                    f"🧩 Comprimir en partes: {parts_lbl}",
+                                    callback_data=cb,
+                                )
+                            )
+                        else:
+                            new_row.append(btn)
+                    new_rows.append(new_row)
+                with contextlib.suppress(Exception):
+                    await query.message.edit_reply_markup(InlineKeyboardMarkup(new_rows))
+            await query.answer(f"Partes al vuelo: {parts_lbl}")
             return
 
         max_h = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() and int(parts[3]) > 0 else None
