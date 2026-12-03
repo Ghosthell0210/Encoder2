@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from core.compucalitv import CompucaliSearchResult
     from core.database import WatchedChannelRecord
     from core.ffmpeg_engine import CompressionOptions
+    from core.host_extractors import HostFolder
     from core.resource_monitor import OwnerTelemetry
     from core.series_extractor import SeasonInfo, SeriesCatalog
     from core.uploader import AudioTrackOption, UrlQualityOption
@@ -928,5 +929,115 @@ def build_animeyt_search_keyboard(
         rows.append(nav)
 
     rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"ayt:cancel:{search_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_host_folder_keyboard(
+    job_id: str,
+    folder: HostFolder,
+    *,
+    page: int = 0,
+    per_page: int = 8,
+    selected_indices: set[int] | None = None,
+    action_kind: str = "leech",
+    split_parts_mb: int = 0,
+    defer_upload: bool = False,
+    has_videos: bool = False,
+) -> InlineKeyboardMarkup:
+    """Teclado paginado con selección múltiple para carpetas de Mega y GoFile."""
+    items = folder.items
+    total = len(items)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = items[start : start + per_page]
+
+    sel_set = {i for i in (selected_indices or set()) if 0 <= i < total}
+    sel_count = len(sel_set)
+    sel_bytes = sum(items[i].size for i in sel_set)
+    is_comp = has_videos and action_kind == "compress"
+    mode_lbl = "🎬 Comprimir" if is_comp else "⚡ Leech"
+    batch_lbl = "📦 Esperar lote" if defer_upload else "⚡ Al instante"
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if has_videos:
+        rows.append(
+            [
+                InlineKeyboardButton(f"⚙️ Modo: {mode_lbl}", callback_data=f"fld:act:{job_id}"),
+                InlineKeyboardButton(f"Entrega: {batch_lbl}", callback_data=f"fld:batch:{job_id}"),
+            ]
+        )
+        if is_comp:
+            parts_lbl = format_parts_mode_label(split_parts_mb)
+            rows.append(
+                [
+                    InlineKeyboardButton(f"🧩 Partes al vuelo: {parts_lbl}", callback_data=f"fld:parts:{job_id}"),
+                ]
+            )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(f"Entrega: {batch_lbl}", callback_data=f"fld:batch:{job_id}"),
+            ]
+        )
+
+    for offset, item in enumerate(slice_items):
+        abs_idx = start + offset
+        mark = "✅" if abs_idx in sel_set else "⬜"
+        sz_txt = f" ({human_size(item.size)})" if item.size > 0 else ""
+        disp = (item.rel_path or item.name or f"archivo_{abs_idx + 1}").strip()
+        if len(disp) > 34:
+            disp = f"…{disp[-33:]}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{mark} {disp}{sz_txt}",
+                    callback_data=f"fld:tog:{job_id}:{abs_idx}:{page}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"fld:pg:{job_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"fld:noop:{job_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"fld:pg:{job_id}:{page + 1}"))
+        rows.append(nav)
+
+    sel_controls = [
+        InlineKeyboardButton(
+            f"☑️ Marcar todos ({total})",
+            callback_data=f"fld:selall:{job_id}:{page}",
+        )
+    ]
+    if sel_count > 0:
+        sel_controls.append(
+            InlineKeyboardButton("🧹 Limpiar", callback_data=f"fld:clear:{job_id}:{page}")
+        )
+    rows.append(sel_controls)
+
+    if sel_count > 0:
+        sel_sz = f" · {human_size(sel_bytes)}" if sel_bytes > 0 else ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🚀 Encolar elegidos ({sel_count}{sel_sz})",
+                    callback_data=f"fld:selgo:{job_id}",
+                )
+            ]
+        )
+
+    tot_sz = f" · {human_size(folder.total_size)}" if folder.total_size > 0 else ""
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"📥 Encolar TODOS ({total}{tot_sz})",
+                callback_data=f"fld:all:{job_id}",
+            )
+        ]
+    )
+    rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"fld:cancel:{job_id}")])
     return InlineKeyboardMarkup(rows)
 

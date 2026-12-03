@@ -9,6 +9,11 @@ from typing import Literal
 
 ErrorCategory = Literal["dns", "antibot", "timeout", "no_players", "not_found", "other"]
 
+
+class HostLinkError(RuntimeError):
+    """Error controlado de un servidor de archivos (enlace expirado, cuota agotada, clave...)."""
+
+
 _ANTIBOT_STATUS_RE = re.compile(
     r"(?:http(?:\s+error)?\s*[:=]?\s*(?:403|429|503)\b|"
     r"\b(?:403|429|503)\s+(?:forbidden|too many requests|service unavailable)\b|"
@@ -66,6 +71,7 @@ _NOT_FOUND_MARKERS = (
     "nothing found",
     "el archivo solicitado no existe",
     "enlace expirado o inexistente",
+    "no existe o fue eliminado",
     "video not found",
     "file not found",
     "episode not found",
@@ -108,6 +114,12 @@ _TRANSIENT_OTHER_MARKERS = (
     "html en lugar del",
     "caducó",
     "caduco",
+    "está saturado",
+    "esta saturado",
+    "demasiadas conexiones simultáneas",
+    "demasiadas conexiones simultaneas",
+    "no está disponible temporalmente",
+    "no esta disponible temporalmente",
 )
 
 

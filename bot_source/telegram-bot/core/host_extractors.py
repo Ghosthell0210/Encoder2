@@ -2,20 +2,26 @@
 
 Soporta MediaFire, Pixeldrain, GoFile, Buzzheavier, Google Drive, Dropbox,
 Krakenfiles, 1Fichier, Qiwi y Bunkr usando curl-cffi (TLS Chrome) o aiohttp.
+Mega se descarga con core/mega_dl.py (contenido cifrado, no es un enlace directo).
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import aiohttp
 
 from core import net_guard
+from core.error_classify import HostLinkError
 from core.ffmpeg_bootstrap import has_curl_cffi
 
 logger = logging.getLogger("hydrocompress.hosts")
@@ -33,6 +39,30 @@ class ExtractedHostLink:
     filename: str = ""
     headers: dict[str, str] = field(default_factory=dict)
     size_bytes: int = 0
+    item_id: str = ""
+    rel_path: str = ""
+
+
+@dataclass(slots=True)
+class HostFolderItem:
+    """Un archivo de una carpeta remota, listo para encolarse como trabajo independiente."""
+
+    name: str
+    size: int
+    url: str
+    rel_path: str = ""
+
+
+@dataclass(slots=True)
+class HostFolder:
+    host: str
+    title: str
+    items: list[HostFolderItem] = field(default_factory=list)
+    skipped: int = 0
+
+    @property
+    def total_size(self) -> int:
+        return sum(i.size for i in self.items)
 
 
 def identify_file_host(url: str) -> str | None:
@@ -123,6 +153,19 @@ async def _http_get_text(url: str, headers: dict[str, str] | None = None) -> tup
 async def _http_post_json(url: str, headers: dict[str, str] | None = None) -> dict:
     hdrs = {"User-Agent": _UA, **(headers or {})}
     active_proxy = net_guard.get_active_proxy(url)
+    if has_curl_cffi():
+        try:
+            from curl_cffi.requests import AsyncSession
+
+            async with AsyncSession(impersonate="chrome", timeout=20) as sess:
+                req_kw: dict = {"headers": hdrs}
+                if active_proxy:
+                    req_kw["proxy"] = active_proxy
+                resp = await sess.post(url, **req_kw)
+                return json.loads(resp.text or "{}")
+        except Exception as exc:
+            logger.debug("curl_cffi POST fallback a aiohttp en %s: %s", url[:60], exc)
+
     aiohttp_proxy = (
         active_proxy
         if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
@@ -170,15 +213,239 @@ async def _extract_pixeldrain(url: str) -> ExtractedHostLink:
     return ExtractedHostLink(host="pixeldrain", direct_url=direct, filename=fname, size_bytes=size)
 
 
-async def _get_gofile_token() -> str:
+class GofileError(HostLinkError):
+    """Fallo controlado al resolver un enlace de GoFile."""
+
+
+class GofileSaltError(GofileError):
+    """Ninguna sal conocida produce un X-Website-Token válido (GoFile la rotó)."""
+
+
+_GOFILE_API = "https://api.gofile.io"
+_GOFILE_LANG = "en-US"
+# Token web estático histórico (dist/js/config.js); hoy suele ser un señuelo, se prueba el último.
+_GOFILE_STATIC_WT = "4fd6sg89d7s6"
+# Sales conocidas del token web (wt.obf.js). GoFile las rota: se prueban en orden y se recuerda la
+# que funcione. Se puede fijar una nueva sin tocar el código con GOFILE_WT_SALT="salA,salB".
+_GOFILE_DEFAULT_SALTS = ("12af056dacea0b", "gf2026x", "9844d94d963d30")
+_GOFILE_TOKEN_TTL_SEC = 6 * 3600
+_GOFILE_LISTING_TTL_SEC = 90
+_GOFILE_SALT_COOLDOWN_SEC = 600
+_GOFILE_MAX_FOLDER_CALLS = 15
+_GOFILE_MAX_DEPTH = 4
+
+
+class _GofileState:
+    """Estado compartido: el token de invitado debe ser el mismo en el listado y en la descarga."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.token = ""
+        self.token_ts = 0.0
+        self.good_salt = ""
+        self.dead_until = 0.0
+        self.listings: dict[str, tuple[float, str, list[ExtractedHostLink]]] = {}
+
+
+_gofile = _GofileState()
+
+
+def reset_gofile_state() -> None:
+    _gofile.reset()
+
+
+def gofile_website_token(account_token: str, salt: str, now: float | None = None) -> str:
+    """X-Website-Token = sha256(UA::idioma::accountToken::ventana_4h::sal)."""
+    slot = int((time.time() if now is None else now) // 14400)
+    raw = f"{_UA}::{_GOFILE_LANG}::{account_token}::{slot}::{salt}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _gofile_salts() -> list[str]:
+    env = [s.strip() for s in os.getenv("GOFILE_WT_SALT", "").split(",") if s.strip()]
+    ordered = [*env, *([_gofile.good_salt] if _gofile.good_salt else []), *_GOFILE_DEFAULT_SALTS]
+    return list(dict.fromkeys(ordered))
+
+
+def _gofile_base_headers(account_token: str = "") -> dict[str, str]:
+    hdrs = {"X-BL": _GOFILE_LANG, "Origin": "https://gofile.io", "Referer": "https://gofile.io/"}
+    if account_token:
+        hdrs["Authorization"] = f"Bearer {account_token}"
+    return hdrs
+
+
+def _gofile_download_headers(token: str) -> dict[str, str]:
+    return {
+        "Cookie": f"accountToken={token}",
+        "Referer": "https://gofile.io/",
+        "Origin": "https://gofile.io",
+    }
+
+
+async def _get_gofile_token(force_new: bool = False) -> str:
+    """Token de invitado (o GOFILE_TOKEN del usuario); se cachea y se reutiliza entre llamadas."""
     env_tok = os.getenv("GOFILE_TOKEN", "").strip()
     if env_tok:
         return env_tok
-    acc = await _http_post_json("https://api.gofile.io/accounts")
-    token = str((acc.get("data") or {}).get("token") or "")
-    if not token:
-        raise RuntimeError("No se pudo obtener token de invitado en GoFile.")
-    return token
+    if not force_new and _gofile.token and (time.time() - _gofile.token_ts) < _GOFILE_TOKEN_TTL_SEC:
+        return _gofile.token
+
+    last = ""
+    for salt in (*_gofile_salts(), ""):
+        hdrs = _gofile_base_headers()
+        if salt:
+            hdrs["X-Website-Token"] = gofile_website_token("", salt)
+        try:
+            acc = await _http_post_json(f"{_GOFILE_API}/accounts", headers=hdrs)
+        except Exception as exc:  # noqa: BLE001
+            last = str(exc)[:80] or type(exc).__name__
+            continue
+        data = acc.get("data") if isinstance(acc, dict) else None
+        token = str((data or {}).get("token") or "") if isinstance(data, dict) else ""
+        if token:
+            _gofile.token, _gofile.token_ts = token, time.time()
+            return token
+        last = str((acc or {}).get("status") or "sin token") if isinstance(acc, dict) else "respuesta inválida"
+        if "ratelimit" in last.lower():
+            await asyncio.sleep(2.0)
+    raise GofileError(f"No se pudo crear la sesión de invitado en GoFile ({last}).")
+
+
+async def _gofile_contents_api(content_id: str, token: str, password: str = "") -> dict:
+    """GET /contents/<id> firmando con el token web calculado; prueba sales y recuerda la válida.
+
+    Si todas las sales fallan se renueva el token de invitado una vez (puede haber caducado) y se
+    reintenta con la mejor sal; solo entonces se declara la sal obsoleta y se entra en cooldown
+    (varios 401 seguidos pueden acabar en un baneo temporal de la IP).
+    """
+    if _gofile.dead_until > time.time():
+        raise GofileSaltError("Las sales conocidas de GoFile no funcionan (en cooldown).")
+    query = "contentFilter=&page=1&pageSize=1000&sortField=name&sortDirection=1"
+    if password:
+        query += "&password=" + hashlib.sha256(password.encode("utf-8")).hexdigest()
+    url = f"{_GOFILE_API}/contents/{content_id}?{query}"
+
+    async def _one(salt: str, tok: str) -> tuple[int, str, dict]:
+        """Una petición (con reintentos por rate limit) -> (código HTTP, status de GoFile, payload)."""
+        code, status_name, payload = 0, "", {}
+        for rl_try in range(3):
+            hdrs = _gofile_base_headers(tok)
+            hdrs["X-Website-Token"] = gofile_website_token(tok, salt) if salt else _GOFILE_STATIC_WT
+            code, text, _, _ = await _http_get_text(url, hdrs)
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            status_name = str(payload.get("status") or "")
+            if status_name == "error-rateLimit" or code == 429:
+                await asyncio.sleep(2.0 * (rl_try + 1))
+                continue
+            break
+        return code, status_name, payload
+
+    def _check_terminal(code: int, status_name: str) -> None:
+        if status_name in {"error-passwordRequired", "error-passwordWrong"}:
+            raise GofileError("La carpeta de GoFile está protegida con contraseña (no soportado).")
+        if status_name == "error-notFound":
+            raise GofileError("El enlace de GoFile no existe o fue eliminado.")
+        if status_name == "error-rateLimit" or code == 429:
+            raise GofileError("GoFile limitó las peticiones (rate limit); reintenta en unos minutos.")
+
+    salts = [*_gofile_salts(), ""]
+    for round_idx in range(2):
+        candidates = salts if round_idx == 0 else salts[:1]
+        for salt in candidates:
+            code, status_name, payload = await _one(salt, token)
+            if status_name == "ok":
+                if salt:
+                    _gofile.good_salt = salt
+                data = payload.get("data")
+                return data if isinstance(data, dict) else {}
+            _check_terminal(code, status_name)
+            if status_name == "error-notPremium" or code == 401:
+                continue  # sal o sesión incorrectas: probar la siguiente
+            raise GofileError(f"GoFile devolvió «{status_name or f'HTTP {code}'}».")
+        if round_idx == 0 and not os.getenv("GOFILE_TOKEN", "").strip():
+            token = await _get_gofile_token(force_new=True)  # la sesión de invitado pudo caducar
+    _gofile.dead_until = time.time() + _GOFILE_SALT_COOLDOWN_SEC
+    raise GofileSaltError("GoFile rechazó el token web con todas las sales conocidas.")
+
+
+def _gofile_items_from_children(
+    content_id: str, data: dict, token: str, prefix: str, out: list[ExtractedHostLink]
+) -> list[tuple[str, str]]:
+    """Añade los archivos de `data` a `out`; devuelve las subcarpetas [(id, ruta)] pendientes."""
+    subfolders: list[tuple[str, str]] = []
+    children = data.get("children") or {}
+    for child in children.values() if isinstance(children, dict) else []:
+        if not isinstance(child, dict):
+            continue
+        name = str(child.get("name") or "gofile_file")
+        if child.get("type") == "folder":
+            if child.get("id"):
+                subfolders.append((str(child["id"]), f"{prefix}{name}/"))
+            continue
+        link = str(child.get("link") or "")
+        if not link:
+            continue
+        out.append(
+            ExtractedHostLink(
+                host="gofile",
+                direct_url=link,
+                filename=name,
+                headers=_gofile_download_headers(token),
+                size_bytes=int(child.get("size") or 0),
+                item_id=str(child.get("id") or ""),
+                rel_path=f"{prefix}{name}",
+            )
+        )
+    return subfolders
+
+
+async def _gofile_list(content_id: str) -> tuple[str, list[ExtractedHostLink]]:
+    """Lista todos los archivos (recursivo) de un contenido de GoFile con caché de corta duración."""
+    cached = _gofile.listings.get(content_id)
+    if cached and (time.time() - cached[0]) < _GOFILE_LISTING_TTL_SEC:
+        return cached[1], list(cached[2])
+
+    token = await _get_gofile_token()
+    out: list[ExtractedHostLink] = []
+    try:
+        top = await _gofile_contents_api(content_id, token)
+    except GofileSaltError:
+        logger.warning("GoFile: sales caducadas; usando Chromium para leer %s.", content_id)
+        from core.gofile_browser import fetch_gofile_contents_via_browser
+
+        top, token = await fetch_gofile_contents_via_browser(
+            content_id, Path(__file__).resolve().parent.parent / "bin"
+        )
+        _gofile.token, _gofile.token_ts = token, time.time()
+        pending: list[tuple[str, str]] = []  # el navegador solo da el primer nivel
+        _gofile_items_from_children(content_id, top, token, "", out)
+    else:
+        pending = _gofile_items_from_children(content_id, top, token, "", out)
+        calls = 0
+        depth = 0
+        while pending and calls < _GOFILE_MAX_FOLDER_CALLS and depth < _GOFILE_MAX_DEPTH:
+            depth += 1
+            nxt: list[tuple[str, str]] = []
+            for sub_id, prefix in pending:
+                if calls >= _GOFILE_MAX_FOLDER_CALLS:
+                    break
+                calls += 1
+                sub = await _gofile_contents_api(sub_id, token)
+                nxt.extend(_gofile_items_from_children(sub_id, sub, token, prefix, out))
+            pending = nxt
+
+    if not out:
+        raise GofileError("La carpeta de GoFile está vacía o protegida.")
+    title = str(top.get("name") or content_id)
+    _gofile.listings[content_id] = (time.time(), title, list(out))
+    return title, out
 
 
 async def _extract_gofile(url: str) -> ExtractedHostLink:
@@ -193,44 +460,25 @@ async def _extract_gofile(url: str) -> ExtractedHostLink:
             host="gofile",
             direct_url=url,
             filename=raw_name,
-            headers={
-                "Cookie": f"accountToken={token}",
-                "Referer": "https://gofile.io/",
-                "Origin": "https://gofile.io",
-            },
+            headers=_gofile_download_headers(token),
         )
 
-    # 2) Enlace estándar de carpeta/contenido (https://gofile.io/d/<content_id>)
+    # 2) Enlace estándar de carpeta/contenido (https://gofile.io/d/<content_id>[#<id_archivo>])
     m = re.search(r"/d/([A-Za-z0-9_-]+)", path)
     if not m:
-        raise RuntimeError("URL de GoFile no válida.")
+        raise GofileError("URL de GoFile no válida.")
     content_id = m.group(1)
-    token = await _get_gofile_token()
+    _, items = await _gofile_list(content_id)
 
-    _, txt, _, _ = await _http_get_text(
-        f"https://api.gofile.io/contents/{content_id}?wt=4fd6sg89d7s6",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    payload = json.loads(txt)
-    children = ((payload.get("data") or {}).get("children") or {})
-    if not children:
-        raise RuntimeError("La carpeta de GoFile está vacía o protegida.")
-
-    first = next(iter(children.values()))
-    direct = str(first.get("link") or "")
-    if not direct:
-        raise RuntimeError("GoFile no devolvió enlace de descarga.")
-    return ExtractedHostLink(
-        host="gofile",
-        direct_url=direct,
-        filename=str(first.get("name") or "gofile_file"),
-        headers={
-            "Cookie": f"accountToken={token}",
-            "Referer": "https://gofile.io/",
-            "Origin": "https://gofile.io",
-        },
-        size_bytes=int(first.get("size") or 0),
-    )
+    wanted = unquote(parsed.fragment or "").strip()
+    if wanted:
+        for it in items:
+            if it.item_id == wanted:
+                return it
+        raise GofileError("El archivo indicado ya no está en la carpeta de GoFile.")
+    if len(items) > 1:
+        logger.warning("GoFile %s contiene %d archivos; se usa el primero.", content_id, len(items))
+    return items[0]
 
 
 async def _extract_buzzheavier(url: str) -> ExtractedHostLink:
@@ -429,8 +677,51 @@ async def _extract_generic_host(url: str, host_name: str) -> ExtractedHostLink:
 
 
 async def _extract_mega(url: str) -> ExtractedHostLink:
+    # Solo metadatos: el contenido de Mega está cifrado y se descarga con core/mega_dl.download_mega_url.
     fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]) or "mega_file"
     return ExtractedHostLink(host="mega", direct_url=url, filename=fname)
+
+
+async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolder | None:
+    """Lista los archivos de un enlace de carpeta (GoFile /d/..., Mega /folder/...).
+
+    Devuelve None si el enlace no es una carpeta de un host con soporte. Cada item trae una URL
+    que se puede encolar como trabajo independiente y que se re-resuelve al descargar.
+    """
+    host = identify_file_host(url)
+    if host == "gofile":
+        parsed = urlparse(url)
+        m = re.search(r"/d/([A-Za-z0-9_-]+)", parsed.path or "")
+        if not m or parsed.fragment:
+            return None
+        content_id = m.group(1)
+        title, items = await _gofile_list(content_id)
+        return HostFolder(
+            host="gofile",
+            title=title,
+            items=[
+                HostFolderItem(
+                    name=it.filename,
+                    size=it.size_bytes,
+                    url=f"https://gofile.io/d/{content_id}#{it.item_id}" if it.item_id else it.direct_url,
+                    rel_path=it.rel_path,
+                )
+                for it in items
+            ],
+        )
+    if host == "mega":
+        from core.mega_dl import parse_mega_url, probe_mega
+
+        if parse_mega_url(url).kind != "folder":
+            return None
+        listing = await probe_mega(url, bin_dir)
+        return HostFolder(
+            host="mega",
+            title=listing.name,
+            items=[HostFolderItem(name=n.name, size=n.size, url=n.url, rel_path=n.rel_path) for n in listing.nodes],
+            skipped=listing.skipped,
+        )
+    return None
 
 
 async def resolve_host_link(url: str) -> ExtractedHostLink | None:

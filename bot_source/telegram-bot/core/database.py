@@ -522,8 +522,9 @@ class Database:
     ) -> None:
         await self.ensure_user_profile(user_id)
         if channel_id is None or channel_id == 0:
+            # 0 indica desactivación explícita (/canal off) para no volver al grupo predeterminado
             await self.conn.execute(
-                "UPDATE users SET output_channel_id = NULL, output_channel_title = '' WHERE user_id = ?;",
+                "UPDATE users SET output_channel_id = 0, output_channel_title = '' WHERE user_id = ?;",
                 (user_id,),
             )
         else:
@@ -539,9 +540,30 @@ class Database:
             (user_id,),
         ) as cursor:
             row = await cursor.fetchone()
-            if not row or row["output_channel_id"] is None:
+            if not row or row["output_channel_id"] is None or int(row["output_channel_id"]) == 0:
                 return None, ""
             return int(row["output_channel_id"]), str(row["output_channel_title"] or "")
+
+    async def get_effective_output_channel(
+        self,
+        user_id: int,
+        default_channel_id: int = 0,
+    ) -> tuple[int | None, str]:
+        """Devuelve el canal del usuario, o el destino global si nunca ejecutó /canal."""
+        async with self.conn.execute(
+            "SELECT output_channel_id, output_channel_title FROM users WHERE user_id = ?;",
+            (user_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row and row["output_channel_id"] is not None:
+                cid = int(row["output_channel_id"])
+                if cid == 0:
+                    return None, ""
+                return cid, str(row["output_channel_title"] or "")
+        if default_channel_id and int(default_channel_id) != 0:
+            def_cid = int(default_channel_id)
+            return def_cid, f"Grupo {def_cid}"
+        return None, ""
 
     async def record_job_completion(
         self,

@@ -412,6 +412,67 @@ def ensure_libtorrent(bin_dir: Path | None = None) -> bool:
     return has_libtorrent()
 
 
+def has_mega_crypto() -> bool:
+    for mod_name in ("Cryptodome.Cipher.AES", "Crypto.Cipher.AES", "cryptography.hazmat.primitives.ciphers"):
+        try:
+            if importlib.util.find_spec(mod_name) is not None:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def ensure_mega_crypto(bin_dir: Path | None = None) -> bool:
+    """Garantiza pycryptodomex (o cryptography) fuera de /tmp para descifrar enlaces de Mega."""
+    base = _disk_base_dir(bin_dir)
+    _register_local_site_packages(base)
+    if has_mega_crypto():
+        return True
+    env = build_disk_safe_env(bin_dir)
+    for pkg_spec in ("pycryptodomex>=3.20", "cryptography>=42.0"):
+        for extra in (["--prefix", str(base / ".local")], ["--user"], []):
+            cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--quiet", *extra, pkg_spec]
+            try:
+                res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=240)
+                if res.returncode == 0:
+                    _register_local_site_packages(base)
+                    if has_mega_crypto():
+                        logger.info("Soporte criptográfico para Mega (%s) listo.", pkg_spec)
+                        return True
+            except Exception:
+                logger.warning("Error instalando %s con pip", pkg_spec, exc_info=True)
+                continue
+    return has_mega_crypto()
+
+
+def has_tgcrypto() -> bool:
+    return importlib.util.find_spec("tgcrypto") is not None
+
+
+def ensure_tgcrypto(bin_dir: Path | None = None) -> bool:
+    """Garantiza extensión C tgcrypto (o tgcrypto-c en Python >=3.12) para acelerar cifrado MTProto."""
+    base = _disk_base_dir(bin_dir)
+    _register_local_site_packages(base)
+    if has_tgcrypto():
+        return True
+    env = build_disk_safe_env(bin_dir)
+    pkg_candidates = ("tgcrypto-c>=1.2.5", "tgcrypto>=1.2.5") if sys.version_info >= (3, 12) else ("tgcrypto>=1.2.5", "tgcrypto-c>=1.2.5")
+    for pkg_spec in pkg_candidates:
+        for extra in (["--prefix", str(base / ".local")], ["--user"], []):
+            cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--quiet", *extra, pkg_spec]
+            try:
+                res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
+                if res.returncode == 0:
+                    _register_local_site_packages(base)
+                    if has_tgcrypto():
+                        logger.info("Extensión MTProto C (%s) instalada y activa.", pkg_spec)
+                        return True
+            except Exception:
+                logger.debug("No se pudo instalar %s con pip", pkg_spec, exc_info=True)
+                continue
+    return has_tgcrypto()
+
+
 def find_playwright_chromium_executable(bin_dir: Path | None = None) -> Path | None:
     """Localiza el ejecutable de Chromium o headless-shell en PLAYWRIGHT_BROWSERS_PATH."""
     env = build_disk_safe_env(bin_dir)

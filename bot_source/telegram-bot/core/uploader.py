@@ -47,10 +47,11 @@ except ImportError:
     def rank_animeyt_sources(*args: Any, **kwargs: Any) -> tuple[list[str], list[str], list[str]]:  # type: ignore
         return [], [], []
 from core import net_guard
-from core.error_classify import classify_download_error
+from core.error_classify import HostLinkError, classify_download_error
 from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_curl_cffi, ensure_ytdlp, has_curl_cffi
 from core.ffmpeg_engine import JobCancelledError
-from core.host_extractors import identify_file_host, resolve_host_link
+from core.host_extractors import HostFolder, expand_host_folder, identify_file_host, resolve_host_link
+from core.mega_dl import download_mega_url, is_mega_url
 from core.torrent_downloader import download_torrent_or_magnet
 from core.web_sniffer import (
     _validate_external_url,
@@ -85,6 +86,10 @@ _VIDEO_OR_AUDIO_EXTS = frozenset({
 })
 
 _HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+
+# Nombre provisional que usa /leech cuando aún no se conoce el archivo real: nunca debe
+# imponerse sobre el nombre que informa el servidor (Content-Disposition / URL).
+LEECH_PLACEHOLDER_NAME = "descarga_leech.mp4"
 
 
 class HtmlInsteadOfFileError(RuntimeError):
@@ -175,6 +180,8 @@ class UrlProbeResult:
     headers: dict[str, str] = field(default_factory=dict)
     cookies: list[dict[str, Any]] = field(default_factory=list)
     rescued_by_playwright: bool = False
+    # Carpeta remota (GoFile /d/..., Mega /folder/...) con varios archivos: se encolan por separado.
+    folder: HostFolder | None = None
 
 
 def _estimate_stream_bytes(fmt: dict[str, Any], duration_sec: float, height: int) -> int:
@@ -215,6 +222,67 @@ def _estimate_stream_bytes(fmt: dict[str, Any], duration_sec: float, height: int
     return approx
 
 
+_DIRECT_FILE_CONTENT_TYPES = frozenset({
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-rar-compressed",
+    "application/x-rar",
+    "application/vnd.rar",
+    "application/x-7z-compressed",
+    "application/x-tar",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-bzip2",
+    "application/x-xz",
+    "application/zstd",
+    "application/x-iso9660-image",
+    "application/vnd.android.package-archive",
+    "application/pdf",
+    "application/epub+zip",
+    "application/x-msdownload",
+    "application/x-msi",
+    "application/x-bittorrent",
+    "application/force-download",
+    "application/download",
+    "application/x-download",
+    "binary/octet-stream",
+})
+
+# Algunos servidores/CDN rechazan HEAD (o lo tratan distinto a GET): se reintenta con un GET de 1 byte.
+_HEAD_UNSUPPORTED_STATUSES = frozenset({400, 403, 405, 501})
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return max(0, int(str(value).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _classify_direct_response(status: int, headers: Any, cur_url: str) -> tuple[bool, int, str]:
+    """(es_archivo_directo, tamaño_total, nombre) a partir de las cabeceras de HEAD o GET parcial."""
+    ctype = (headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    clen = _safe_int(headers.get("Content-Length"))
+    m_range = re.search(r"/(\d+)\s*$", str(headers.get("Content-Range") or ""))
+    if m_range:
+        clen = int(m_range.group(1))
+    disp = headers.get("Content-Disposition") or ""
+    fname = ""
+    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\n]+)', disp, re.IGNORECASE)
+    if m:
+        fname = unquote(m.group(1).strip())
+    if not fname:
+        fname = unquote(urlparse(cur_url).path.rsplit("/", 1)[-1])
+    if ctype in _HTML_CONTENT_TYPES:
+        return False, 0, fname
+    is_media = (
+        ctype.startswith(("video/", "audio/", "application/octet-stream"))
+        or ctype in _DIRECT_FILE_CONTENT_TYPES
+        or any(fname.lower().endswith(ext) for ext in (*_VIDEO_OR_AUDIO_EXTS, *_NON_VIDEO_EXTS))
+    )
+    return is_media and status < 400, clen, fname
+
+
 async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> tuple[bool, int, str]:
     url = _validate_external_url(url)
     hdrs = {"User-Agent": _UA, **(headers or {})}
@@ -225,55 +293,44 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
         if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
         else None
     )
+    redirect_codes = {301, 302, 303, 307, 308}
     try:
         cur_url = url
         async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
             for _hop in range(8):
                 cur_url = _validate_external_url(cur_url)
-                head_kw: dict[str, Any] = {"allow_redirects": False}
+                req_kw: dict[str, Any] = {"allow_redirects": False}
                 if aiohttp_proxy:
-                    head_kw["proxy"] = aiohttp_proxy
-                async with sess.head(cur_url, **head_kw) as resp:
-                    if resp.status in {301, 302, 303, 307, 308}:
+                    req_kw["proxy"] = aiohttp_proxy
+                next_url = ""
+                head_unsupported = False
+                async with sess.head(cur_url, **req_kw) as resp:
+                    if resp.status in redirect_codes:
                         loc = resp.headers.get("Location")
                         if not loc:
                             break
-                        cur_url = _validate_external_url(urljoin(cur_url, loc))
+                        next_url = urljoin(cur_url, loc)
+                    elif resp.status in _HEAD_UNSUPPORTED_STATUSES:
+                        head_unsupported = True
+                    else:
+                        return _classify_direct_response(resp.status, resp.headers, cur_url)
+                if next_url:
+                    cur_url = _validate_external_url(next_url)
+                    continue
+                if head_unsupported:
+                    get_kw = {**req_kw, "headers": {"Range": "bytes=0-0"}}
+                    async with sess.get(cur_url, **get_kw) as resp:
+                        if resp.status in redirect_codes:
+                            loc = resp.headers.get("Location")
+                            if not loc:
+                                break
+                            next_url = urljoin(cur_url, loc)
+                        else:
+                            return _classify_direct_response(resp.status, resp.headers, cur_url)
+                    if next_url:
+                        cur_url = _validate_external_url(next_url)
                         continue
-                    ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                    clen = int(resp.headers.get("Content-Length") or 0)
-                    disp = resp.headers.get("Content-Disposition") or ""
-                    fname = ""
-                    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\n]+)', disp, re.IGNORECASE)
-                    if m:
-                        fname = unquote(m.group(1).strip())
-                    if not fname:
-                        fname = unquote(urlparse(cur_url).path.rsplit("/", 1)[-1])
-                    if ctype in _HTML_CONTENT_TYPES:
-                        return False, 0, fname
-                    is_media = (
-                        ctype.startswith(("video/", "audio/", "application/octet-stream"))
-                        or ctype in {
-                            "application/zip",
-                            "application/x-zip-compressed",
-                            "application/x-rar-compressed",
-                            "application/vnd.rar",
-                            "application/x-7z-compressed",
-                            "application/x-tar",
-                            "application/gzip",
-                            "application/x-gzip",
-                            "application/x-bzip2",
-                            "application/x-xz",
-                            "application/x-iso9660-image",
-                            "application/vnd.android.package-archive",
-                            "application/pdf",
-                        }
-                        or any(
-                            fname.lower().endswith(ext)
-                            for ext in (*_VIDEO_OR_AUDIO_EXTS, *_NON_VIDEO_EXTS)
-                        )
-                    )
-                    return is_media and resp.status < 400, clen, fname
+                break
     except ValueError:
         raise
     except Exception:
@@ -736,6 +793,70 @@ async def _download_with_site_handler(
     )
 
 
+async def _probe_host_folder(url: str, host: str, bin_dir: Path) -> UrlProbeResult | None:
+    """Mega (archivo o carpeta) y carpetas de GoFile: devuelve el resultado listo, o None para seguir.
+
+    - Mega siempre se resuelve aquí (no hay enlace directo: el contenido va cifrado).
+    - GoFile solo si es una carpeta /d/<id> con más de un archivo; un archivo suelto sigue
+      el camino normal de enlace directo.
+    """
+    if host == "mega":
+        folder = await expand_host_folder(url, bin_dir)
+        if folder is None:
+            from core.mega_dl import probe_mega
+
+            listing = await probe_mega(url, bin_dir)
+            if not listing.nodes:
+                raise HostLinkError("El enlace de Mega no contiene archivos.")
+            node = listing.nodes[0]
+            return UrlProbeResult(
+                url=node.url or url,
+                title=node.name,
+                is_direct_file=True,
+                is_non_video=is_non_video_file(node.name, node.name),
+                direct_size=node.size,
+                filename=node.name,
+                extractor_key="mega",
+            )
+    else:
+        try:
+            folder = await expand_host_folder(url, bin_dir)
+        except HostLinkError as exc:
+            logger.debug("GoFile: no se pudo listar la carpeta (%s): %s", url[:80], exc)
+            return None
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.debug("GoFile: listado de carpeta falló (%s): %s", url[:80], exc)
+            return None
+        if folder is None or len(folder.items) <= 1:
+            return None
+
+    if not folder.items:
+        raise HostLinkError("La carpeta no contiene archivos.")
+    if len(folder.items) == 1:
+        only = folder.items[0]
+        return UrlProbeResult(
+            url=only.url,
+            title=only.name,
+            is_direct_file=True,
+            is_non_video=is_non_video_file(only.name, only.name),
+            direct_size=only.size,
+            filename=only.name,
+            extractor_key=host,
+        )
+    return UrlProbeResult(
+        url=url,
+        title=folder.title or "Carpeta",
+        is_direct_file=True,
+        is_non_video=True,
+        direct_size=folder.total_size,
+        filename=folder.title or "Carpeta",
+        extractor_key=host,
+        folder=folder,
+    )
+
+
 async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
     """Inspecciona enlace vía extractores, HTTP HEAD, yt-dlp (+curl-cffi) y rescate Playwright Chromium."""
     url = _validate_external_url(url)
@@ -832,6 +953,10 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             logger.debug("Probe dedicado AnimeYT falló (%s): %s", url[:60], exc)
 
     host = identify_file_host(url)
+    if host in {"mega", "gofile"}:
+        folder_res = await _probe_host_folder(url, host, bin_dir)
+        if folder_res is not None:
+            return folder_res
     if host:
         try:
             ext_res = await resolve_host_link(url)
@@ -1037,6 +1162,13 @@ async def _stream_direct_http_or_curl(
                                     break
                                 cur_url = _validate_external_url(urljoin(cur_url, str(loc)))
                                 continue
+                            if resp.status_code == 416 and resume_from > 0:
+                                # Rango fuera del archivo: el parcial ya estaba completo o no es válido.
+                                if expected_size and resume_from == expected_size:
+                                    return out_path
+                                out_path.unlink(missing_ok=True)
+                                cur_url = "__RETRY__"
+                                break
                             if resp.status_code >= 400:
                                 cur_url = ""
                                 break
@@ -1121,6 +1253,12 @@ async def _stream_direct_http_or_curl(
                             raise RuntimeError("Redirección HTTP sin cabecera Location.")
                         cur_url = _validate_external_url(urljoin(cur_url, str(loc)))
                         continue
+                    if resp.status == 416 and resume_from > 0:
+                        if expected_size and resume_from == expected_size:
+                            return out_path
+                        out_path.unlink(missing_ok=True)
+                        retry_attempt = True
+                        break
                     if resp.status >= 400:
                         raise RuntimeError(f"Error HTTP {resp.status} al descargar enlace.")
                     resp_ctype = (
@@ -1432,6 +1570,12 @@ async def download_from_url(
     url = _validate_external_url(url)
     dest_dir.mkdir(parents=True, exist_ok=True)
     extra_headers = {"User-Agent": _UA, **(headers or {})}
+    if filename_hint == LEECH_PLACEHOLDER_NAME:
+        filename_hint = ""
+
+    if is_mega_url(url):
+        # Mega entrega contenido cifrado: se descifra en streaming (con reanudación) en mega_dl.
+        return await download_mega_url(url, dest_dir, cancel_event, on_progress, bin_dir)
 
     site_handler = get_site_handler(url)
     if site_handler is not None:
@@ -1528,6 +1672,10 @@ async def download_from_url(
 
             async def _try_ccv_host(host_u: str) -> Path | None:
                 try:
+                    if is_mega_url(host_u):
+                        return await download_mega_url(
+                            _validate_external_url(host_u), dest_dir, cancel_event, on_progress, bin_dir
+                        )
                     resolved = await resolve_host_link(_validate_external_url(host_u))
                     if not resolved:
                         return None
@@ -1655,6 +1803,10 @@ async def download_from_url(
 
             async def _try_ayt_host(host_u: str) -> Path | None:
                 try:
+                    if is_mega_url(host_u):
+                        return await download_mega_url(
+                            _validate_external_url(host_u), dest_dir, cancel_event, on_progress, bin_dir
+                        )
                     resolved = await resolve_host_link(_validate_external_url(host_u))
                     if not resolved:
                         return None

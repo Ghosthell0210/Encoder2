@@ -78,7 +78,7 @@ class UserSessionManager:
             session_string=session_string,
             in_memory=True,
             no_updates=True,
-            max_concurrent_transmissions=4,
+            max_concurrent_transmissions=16,
         )
         await client.start()
         me = await client.get_me()
@@ -87,6 +87,10 @@ class UserSessionManager:
         self.username = me.username or ""
         self.first_name = me.first_name or ""
         self.is_premium = bool(getattr(me, "is_premium", False))
+        default_cid = int(getattr(self.config, "default_output_channel_id", 0) or 0)
+        if default_cid:
+            with contextlib.suppress(Exception):
+                await client.get_chat(default_cid)
         logger.info("Cuenta de Telegram vinculada: %s", self.status_label())
 
     async def stop(self) -> None:

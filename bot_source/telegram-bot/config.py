@@ -215,6 +215,7 @@ class BotConfig:
 
     user_session_string: str = ""
     dump_chat_id: int = 0
+    default_output_channel_id: int = -1005877575309
 
     max_cpu_threads: int = 5
     max_ram_gb: float = 4.0
@@ -222,7 +223,7 @@ class BotConfig:
     disk_reserve_gb: float = 2.0
     max_extract_gb: float = 20.0
     max_concurrent_jobs: int = 1
-    fast_transfer_workers: int = 6
+    fast_transfer_workers: int = 10
     cpu_auto_detected: bool = False
     ram_auto_detected: bool = False
     disk_auto_detected: bool = False
@@ -342,13 +343,14 @@ class BotConfig:
             owner_id=owner_id,
             user_session_string=_env_str("USER_SESSION_STRING"),
             dump_chat_id=_env_int("DUMP_CHAT_ID", 0),
+            default_output_channel_id=_env_int("DEFAULT_OUTPUT_CHANNEL_ID", -1005877575309),
             max_cpu_threads=max_threads,
             max_ram_gb=max_ram_gb,
             max_disk_gb=max_disk_gb,
             disk_reserve_gb=max(0.5, _env_float("DISK_RESERVE_GB", 2.0)),
             max_extract_gb=max(1.0, _env_float("MAX_EXTRACT_GB", 20.0)),
             max_concurrent_jobs=max_concurrent,
-            fast_transfer_workers=max(2, min(12, _env_int("FAST_TRANSFER_WORKERS", 6))),
+            fast_transfer_workers=max(2, min(16, _env_int("FAST_TRANSFER_WORKERS", 10))),
             cpu_auto_detected=cpu_auto,
             ram_auto_detected=ram_auto,
             disk_auto_detected=disk_auto,

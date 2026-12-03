@@ -80,7 +80,9 @@ from core.ffmpeg_bootstrap import (
     ensure_curl_cffi,
     ensure_ffmpeg,
     ensure_libtorrent,
+    ensure_mega_crypto,
     ensure_playwright_chromium,
+    ensure_tgcrypto,
     ensure_ytdlp,
     has_libtorrent,
     verify_playwright_readiness,
@@ -170,23 +172,19 @@ async def _sync_bot_commands(app: Client, owner_id: int) -> None:
         logger.warning("No se pudo registrar el menú extendido del dueño (%s): %s", owner_id, exc)
 
 
-def _check_tgcrypto() -> None:
+def _check_tgcrypto(bin_dir: Path | None = None) -> None:
+    if ensure_tgcrypto(bin_dir):
+        logger.info("TgCrypto C-extension activa: cifrado MTProto a máxima velocidad.")
+        return
     try:
         import tgcrypto  # noqa: F401
 
-        logger.debug("TgCrypto C-extension activa: transferencias MTProto a máxima velocidad.")
+        logger.info("TgCrypto C-extension activa: transferencias MTProto a máxima velocidad.")
     except ImportError:
-        if sys.version_info >= (3, 12):
-            logger.debug(
-                "TgCrypto no trae rueda precompilada para Python %d.%d; usando cifrado MTProto puro Python.",
-                sys.version_info.major,
-                sys.version_info.minor,
-            )
-        else:
-            logger.warning(
-                "TgCrypto no está instalado. Las subidas/descargas de 2 GB serán más lentas. "
-                "Instálalo con: pip install tgcrypto"
-            )
+        logger.warning(
+            "TgCrypto no disponible en este entorno (se usa AES puro Python). "
+            "Para máxima velocidad instala `tgcrypto-c` (Python 3.12+) o `tgcrypto`."
+        )
 
 
 def _clean_startup_temps(config: BotConfig) -> None:
@@ -197,12 +195,18 @@ def _clean_startup_temps(config: BotConfig) -> None:
 
 
 async def _bootstrap_heavy_packages(config: BotConfig) -> None:
-    """Instala en segundo plano curl-cffi, libtorrent y Playwright + Chromium fuera de /tmp con logs visibles."""
+    """Instala en segundo plano curl-cffi, crypto Mega, libtorrent y Playwright + Chromium fuera de /tmp."""
     logger.info(
         "Verificando dependencias pesadas fuera de /tmp (TMPDIR=%s | PLAYWRIGHT_BROWSERS_PATH=%s)...",
         os.environ.get("TMPDIR", ""),
         os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
     )
+    try:
+        mega_ok = await asyncio.to_thread(ensure_mega_crypto, config.bin_dir)
+        logger.debug("Bootstrap Mega crypto listo=%s", mega_ok)
+    except Exception as exc:
+        logger.debug("Bootstrap Mega crypto diferido: %s", exc)
+
     try:
         curl_ok = await asyncio.to_thread(ensure_curl_cffi, config.bin_dir)
         logger.debug("Bootstrap curl-cffi listo=%s", curl_ok)
@@ -266,7 +270,7 @@ async def main() -> None:
         has_libtorrent(),
         av1_ok,
     )
-    _check_tgcrypto()
+    await asyncio.to_thread(_check_tgcrypto, config.bin_dir)
     _clean_startup_temps(config)
 
     db = Database(config.db_path)
@@ -368,6 +372,11 @@ async def main() -> None:
 
     await direct_store.start()
     await app.start()
+    if getattr(config, "default_output_channel_id", 0):
+        try:
+            await app.get_chat(config.default_output_channel_id)
+        except Exception as exc:
+            logger.debug("No se pudo precargar grupo destino %s: %s", config.default_output_channel_id, exc)
     await _sync_bot_commands(app, config.owner_id)
     await queue_mgr.start()
     await live_monitor.start()

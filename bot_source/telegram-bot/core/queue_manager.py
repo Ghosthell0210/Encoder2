@@ -89,15 +89,31 @@ async def _wait_cancelable(cancel_event: asyncio.Event, delay_sec: float) -> boo
         return not cancel_event.is_set()
 
 
-def _clear_job_dir_partials(job_dir: Path) -> None:
-    """Elimina archivos parciales de la carpeta del trabajo entre reintentos."""
+_TEMP_SUFFIXES = (".part", ".ytdl", ".temp", ".tmp", ".frag", ".aria2")
+
+
+def _clear_job_dir_partials(job_dir: Path, *, keep_resumable: bool = False) -> None:
+    """Limpia la carpeta del trabajo entre reintentos.
+
+    Con ``keep_resumable`` se conservan solo los archivos con datos que escribe la descarga directa
+    (HTTP Range) o Mega con su nombre final: así un corte a mitad de un archivo grande se reanuda
+    en vez de empezar de cero. Temporales de yt-dlp (.part, .ytdl), carpetas de fragmentos y
+    ficheros vacíos se eliminan siempre. Sin ``keep_resumable`` se borra todo.
+    """
     if not job_dir.exists():
         return
     for item in list(job_dir.iterdir()):
         try:
             if item.is_dir():
                 shutil.rmtree(item, ignore_errors=True)
-            else:
+                continue
+            resumable = (
+                keep_resumable
+                and item.stat().st_size > 0
+                and item.suffix.lower() not in _TEMP_SUFFIXES
+                and not item.name.lower().startswith("cookies")
+            )
+            if not resumable:
                 item.unlink(missing_ok=True)
         except OSError:
             continue
@@ -430,7 +446,15 @@ class QueueManager:
         return max(0, int(usage.free) - reserve)
 
     async def _resolve_destination_chat(self, job: CompressionJob) -> tuple[int, str]:
-        out_cid, out_title = await self.db.get_output_channel(job.user_id)
+        default_cid = int(getattr(self.config, "default_output_channel_id", 0) or 0)
+        if hasattr(self.db, "get_effective_output_channel"):
+            out_cid, out_title = await self.db.get_effective_output_channel(
+                job.user_id, default_channel_id=default_cid
+            )
+        else:
+            out_cid, out_title = await self.db.get_output_channel(job.user_id)
+            if not out_cid and default_cid:
+                out_cid, out_title = default_cid, f"Grupo {default_cid}"
         if out_cid:
             return out_cid, out_title or str(out_cid)
         return job.chat_id, ""
@@ -560,32 +584,84 @@ class QueueManager:
                     )
 
                 use_plain_caption = False
+                is_doc = bool(
+                    job.options.send_as_document
+                    or part_path.suffix.lower() not in {".mp4", ".mkv", ".webm", ".mov"}
+                )
                 for attempt in range(4):
                     cap_to_send = strip_markdown(part_caption)[:1024] if use_plain_caption else part_caption[:1024]
                     extra_kw = {"parse_mode": ParseMode.DISABLED} if use_plain_caption else {}
                     try:
-                        if job.options.send_as_document or part_path.suffix.lower() not in {".mp4", ".mkv", ".webm", ".mov"}:
-                            await send_client.send_document(
-                                chat_id=dest_chat_id,
-                                document=str(part_path),
-                                caption=cap_to_send,
-                                thumb=str(thumb_path) if thumb_path and thumb_path.is_file() else None,
-                                progress=_tg_prog,
-                                **extra_kw,
-                            )
-                        else:
-                            await send_client.send_video(
-                                chat_id=dest_chat_id,
-                                video=str(part_path),
-                                caption=cap_to_send,
-                                duration=max(0, int(duration_sec)),
-                                width=max(0, int(width)),
-                                height=max(0, int(height)),
-                                thumb=str(thumb_path) if thumb_path and thumb_path.is_file() else None,
-                                supports_streaming=True,
-                                progress=_tg_prog,
-                                **extra_kw,
-                            )
+                        sent_fast = False
+                        if part_size >= 4 * 1024 * 1024 and hasattr(self.fast_pool, "send_media_fast"):
+                            try:
+                                await self.fast_pool.send_media_fast(
+                                    send_client=send_client,
+                                    chat_id=dest_chat_id,
+                                    file_path=part_path,
+                                    caption=cap_to_send,
+                                    parse_mode=ParseMode.DISABLED if use_plain_caption else ParseMode.MARKDOWN,
+                                    as_document=is_doc,
+                                    duration_sec=duration_sec,
+                                    width=width,
+                                    height=height,
+                                    thumb_path=thumb_path,
+                                    cancel_event=job.cancel_event,
+                                    on_progress=_tg_prog,
+                                )
+                                sent_fast = True
+                            except (JobCancelledError, FloodWait):
+                                raise
+                            except BadRequest as fast_br:
+                                err_fast_up = str(fast_br).upper()
+                                if any(
+                                    k in err_fast_up
+                                    for k in (
+                                        "USER_IS_BOT",
+                                        "PEER_ID_INVALID",
+                                        "CHAT_WRITE_FORBIDDEN",
+                                        "CHANNEL_PRIVATE",
+                                        "CHAT_ID_INVALID",
+                                        "ENTITY",
+                                        "PARSE",
+                                        "TOO_LONG",
+                                    )
+                                ):
+                                    raise
+                                logger.warning(
+                                    "SendMedia MTProto devolvió %s; usando respaldo estándar.",
+                                    fast_br,
+                                )
+                            except Exception as fast_exc:
+                                logger.debug(
+                                    "Subida paralela MTProto usará respaldo estándar (%s): %s",
+                                    type(fast_exc).__name__,
+                                    fast_exc,
+                                )
+
+                        if not sent_fast:
+                            if is_doc:
+                                await send_client.send_document(
+                                    chat_id=dest_chat_id,
+                                    document=str(part_path),
+                                    caption=cap_to_send,
+                                    thumb=str(thumb_path) if thumb_path and thumb_path.is_file() else None,
+                                    progress=_tg_prog,
+                                    **extra_kw,
+                                )
+                            else:
+                                await send_client.send_video(
+                                    chat_id=dest_chat_id,
+                                    video=str(part_path),
+                                    caption=cap_to_send,
+                                    duration=max(0, int(duration_sec)),
+                                    width=max(0, int(width)),
+                                    height=max(0, int(height)),
+                                    thumb=str(thumb_path) if thumb_path and thumb_path.is_file() else None,
+                                    supports_streaming=True,
+                                    progress=_tg_prog,
+                                    **extra_kw,
+                                )
                         break
                     except FloodWait as fw:
                         await asyncio.sleep(min(float(getattr(fw, "value", 5) or 5) + 1.0, 40.0))
@@ -916,7 +992,7 @@ class QueueManager:
                                 wait_sec,
                                 dl_exc,
                             )
-                            _clear_job_dir_partials(job_dir)
+                            _clear_job_dir_partials(job_dir, keep_resumable=True)
                             job.stage = f"Reintentando descarga ({err_cat})"
                             if not await _wait_cancelable(job.cancel_event, wait_sec):
                                 raise JobCancelledError("Descarga cancelada durante espera de reintento.")

@@ -41,7 +41,14 @@ except ImportError:
     def is_animeyt_url(url: str) -> bool:  # type: ignore
         return False
 from core.database import Database, make_canonical_item_key
+from core.error_classify import HostLinkError
 from core.ffmpeg_engine import CompressionOptions
+from core.host_extractors import (
+    HostFolder,
+    HostFolderItem,
+    expand_host_folder,
+    identify_file_host,
+)
 from core.media_probe import format_mediainfo_report, probe_media
 from core.media_tools import generate_hd_frames, generate_screenshot_grid
 from core.queue_manager import ActionKind, CompressionJob, QueueManager
@@ -62,6 +69,7 @@ from core.ui_helpers import (
     build_animeyt_search_keyboard,
     build_compucali_search_keyboard,
     build_compress_options_keyboard,
+    build_host_folder_keyboard,
     build_ls_keyboard,
     build_main_menu_keyboard,
     build_series_episodes_keyboard,
@@ -101,6 +109,7 @@ def register_user_handlers(
 
     pending_compress: dict[str, dict[str, Any]] = {}
     pending_urls: dict[str, dict[str, Any]] = {}
+    pending_folders: dict[str, dict[str, Any]] = {}
     pending_series: dict[str, dict[str, Any]] = {}
     pending_searches: dict[str, dict[str, Any]] = {}
     awaiting_search_users: set[int] = set()
@@ -143,7 +152,13 @@ def register_user_handlers(
         is_owner = user.id == config.owner_id
         auto_on = bool(u_rec and u_rec.auto_mode)
         active_jobs, pending_jobs = queue_mgr.get_queue_snapshot()
-        out_cid, out_title = await db.get_output_channel(user.id)
+        default_cid = int(getattr(config, "default_output_channel_id", 0) or 0)
+        if hasattr(db, "get_effective_output_channel"):
+            out_cid, out_title = await db.get_effective_output_channel(
+                user.id, default_channel_id=default_cid
+            )
+        else:
+            out_cid, out_title = await db.get_output_channel(user.id)
         canal_lbl = safe_code(out_title or str(out_cid), 28) if out_cid else "Este chat"
 
         if is_owner:
@@ -330,7 +345,13 @@ def register_user_handlers(
             if in_group:
                 arg = "aqui"
             else:
-                cid, ctitle = await db.get_output_channel(message.from_user.id)
+                default_cid = int(getattr(config, "default_output_channel_id", 0) or 0)
+                if hasattr(db, "get_effective_output_channel"):
+                    cid, ctitle = await db.get_effective_output_channel(
+                        message.from_user.id, default_channel_id=default_cid
+                    )
+                else:
+                    cid, ctitle = await db.get_output_channel(message.from_user.id)
                 if cid:
                     await safe_reply_text(
                         message,
@@ -588,8 +609,41 @@ def register_user_handlers(
             return
         url = parts[1].strip()
         opts = await _load_user_opts(message.from_user.id)
-        is_doc_url = is_non_video_file("", url)
-        url_fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]).strip() if is_doc_url else ""
+        host = identify_file_host(url)
+        if host in {"mega", "gofile"}:
+            try:
+                folder = await expand_host_folder(url, config.bin_dir)
+            except HostLinkError as exc:
+                await safe_reply_text(message, f"⚠️ {safe_code(exc, 240)}")
+                return
+            except Exception:
+                folder = None
+            if folder and len(folder.items) > 1:
+                wait_fld = await message.reply_text("📂 **Carpeta detectada; cargando selección...**")
+                await _present_host_folder(
+                    wait_fld,
+                    message.from_user.id,
+                    _user_label(message),
+                    message.chat.id,
+                    opts,
+                    url,
+                    folder,
+                )
+                return
+            if folder and len(folder.items) == 1:
+                only = folder.items[0]
+                url = only.url
+                url_fname = only.name
+                is_doc_url = is_non_video_file(only.name, only.url)
+                preserve = True
+            else:
+                is_doc_url = is_non_video_file("", url)
+                url_fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]).strip() if is_doc_url else ""
+                preserve = False
+        else:
+            is_doc_url = is_non_video_file("", url)
+            url_fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]).strip() if is_doc_url else ""
+            preserve = False
         if is_doc_url:
             opts.send_as_document = True
         job_id = secrets.token_hex(4)
@@ -601,6 +655,7 @@ def register_user_handlers(
             chat_id=message.chat.id,
             status_message=status_msg,
             filename=url_fname or "descarga_leech.mp4",
+            preserve_filename=preserve,
             options=opts,
             source_url=url,
             action_kind="leech",
@@ -905,6 +960,183 @@ def register_user_handlers(
             disable_web_page_preview=True,
         )
 
+    def _folder_has_videos(folder: HostFolder) -> bool:
+        return any(not is_non_video_file(it.name, it.url) for it in folder.items)
+
+    def _folder_payload(f_job_id: str, ctx: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+        folder: HostFolder = ctx["folder"]
+        page = int(ctx.get("page") or 0)
+        selected: set[int] = ctx.setdefault("selected", set())
+        selected = {i for i in selected if 0 <= i < len(folder.items)}
+        ctx["selected"] = selected
+        has_videos = bool(ctx.get("has_videos"))
+        cur_action = "compress" if (has_videos and ctx.get("action_kind") == "compress") else "leech"
+        defer_upload = bool(ctx.get("defer_upload"))
+        split_mb = int(getattr(ctx["options"], "split_parts_mb", 0) or 0)
+        host_lbl = folder.host.upper()
+        sel_bytes = sum(folder.items[i].size for i in selected)
+        sel_line = (
+            f"├ **Elegidos:** `{len(selected)}` (`{human_size(sel_bytes)}`)\n"
+            if selected
+            else ""
+        )
+        skip_line = (
+            f"├ **Omitidos/Anidados:** `{folder.skipped}`\n"
+            if folder.skipped > 0
+            else ""
+        )
+        mode_lbl = "Comprimir videos (otros en Leech)" if cur_action == "compress" else "Leech directo"
+        batch_lbl = "Esperar lote → En orden" if defer_upload else "Subir cada archivo al instante"
+        parts_line = (
+            f"├ **Partes al vuelo:** `{format_parts_mode_label(split_mb)}`\n"
+            if (has_videos and cur_action == "compress")
+            else ""
+        )
+        txt = (
+            f"📂 **Carpeta {host_lbl} Detectada**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Carpeta:** `{safe_code(folder.title, 48, fallback='Carpeta')}`\n"
+            f"├ **Archivos:** `{len(folder.items)}` · **Total:** `{human_size(folder.total_size)}`\n"
+            f"{skip_line}"
+            f"{sel_line}"
+            f"├ **Modo:** `{mode_lbl}`\n"
+            f"{parts_line}"
+            f"├ **Entrega:** `{batch_lbl}`\n"
+            f"└ **Marca archivos específicos o encola todos:**"
+        )
+        kb = build_host_folder_keyboard(
+            f_job_id,
+            folder,
+            page=page,
+            selected_indices=selected,
+            action_kind=cur_action,
+            split_parts_mb=split_mb,
+            defer_upload=defer_upload,
+            has_videos=has_videos,
+        )
+        return txt, kb
+
+    async def _present_host_folder(
+        wait_msg: Message,
+        user_id: int,
+        user_label: str,
+        chat_id: int,
+        opts: CompressionOptions,
+        source_url: str,
+        folder: HostFolder,
+    ) -> None:
+        if len(pending_folders) > 80:
+            for old_k in list(pending_folders.keys())[:20]:
+                pending_folders.pop(old_k, None)
+        f_job_id = secrets.token_hex(4)
+        pending_folders[f_job_id] = {
+            "user_id": user_id,
+            "user_label": user_label,
+            "chat_id": chat_id,
+            "url": source_url,
+            "folder": folder,
+            "options": opts,
+            "page": 0,
+            "selected": set(),
+            "action_kind": "leech",
+            "defer_upload": False,
+            "has_videos": _folder_has_videos(folder),
+        }
+        txt, kb = _folder_payload(f_job_id, pending_folders[f_job_id])
+        await safe_edit_text(
+            wait_msg,
+            txt,
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+
+    async def _enqueue_folder_items(
+        summary_msg: Message,
+        ctx: dict[str, Any],
+        items: list[HostFolderItem],
+    ) -> list[int]:
+        folder: HostFolder = ctx["folder"]
+        has_videos = bool(ctx.get("has_videos"))
+        want_compress = has_videos and ctx.get("action_kind") == "compress"
+        defer_upload = bool(ctx.get("defer_upload")) and len(items) > 1
+        base_opts: CompressionOptions = ctx["options"]
+
+        batch_id = f"b_{secrets.token_hex(4)}" if defer_upload else ""
+        if batch_id:
+            queue_mgr.register_batch(
+                batch_id,
+                user_id=ctx["user_id"],
+                chat_id=ctx["chat_id"],
+                title=folder.title or folder.host.upper(),
+                total_count=len(items),
+                summary_message=summary_msg,
+            )
+
+        positions: list[int] = []
+        for idx, item in enumerate(items):
+            sub_id = secrets.token_hex(4)
+            is_doc = is_non_video_file(item.name, item.url)
+            item_action: ActionKind = "compress" if (want_compress and not is_doc) else "leech"
+            item_opts = CompressionOptions.from_saved_dict(
+                base_opts.to_dict(),
+                watermark_text=base_opts.watermark_text,
+                watermark_pos=base_opts.watermark_pos,
+                send_as_document=True if is_doc else base_opts.send_as_document,
+            )
+            clean_name = "".join(
+                c if c.isalnum() or c in " -_.()[]" else "_" for c in (item.name or f"archivo_{idx + 1}")
+            ).strip(" .") or f"archivo_{idx + 1}"
+            pos = await queue_mgr.enqueue(
+                CompressionJob(
+                    job_id=sub_id,
+                    user_id=ctx["user_id"],
+                    user_label=ctx["user_label"],
+                    chat_id=ctx["chat_id"],
+                    status_message=None,
+                    filename=clean_name[:120],
+                    preserve_filename=True,
+                    options=item_opts,
+                    source_url=item.url,
+                    expected_size=max(0, int(item.size or 0)),
+                    action_kind=item_action,
+                    expect_video=not is_doc,
+                    dedup_key=make_canonical_item_key(item.url),
+                    batch_id=batch_id,
+                    batch_index=idx,
+                )
+            )
+            positions.append(pos)
+
+        total_sz = sum(max(0, int(i.size or 0)) for i in items)
+        mode_lbl = "Comprimir + Leech" if want_compress else "Leech"
+        first_nm = items[0].name if items else "archivo"
+        last_nm = items[-1].name if items else "archivo"
+        if batch_id:
+            await safe_edit_text(
+                summary_msg,
+                f"📦 **Carpeta {folder.host.upper()} en Lote Ordenado ({mode_lbl})**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Carpeta:** `{safe_code(folder.title, 48, fallback='Carpeta')}`\n"
+                f"├ **Archivos en lote:** `{len(positions)}` (`{human_size(total_sz)}`)\n"
+                f"├ **Primero:** `{safe_code(first_nm, 52)}`\n"
+                f"└ **Último:** `{safe_code(last_nm, 52)}`\n\n"
+                "⏳ Descargando todos los archivos primero; al terminar se entregarán en orden.",
+                disable_web_page_preview=True,
+            )
+        else:
+            await safe_edit_text(
+                summary_msg,
+                f"📥 **Carpeta {folder.host.upper()} Encolada ({mode_lbl})**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Carpeta:** `{safe_code(folder.title, 48, fallback='Carpeta')}`\n"
+                f"├ **Archivos en cola:** `{len(positions)}` (`{human_size(total_sz)}`)\n"
+                f"├ **Primero:** `{safe_code(first_nm, 52)}`\n"
+                f"└ **Último:** `{safe_code(last_nm, 52)}`\n\n"
+                "⏳ Iré publicando el progreso conforme inicie cada archivo.",
+                disable_web_page_preview=True,
+            )
+        return positions
+
     async def _analyze_and_present_url(
         anchor_msg: Message,
         url: str,
@@ -945,7 +1177,27 @@ def register_user_handlers(
                     )
                     return
 
-        probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
+        try:
+            probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
+        except HostLinkError as exc:
+            await safe_edit_text(wait, f"⚠️ {safe_code(exc, 240)}")
+            return
+        except ValueError as exc:
+            await safe_edit_text(wait, f"⚠️ Enlace inválido: `{safe_code(exc, 200)}`")
+            return
+
+        if getattr(probe, "folder", None) is not None and probe.folder.items:
+            await _present_host_folder(
+                wait,
+                user_id,
+                user_label,
+                chat_id,
+                opts,
+                url,
+                probe.folder,
+            )
+            return
+
         chapters: list[DetectedChapter] = []
         headers: dict[str, str] = dict(probe.headers)
         cookies: list[dict[str, Any]] = list(probe.cookies)
@@ -1003,6 +1255,7 @@ def register_user_handlers(
             "title": probe.title or resolved_fname,
             "filename": resolved_fname,
             "is_non_video": is_non_video,
+            "is_direct_file": bool(probe.is_direct_file),
             "duration": probe.duration,
             "is_live": probe.is_live,
             "headers": headers,
@@ -1727,11 +1980,18 @@ def register_user_handlers(
         selected_alang = "" if is_non_video else str(ctx.get("audio_lang") or "")
         if selected_alang:
             job_opts.preferred_audio_lang = selected_alang
+        direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
+        safe_ext = Path(safe_title).suffix.lower()
+        preserve_name = is_non_video
         if is_non_video:
             max_h = None
             job_filename = safe_title[:120]
+        elif action == "raw" and ctx.get("is_direct_file") and safe_ext in direct_vid_exts:
+            job_filename = safe_title[:120]
+            preserve_name = True
         else:
-            job_filename = f"{safe_title[:64]}.mp4"
+            base_stem = Path(safe_title).stem if safe_ext in direct_vid_exts else safe_title
+            job_filename = f"{(base_stem or safe_title)[:64]}.mp4"
         job = CompressionJob(
             job_id=job_id,
             user_id=ctx["user_id"],
@@ -1739,7 +1999,7 @@ def register_user_handlers(
             chat_id=ctx["chat_id"],
             status_message=query.message,
             filename=job_filename,
-            preserve_filename=is_non_video,
+            preserve_filename=preserve_name,
             options=job_opts,
             source_url=ctx["url"],
             download_max_height=max_h,
@@ -2266,6 +2526,129 @@ def register_user_handlers(
                 )
             )
             await query.answer("Añadido a la cola.")
+
+    @app.on_callback_query(filters.regex(r"^fld:"))
+    async def cb_host_folder(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            return
+        action, job_id = parts[1], parts[2]
+        ctx = pending_folders.get(job_id)
+        if not ctx:
+            await query.answer("Carpeta expirada. Envía el enlace nuevamente.", show_alert=True)
+            return
+
+        folder: HostFolder = ctx["folder"]
+
+        async def _render_folder() -> None:
+            txt, kb = _folder_payload(job_id, ctx)
+            await safe_edit_text(
+                query.message,
+                txt,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+
+        if action == "noop":
+            await query.answer()
+            return
+
+        if action == "cancel":
+            pending_folders.pop(job_id, None)
+            await safe_edit_text(query.message, "❌ Selección de carpeta cancelada.")
+            await query.answer()
+            return
+
+        if action == "pg" and len(parts) > 3 and parts[3].isdigit():
+            ctx["page"] = int(parts[3])
+            await _render_folder()
+            await query.answer()
+            return
+
+        if action == "tog" and len(parts) > 3 and parts[3].isdigit():
+            idx = int(parts[3])
+            if 0 <= idx < len(folder.items):
+                sel: set[int] = ctx.setdefault("selected", set())
+                if idx in sel:
+                    sel.remove(idx)
+                    ans = f"⬜ Desmarcado {folder.items[idx].name[:26]}"
+                else:
+                    sel.add(idx)
+                    ans = f"✅ Marcado ({len(sel)} elegidos)"
+                if len(parts) > 4 and parts[4].isdigit():
+                    ctx["page"] = int(parts[4])
+                await _render_folder()
+                await query.answer(ans)
+            else:
+                await query.answer("Archivo no encontrado.", show_alert=True)
+            return
+
+        if action == "selall":
+            ctx["selected"] = set(range(len(folder.items)))
+            if len(parts) > 3 and parts[3].isdigit():
+                ctx["page"] = int(parts[3])
+            await _render_folder()
+            await query.answer(f"Marcados {len(folder.items)} archivos.")
+            return
+
+        if action == "clear":
+            ctx["selected"] = set()
+            if len(parts) > 3 and parts[3].isdigit():
+                ctx["page"] = int(parts[3])
+            await _render_folder()
+            await query.answer("Selección limpiada.")
+            return
+
+        if action == "act":
+            if ctx.get("has_videos"):
+                ctx["action_kind"] = "compress" if ctx.get("action_kind") != "compress" else "leech"
+                await _render_folder()
+                await query.answer(f"Modo: {'Comprimir' if ctx['action_kind'] == 'compress' else 'Leech'}")
+            else:
+                await query.answer("Esta carpeta solo contiene documentos (Leech).", show_alert=True)
+            return
+
+        if action == "batch":
+            ctx["defer_upload"] = not bool(ctx.get("defer_upload"))
+            await _render_folder()
+            await query.answer(
+                "Entrega: Esperar lote y subir en orden"
+                if ctx["defer_upload"]
+                else "Entrega: Subir al instante"
+            )
+            return
+
+        if action == "parts":
+            f_opts: CompressionOptions = ctx["options"]
+            cur_p = int(getattr(f_opts, "split_parts_mb", 0) or 0)
+            f_opts.split_parts_mb = (
+                PART_SIZE_CYCLE[(PART_SIZE_CYCLE.index(cur_p) + 1) % len(PART_SIZE_CYCLE)]
+                if cur_p in PART_SIZE_CYCLE
+                else -1
+            )
+            await _render_folder()
+            await query.answer(f"Partes al vuelo: {format_parts_mode_label(f_opts.split_parts_mb)}")
+            return
+
+        if action == "selgo":
+            sel_indices = sorted(i for i in ctx.get("selected", set()) if 0 <= i < len(folder.items))
+            if not sel_indices:
+                await query.answer("Marca al menos un archivo primero.", show_alert=True)
+                return
+            pending_folders.pop(job_id, None)
+            chosen = [folder.items[i] for i in sel_indices]
+            positions = await _enqueue_folder_items(query.message, ctx, chosen)
+            await query.answer(f"Encolados {len(positions)} archivo(s).")
+            return
+
+        if action == "all":
+            pending_folders.pop(job_id, None)
+            positions = await _enqueue_folder_items(query.message, ctx, list(folder.items))
+            await query.answer(f"Encolados {len(positions)} archivo(s).")
+            return
 
     @app.on_callback_query(filters.regex(r"^job:"))
     async def cb_job(_client: Client, query: CallbackQuery) -> None:

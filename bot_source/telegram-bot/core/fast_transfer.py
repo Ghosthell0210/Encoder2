@@ -3,20 +3,41 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
+import mimetypes
 import os
 import secrets
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from hydrogram import Client
-from hydrogram.errors import FloodWait
+from hydrogram.enums import ParseMode
+from hydrogram.errors import BadRequest, FloodWait
 from hydrogram.file_id import FileId, FileType
 from hydrogram.raw.functions.upload import GetFile, SaveBigFilePart, SaveFilePart
-from hydrogram.raw.types import InputDocumentFileLocation, InputFileBig, InputFile
+from hydrogram.raw.types import InputDocumentFileLocation, InputFile, InputFileBig
 from hydrogram.session import Session
+
+try:
+    from hydrogram.raw.functions.messages import SendMedia
+    from hydrogram.raw.types import (
+        DocumentAttributeFilename,
+        DocumentAttributeVideo,
+        InputMediaUploadedDocument,
+    )
+
+    _HAS_RAW_SEND_MEDIA = True
+except Exception:
+    SendMedia = None  # type: ignore[assignment]
+    DocumentAttributeFilename = None  # type: ignore[assignment]
+    DocumentAttributeVideo = None  # type: ignore[assignment]
+    InputMediaUploadedDocument = None  # type: ignore[assignment]
+    _HAS_RAW_SEND_MEDIA = False
 
 logger = logging.getLogger("hydrocompress.fast_transfer")
 
@@ -24,32 +45,39 @@ TransferProgressCb = Callable[[int, int], Awaitable[None]]
 
 DOWNLOAD_PART_SIZE = 1024 * 1024        # 1 MiB por bloque GetFile
 UPLOAD_PART_SIZE = 512 * 1024           # 512 KiB por bloque SaveBigFilePart
+_BIG_FILE_THRESHOLD = 50 * 1024 * 1024  # Umbral SaveFilePart vs SaveBigFilePart (50 MiB)
+_PROGRESS_MIN_INTERVAL_SEC = 0.45
 
 
 class FastTransferPool:
     """Gestiona sesiones auxiliares en el DC de medios para transferencias paralelas."""
 
-    def __init__(self, client: Client, workers: int = 6) -> None:
+    def __init__(self, client: Client, workers: int = 10) -> None:
         self.client = client
-        self.workers = max(2, min(10, int(workers)))
-        self._media_sessions: dict[int, list[Session]] = {}
+        self.workers = max(2, min(16, int(workers)))
+        self._media_sessions: dict[tuple[int, int], list[Session]] = {}
         self._lock = asyncio.Lock()
 
-    async def _acquire_sessions(self, dc_id: int) -> list[Session]:
+    async def _acquire_sessions(self, dc_id: int, client: Client | None = None) -> list[Session]:
+        target_client = client or self.client
+        key = (id(target_client), int(dc_id))
         async with self._lock:
-            existing = self._media_sessions.get(dc_id)
+            existing = self._media_sessions.get(key)
             if existing:
                 return existing
 
             sessions: list[Session] = []
             try:
-                base_session = await self.client.get_media_session(dc_id) if hasattr(self.client, "get_media_session") else None
+                if hasattr(target_client, "get_media_session"):
+                    base_session = await target_client.get_media_session(dc_id)
+                else:
+                    base_session = None
             except Exception:
                 base_session = None
 
             if base_session is not None:
                 sessions.append(base_session)
-            self._media_sessions[dc_id] = sessions
+            self._media_sessions[key] = sessions
             return sessions
 
     async def download_media_fast(
@@ -91,7 +119,7 @@ class FastTransferPool:
 
         dc_id = int(file_id_obj.dc_id)
         try:
-            sessions = await self._acquire_sessions(dc_id)
+            sessions = await self._acquire_sessions(dc_id, self.client)
             session = sessions[0] if sessions else self.client.session
             if session is None:
                 raise RuntimeError("Sesión MTProto no disponible.")
@@ -99,13 +127,14 @@ class FastTransferPool:
             part_count = math.ceil(total_size / DOWNLOAD_PART_SIZE)
             sem = asyncio.Semaphore(self.workers)
             downloaded = 0
+            last_prog_ts = 0.0
             prog_lock = asyncio.Lock()
 
             with dest_path.open("wb") as fp:
                 fp.truncate(total_size)
 
             async def _fetch_part(idx: int) -> None:
-                nonlocal downloaded
+                nonlocal downloaded, last_prog_ts
                 offset = idx * DOWNLOAD_PART_SIZE
                 limit = min(DOWNLOAD_PART_SIZE, total_size - offset)
                 if limit <= 0:
@@ -125,11 +154,16 @@ class FastTransferPool:
                                 fp.write(data)
                             async with prog_lock:
                                 downloaded += len(data)
-                                if on_progress:
+                                now = time.monotonic()
+                                if on_progress and (
+                                    (now - last_prog_ts) >= _PROGRESS_MIN_INTERVAL_SEC
+                                    or downloaded >= total_size
+                                ):
+                                    last_prog_ts = now
                                     await on_progress(downloaded, total_size)
                             return
                         except FloodWait as fw:
-                            await asyncio.sleep(min(float(fw.value) + 1.0, 35.0))
+                            await asyncio.sleep(min(float(getattr(fw, "value", 5) or 5) + 1.0, 35.0))
                         except Exception:
                             if attempt == 3:
                                 raise
@@ -154,65 +188,99 @@ class FastTransferPool:
         file_path: Path,
         cancel_event: asyncio.Event | None = None,
         on_progress: TransferProgressCb | None = None,
+        client: Client | None = None,
     ) -> InputFileBig | InputFile:
-        """Sube un archivo al servidor MTProto en partes paralelas de 512 KiB."""
+        """Sube un archivo al servidor MTProto en partes paralelas de 512 KiB (Bot o Premium)."""
+        active_client = client or self.client
         total_size = file_path.stat().st_size
-        is_big = total_size > 50 * 1024 * 1024
+        is_big = total_size > _BIG_FILE_THRESHOLD
         part_size = UPLOAD_PART_SIZE
         part_count = max(1, math.ceil(total_size / part_size))
         file_id = int.from_bytes(secrets.token_bytes(8), "big", signed=True)
 
-        self.workers = max(2, int(self.workers))
-        sem = asyncio.Semaphore(self.workers)
+        worker_count = 1 if part_count == 1 else max(2, min(16, int(self.workers), part_count))
+        sem = asyncio.Semaphore(worker_count)
         uploaded = 0
+        last_prog_ts = 0.0
         prog_lock = asyncio.Lock()
+        io_lock = threading.Lock()
+        has_pread = hasattr(os, "pread")
+
+        # Intentar usar sesión de medios del DC actual si está disponible, con fallback a active_client
+        media_sessions: list[Any] = []
+        sess_dc = getattr(getattr(active_client, "session", None), "dc_id", None)
+        if isinstance(sess_dc, int) and sess_dc > 0:
+            media_sessions = await self._acquire_sessions(sess_dc, active_client)
+        invokers: list[Any] = [*media_sessions, active_client]
+
+        fp = file_path.open("rb")
+        fd = fp.fileno()
+
+        def _read_chunk(offset: int) -> bytes:
+            if has_pread:
+                return os.pread(fd, part_size, offset)
+            with io_lock:
+                fp.seek(offset)
+                return fp.read(part_size)
 
         async def _send_part(part_idx: int) -> None:
-            nonlocal uploaded
+            nonlocal uploaded, last_prog_ts
             offset = part_idx * part_size
             async with sem:
                 if cancel_event and cancel_event.is_set():
                     raise asyncio.CancelledError()
-                with file_path.open("rb") as fp:
-                    fp.seek(offset)
-                    chunk = fp.read(part_size)
+                chunk = await asyncio.to_thread(_read_chunk, offset)
                 if not chunk:
                     return
+                if is_big:
+                    req: Any = SaveBigFilePart(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        file_total_parts=part_count,
+                        bytes=chunk,
+                    )
+                else:
+                    req = SaveFilePart(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        bytes=chunk,
+                    )
                 for attempt in range(4):
+                    invoker = invokers[(part_idx + attempt) % len(invokers)]
                     try:
-                        if is_big:
-                            req = SaveBigFilePart(
-                                file_id=file_id,
-                                file_part=part_idx,
-                                file_total_parts=part_count,
-                                bytes=chunk,
-                            )
-                        else:
-                            req = SaveFilePart(
-                                file_id=file_id,
-                                file_part=part_idx,
-                                bytes=chunk,
-                            )
-                        await asyncio.wait_for(self.client.invoke(req, sleep_threshold=30), timeout=60)
+                        await asyncio.wait_for(invoker.invoke(req, sleep_threshold=30), timeout=60)
                         async with prog_lock:
                             uploaded += len(chunk)
-                            if on_progress:
+                            now = time.monotonic()
+                            if on_progress and (
+                                (now - last_prog_ts) >= _PROGRESS_MIN_INTERVAL_SEC
+                                or uploaded >= total_size
+                            ):
+                                last_prog_ts = now
                                 await on_progress(uploaded, total_size)
                         return
                     except FloodWait as fw:
                         logger.warning(
                             "FloodWait subiendo parte %d (intento %d/4) [%s]: %s",
-                            part_idx, attempt + 1, type(fw).__name__, fw,
+                            part_idx,
+                            attempt + 1,
+                            type(fw).__name__,
+                            fw,
                         )
-                        await asyncio.sleep(min(float(fw.value) + 1.0, 35.0))
+                        await asyncio.sleep(min(float(getattr(fw, "value", 5) or 5) + 1.0, 35.0))
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as exc:
                         logger.warning(
                             "Error subiendo parte %d (intento %d/4) [%s]: %s",
-                            part_idx, attempt + 1, type(exc).__name__, exc,
+                            part_idx,
+                            attempt + 1,
+                            type(exc).__name__,
+                            exc,
                         )
                         if attempt == 3:
                             raise
-                        await asyncio.sleep(0.8 * (attempt + 1))
+                        await asyncio.sleep(0.6 * (attempt + 1))
 
         try:
             await asyncio.gather(*(_send_part(i) for i in range(part_count)))
@@ -224,16 +292,112 @@ class FastTransferPool:
         except Exception as exc:
             logger.warning(
                 "Pool paralelo falló [%s]: %s; usando subida estándar.",
-                type(exc).__name__, exc,
+                type(exc).__name__,
+                exc,
                 exc_info=True,
             )
-            self.workers = max(2, int(self.workers))
-            if hasattr(self.client, "save_file"):
-                return await self.client.save_file(
+            if hasattr(active_client, "save_file"):
+                return await active_client.save_file(
                     str(file_path),
                     progress=_wrap_hydro_cb(on_progress, cancel_event),
                 )
             raise
+        finally:
+            with contextlib.suppress(OSError):
+                fp.close()
+
+    async def send_media_fast(
+        self,
+        *,
+        send_client: Client,
+        chat_id: int,
+        file_path: Path,
+        caption: str = "",
+        parse_mode: Any = None,
+        as_document: bool = False,
+        duration_sec: int = 0,
+        width: int = 0,
+        height: int = 0,
+        thumb_path: Path | None = None,
+        cancel_event: asyncio.Event | None = None,
+        on_progress: TransferProgressCb | None = None,
+    ) -> Any:
+        """Sube archivo + miniatura en paralelo y los entrega mediante messages.SendMedia."""
+        if (
+            not _HAS_RAW_SEND_MEDIA
+            or SendMedia is None
+            or InputMediaUploadedDocument is None
+            or DocumentAttributeFilename is None
+            or DocumentAttributeVideo is None
+            or not hasattr(send_client, "resolve_peer")
+            or not hasattr(send_client, "invoke")
+        ):
+            raise NotImplementedError("El cliente actual no expone SendMedia MTProto completo.")
+
+        try:
+            peer = await send_client.resolve_peer(chat_id)
+        except (KeyError, ValueError, BadRequest):
+            if hasattr(send_client, "get_chat"):
+                await send_client.get_chat(chat_id)
+                peer = await send_client.resolve_peer(chat_id)
+            else:
+                raise
+
+        uploaded_file = await self.upload_file_fast(
+            file_path,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            client=send_client,
+        )
+        uploaded_thumb = None
+        if thumb_path is not None and thumb_path.is_file():
+            with contextlib.suppress(Exception):
+                uploaded_thumb = await self.upload_file_fast(
+                    thumb_path,
+                    cancel_event=cancel_event,
+                    client=send_client,
+                )
+
+        msg_text = caption or ""
+        entities: list[Any] = []
+        if msg_text and parse_mode != ParseMode.DISABLED and hasattr(send_client, "parser"):
+            parsed = await send_client.parser.parse(msg_text, parse_mode)
+            msg_text = str(parsed.get("message") or msg_text)
+            entities = list(parsed.get("entities") or [])
+
+        attributes: list[Any] = [DocumentAttributeFilename(file_name=file_path.name)]
+        if not as_document:
+            attributes.append(
+                DocumentAttributeVideo(
+                    duration=max(0, int(duration_sec)),
+                    w=max(0, int(width)),
+                    h=max(0, int(height)),
+                    supports_streaming=True,
+                )
+            )
+
+        guessed_mime, _ = mimetypes.guess_type(file_path.name)
+        mime_type = guessed_mime or ("application/octet-stream" if as_document else "video/mp4")
+
+        media_kw: dict[str, Any] = {
+            "file": uploaded_file,
+            "mime_type": mime_type,
+            "attributes": attributes,
+        }
+        if uploaded_thumb is not None:
+            media_kw["thumb"] = uploaded_thumb
+        media = InputMediaUploadedDocument(**media_kw)
+
+        return await send_client.invoke(
+            SendMedia(
+                peer=peer,
+                media=media,
+                message=msg_text,
+                entities=entities,
+                random_id=secrets.randbits(63),
+            ),
+            sleep_threshold=30,
+        )
 
 
 def _wrap_hydro_cb(
