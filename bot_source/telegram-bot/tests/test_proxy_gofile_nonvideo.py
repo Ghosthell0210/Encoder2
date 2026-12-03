@@ -371,6 +371,93 @@ class TestProxyGofileAndNonVideo(unittest.TestCase):
         self.assertEqual(callbacks, ["urlq:raw:job1:0", "urlq:cancel:job1"])
         self.assertFalse(any(":comp:" in cb for cb in callbacks))
 
+    def test_gofile_html_recovery_refreshes_session_and_falls_back_to_browser(self) -> None:
+        page_url = "https://gofile.io/d/folder123"
+        cdn_old = "https://store1.gofile.io/download/web/old-uuid/demo.mp4"
+        cdn_new = "https://store2.gofile.io/download/web/new-uuid/demo.mp4"
+
+        res_old = host_extractors.ExtractedHostLink(
+            host="gofile",
+            direct_url=cdn_old,
+            filename="demo.mp4",
+            headers={"Cookie": "accountToken=stale_tok", "Referer": "https://gofile.io/"},
+            size_bytes=12,
+        )
+        res_new = host_extractors.ExtractedHostLink(
+            host="gofile",
+            direct_url=cdn_new,
+            filename="demo.mp4",
+            headers={"Cookie": "accountToken=fresh_tok", "Referer": "https://gofile.io/"},
+            size_bytes=12,
+        )
+
+        # Caso 1: primer intento CDN devuelve HTML, se invalida caché, re-resuelve y el segundo intento funciona
+        stream_calls: list[tuple[str, str]] = []
+
+        async def _fake_stream(u: str, out_p: Path, hdrs: dict, *_a, **_kw):
+            stream_calls.append((u, hdrs.get("Cookie", "")))
+            if u == cdn_old:
+                raise uploader.HtmlInsteadOfFileError(uploader._html_error_message(u))
+            out_p.write_bytes(b"MP4REALBYTES")
+            return out_p
+
+        with (
+            mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(uploader, "resolve_host_link", side_effect=[res_old, res_new]) as res_mock,
+            mock.patch.object(uploader, "_head_direct_url", return_value=(True, 12, "demo.mp4")),
+            mock.patch.object(uploader, "_stream_direct_http_or_curl", side_effect=_fake_stream),
+            mock.patch.object(uploader, "invalidate_gofile_cache") as inv_mock,
+            tempfile.TemporaryDirectory() as td,
+        ):
+            out_path = asyncio.run(
+                uploader.download_from_url(page_url, Path(td), Path(td), asyncio.Event())
+            )
+            self.assertEqual(out_path.read_bytes(), b"MP4REALBYTES")
+            self.assertEqual(res_mock.call_count, 2)
+            inv_mock.assert_called_once_with(page_url)
+            self.assertEqual(
+                stream_calls,
+                [(cdn_old, "accountToken=stale_tok"), (cdn_new, "accountToken=fresh_tok")],
+            )
+
+        # Caso 2: si ambos intentos CDN devuelven HTML, rescata mediante Chromium (download_gofile_via_browser)
+        from core import gofile_browser
+
+        async def _always_html(*_a, **_kw):
+            raise uploader.HtmlInsteadOfFileError(uploader._html_error_message(cdn_old))
+
+        async def _fake_browser_dl(u: str, out_p: Path, **_kw):
+            self.assertEqual(u, page_url)
+            out_p.write_bytes(b"BROWSER_OK")
+            return out_p
+
+        with (
+            mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(uploader, "resolve_host_link", side_effect=[res_old, res_new]),
+            mock.patch.object(uploader, "_head_direct_url", return_value=(False, 0, "")),
+            mock.patch.object(uploader, "_stream_direct_http_or_curl", side_effect=_always_html),
+            mock.patch.object(gofile_browser, "download_gofile_via_browser", side_effect=_fake_browser_dl),
+            tempfile.TemporaryDirectory() as td,
+        ):
+            out_path = asyncio.run(
+                uploader.download_from_url(page_url, Path(td), Path(td), asyncio.Event())
+            )
+            self.assertEqual(out_path.read_bytes(), b"BROWSER_OK")
+
+    def test_probe_gofile_error_propagates_instead_of_faking_direct_file(self) -> None:
+        with (
+            mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+            mock.patch.object(uploader, "_probe_host_folder", return_value=None),
+            mock.patch.object(
+                uploader,
+                "resolve_host_link",
+                side_effect=host_extractors.GofileError("El enlace de GoFile no existe o fue eliminado."),
+            ),
+            tempfile.TemporaryDirectory() as td,
+            self.assertRaises(host_extractors.GofileError),
+        ):
+            asyncio.run(uploader.probe_url_info("https://gofile.io/d/notfound1", Path(td)))
+
 
 if __name__ == "__main__":
     unittest.main()

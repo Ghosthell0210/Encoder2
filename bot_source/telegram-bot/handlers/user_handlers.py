@@ -1256,6 +1256,7 @@ def register_user_handlers(
             "filename": resolved_fname,
             "is_non_video": is_non_video,
             "is_direct_file": bool(probe.is_direct_file),
+            "extractor_key": probe.extractor_key,
             "duration": probe.duration,
             "is_live": probe.is_live,
             "headers": headers,
@@ -1992,6 +1993,9 @@ def register_user_handlers(
         else:
             base_stem = Path(safe_title).stem if safe_ext in direct_vid_exts else safe_title
             job_filename = f"{(base_stem or safe_title)[:64]}.mp4"
+        job_source_url = ctx["url"]
+        if ctx.get("extractor_key") == "gofile" and "/d/" in str(ctx.get("page_url") or "").lower():
+            job_source_url = str(ctx["page_url"])
         job = CompressionJob(
             job_id=job_id,
             user_id=ctx["user_id"],
@@ -2001,7 +2005,7 @@ def register_user_handlers(
             filename=job_filename,
             preserve_filename=preserve_name,
             options=job_opts,
-            source_url=ctx["url"],
+            source_url=job_source_url,
             download_max_height=max_h,
             download_headers=ctx.get("headers") or {},
             download_cookies=ctx.get("cookies") or [],

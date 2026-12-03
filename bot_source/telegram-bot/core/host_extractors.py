@@ -256,6 +256,20 @@ def reset_gofile_state() -> None:
     _gofile.reset()
 
 
+def invalidate_gofile_cache(url_or_id: str = "") -> None:
+    """Invalida sesión y listado cacheado de GoFile para forzar nueva autorización en /contents."""
+    target = (url_or_id or "").strip()
+    m = re.search(r"/d/([A-Za-z0-9_-]+)", target)
+    if m:
+        _gofile.listings.pop(m.group(1), None)
+    elif target and re.fullmatch(r"[A-Za-z0-9_-]+", target):
+        _gofile.listings.pop(target, None)
+    else:
+        _gofile.listings.clear()
+    _gofile.token = ""
+    _gofile.token_ts = 0.0
+
+
 def gofile_website_token(account_token: str, salt: str, now: float | None = None) -> str:
     """X-Website-Token = sha256(UA::idioma::accountToken::ventana_4h::sal)."""
     slot = int((time.time() if now is None else now) // 14400)
@@ -410,7 +424,9 @@ async def _gofile_list(content_id: str) -> tuple[str, list[ExtractedHostLink]]:
     """Lista todos los archivos (recursivo) de un contenido de GoFile con caché de corta duración."""
     cached = _gofile.listings.get(content_id)
     if cached and (time.time() - cached[0]) < _GOFILE_LISTING_TTL_SEC:
-        return cached[1], list(cached[2])
+        cached_items = list(cached[2])
+        if not _gofile.token or not cached_items or cached_items[0].headers.get("Cookie") == f"accountToken={_gofile.token}":
+            return cached[1], cached_items
 
     token = await _get_gofile_token()
     out: list[ExtractedHostLink] = []

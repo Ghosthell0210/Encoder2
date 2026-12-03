@@ -100,6 +100,7 @@ from handlers.admin_handlers import register_admin_handlers
 from handlers.user_handlers import register_user_handlers
 from sites.registry import register_site_handler
 from sites.seriesdonghua import SeriesDonghuaHandler
+from sites.xiansear import XiansearHandler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -369,6 +370,7 @@ async def main() -> None:
     )
     register_user_handlers(app, config, db, queue_mgr, user_session, live_monitor=live_monitor)
     register_site_handler(SeriesDonghuaHandler())
+    register_site_handler(XiansearHandler())
 
     await direct_store.start()
     await app.start()

@@ -50,7 +50,13 @@ from core import net_guard
 from core.error_classify import HostLinkError, classify_download_error
 from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_curl_cffi, ensure_ytdlp, has_curl_cffi
 from core.ffmpeg_engine import JobCancelledError
-from core.host_extractors import HostFolder, expand_host_folder, identify_file_host, resolve_host_link
+from core.host_extractors import (
+    HostFolder,
+    expand_host_folder,
+    identify_file_host,
+    invalidate_gofile_cache,
+    resolve_host_link,
+)
 from core.mega_dl import download_mega_url, is_mega_url
 from core.torrent_downloader import download_torrent_or_magnet
 from core.web_sniffer import (
@@ -974,7 +980,7 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     extractor_key=host,
                     headers=ext_res.headers,
                 )
-        except ValueError:
+        except (ValueError, HostLinkError):
             raise
         except Exception as exc:
             if host == "gofile":
@@ -1835,15 +1841,26 @@ async def download_from_url(
             tail_ayt = ayt_errs[-1] if ayt_errs else "sin fuentes disponibles"
             raise RuntimeError(f"No se pudo descargar '{ayt_post.title}' desde AnimeYT ({tail_ayt}).")
 
+    orig_url = url
     host = identify_file_host(url)
     host_expected_size = 0
+    caller_cookie = str((headers or {}).get("Cookie") or "")
     if host:
         ext_res = await resolve_host_link(url)
         if ext_res:
             url = _validate_external_url(ext_res.direct_url)
             filename_hint = ext_res.filename or filename_hint
             host_expected_size = int(ext_res.size_bytes or 0)
-            extra_headers.update(ext_res.headers)
+            if (
+                host == "gofile"
+                and url == orig_url
+                and "accounttoken=" in caller_cookie.lower()
+            ):
+                for hk, hv in ext_res.headers.items():
+                    if hk.lower() != "cookie":
+                        extra_headers[hk] = hv
+            else:
+                extra_headers.update(ext_res.headers)
 
     safe_name = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in (filename_hint or "download.mp4")).strip(" .") or "download.mp4"
     cookies_file = write_netscape_cookies(cookies or [], dest_dir / "cookies.txt") if cookies else None
@@ -1855,9 +1872,51 @@ async def download_from_url(
             c if c.isalnum() or c in " -_.()[]" else "_"
             for c in (filename_hint or head_name or fallback_url_name or "download.mp4")
         ).strip(" .") or "download.mp4"
-        return await _stream_direct_http_or_curl(
-            url, dest_dir / final_name, extra_headers, cancel_event, expected_size or host_expected_size, on_progress
-        )
+        out_file = dest_dir / final_name
+        try:
+            return await _stream_direct_http_or_curl(
+                url, out_file, extra_headers, cancel_event, expected_size or host_expected_size, on_progress
+            )
+        except (HtmlInsteadOfFileError, RuntimeError) as gf_exc:
+            low_err = str(gf_exc).lower()
+            is_gofile_html_or_auth = (
+                host == "gofile"
+                and (
+                    isinstance(gf_exc, HtmlInsteadOfFileError)
+                    or "error http 401" in low_err
+                    or "error http 403" in low_err
+                )
+            )
+            if not is_gofile_html_or_auth:
+                raise
+            logger.warning("GoFile devolvió HTML/auth en descarga directa; renovando sesión y reintentando (%s)...", orig_url[:80])
+            out_file.unlink(missing_ok=True)
+            invalidate_gofile_cache(orig_url)
+            try:
+                refreshed = await resolve_host_link(orig_url)
+                if refreshed:
+                    ref_url = _validate_external_url(refreshed.direct_url)
+                    ref_headers = {**extra_headers, **refreshed.headers}
+                    ref_size = int(refreshed.size_bytes or expected_size or host_expected_size or 0)
+                    return await _stream_direct_http_or_curl(
+                        ref_url, out_file, ref_headers, cancel_event, ref_size, on_progress
+                    )
+            except (JobCancelledError, ValueError):
+                raise
+            except Exception as retry_exc:
+                logger.warning("GoFile reintento tras renovar token falló (%s): %s", orig_url[:80], retry_exc)
+                gf_exc = retry_exc
+            if "/d/" in orig_url.lower():
+                out_file.unlink(missing_ok=True)
+                from core.gofile_browser import download_gofile_via_browser
+
+                return await download_gofile_via_browser(
+                    orig_url,
+                    out_file,
+                    bin_dir=bin_dir,
+                    cancel_event=cancel_event,
+                )
+            raise gf_exc
 
     ytdlp = await asyncio.to_thread(ensure_ytdlp, bin_dir)
     last_err = ""

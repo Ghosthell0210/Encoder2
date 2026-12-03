@@ -33,6 +33,7 @@ _UA = (
 KNOWN_SERIES_HOSTS = (
     "donghualife.com",
     "seriesdonghua.com",
+    "xiansear.net",
     "donghuastream",
     "animeflv",
     "jkanime",
@@ -79,7 +80,8 @@ _PAGINATION_RE = re.compile(
 )
 
 _CLEAN_SITE_SUFFIX_RE = re.compile(
-    r"\s*(?:\||–|—|-)\s*(?:seriesdonghua|donghualife|ver\s+online|ver\s+donghua|sub\s+espa[ñn]ol|sub\s+esp|hd|online|anime|donghua).*$",
+    r"(?:\s*(?:\||–|—|-|·)\s*(?:seriesdonghua|donghualife|xiansear|ver\s+online|ver\s+donghua|sub\s+espa[ñn]ol|sub\s+esp|hd|online|anime|donghua).*$"
+    r"|\s+(?:sub\s+espa[ñn]ol|sub\s+esp)\s*$)",
     re.IGNORECASE,
 )
 
@@ -111,6 +113,7 @@ _GENERIC_HEADINGS = {
     "search",
     "donghualife",
     "seriesdonghua",
+    "xiansear",
     "serie",
     "series",
     "anime",
@@ -376,6 +379,7 @@ def _clean_series_display_title(
     txt = re.sub(r"^(?:ver\s+(?:online\s+)?|descargar\s+|watch\s+)", "", txt, flags=re.IGNORECASE).strip()
     txt = _CLEAN_SITE_SUFFIX_RE.sub("", txt).strip()
     txt = _EP_TITLE_SUFFIX_RE.sub("", txt).strip()
+    txt = _CLEAN_SITE_SUFFIX_RE.sub("", txt).strip()
     txt = re.sub(
         r"\s*(?:\d{1,2}[ªao°]\s*(?:temporada|season)|(?:temporada|season|temp)\s*0*\d{1,2})\s*$",
         "",
@@ -447,14 +451,29 @@ def parse_series_season_episode(
     season_num = hint_season if (hint_season and hint_season > 0) else 1
     series_slug = base_slug
 
-    m_sea = _SEASON_IN_SLUG_RE.match(base_slug)
-    if m_sea:
-        cand_base = m_sea.group(1).strip("-_")
-        cand_num = int(m_sea.group(2))
-        if cand_base and 1 <= cand_num <= 30:
-            series_slug = cand_base
-            if not hint_season:
-                season_num = cand_num
+    m_pure_season = re.fullmatch(
+        r"(?:temporada|season|temp|t|s)[-_]*0*(\d{1,2})",
+        base_slug,
+        re.IGNORECASE,
+    )
+    if m_pure_season:
+        cand_num = int(m_pure_season.group(1))
+        if 1 <= cand_num <= 30 and not hint_season:
+            season_num = cand_num
+        if len(segs) >= 2:
+            cand_parent = segs[-2].lower()
+            if cand_parent not in _STOP_SLUGS:
+                base_slug = cand_parent
+                series_slug = cand_parent
+    else:
+        m_sea = _SEASON_IN_SLUG_RE.match(base_slug)
+        if m_sea:
+            cand_base = m_sea.group(1).strip("-_")
+            cand_num = int(m_sea.group(2))
+            if cand_base and 1 <= cand_num <= 30:
+                series_slug = cand_base
+                if not hint_season:
+                    season_num = cand_num
 
     if hint_season is None and raw_title:
         m_rt = _SEASON_WORD_RE.search(raw_title)
@@ -904,8 +923,13 @@ def _parse_catalog_links_from_html(
             norm_u = _canonical_series_url(abs_u)
             if norm_u not in seen_ep_urls:
                 seen_ep_urls.add(norm_u)
-                # Si el slug no trae temporada ni contexto HTML, hereda la de la página
-                eff_season = c_season if (c_season != 1 or ctx_season) else fallback_season
+                # Si el slug/título no trae temporada explícita ni contexto HTML, hereda la de la página
+                explicit_s = bool(
+                    _NXM_SLUG_RE.match(last_seg)
+                    or _SEASON_WORD_RE.search(f"{abs_u} {anchor_txt}")
+                    or re.search(r"(?:^|[-_/])(?:temporada|season|temp)[-_]*0*\d{1,2}\b", abs_u, re.IGNORECASE)
+                )
+                eff_season = c_season if (c_season != 1 or ctx_season or explicit_s) else fallback_season
                 episodes.append(
                     SeriesEpisode(
                         series_title=display_title,
@@ -929,6 +953,36 @@ def _parse_catalog_links_from_html(
             if norm_s not in seen_season_urls and norm_s != norm_page_url:
                 seen_season_urls.add(norm_s)
                 season_pages.append((c_season, abs_u))
+
+    # Next.js RSC de xiansear.net (/serie/<slug>) incluye todas las temporadas/episodios como tuplas [uuid, season, ep, ...]
+    if "xiansear" in cur_host.lower() and base_series_slug:
+        parsed_page = urlparse(page_url)
+        page_origin = f"{parsed_page.scheme}://{parsed_page.netloc}"
+        cat_match = re.search(
+            rf"/ver/([a-z0-9_-]+)/{re.escape(base_series_slug)}/",
+            html_text,
+            re.IGNORECASE,
+        )
+        ver_category = cat_match.group(1) if cat_match else "donghua"
+        for m_rsc in re.finditer(r'\[\\?"[0-9a-f-]{36}\\?",\s*(\d{1,2}),\s*(\d{1,4}),', html_text, re.IGNORECASE):
+            s_num = int(m_rsc.group(1))
+            ep_num = int(m_rsc.group(2))
+            if not (1 <= s_num <= 30 and 1 <= ep_num <= 2000):
+                continue
+            ep_u = f"{page_origin}/ver/{ver_category}/{base_series_slug}/temporada-{s_num}-episodio-{ep_num}"
+            norm_u = _canonical_series_url(ep_u)
+            if norm_u not in seen_ep_urls:
+                seen_ep_urls.add(norm_u)
+                episodes.append(
+                    SeriesEpisode(
+                        series_title=display_title,
+                        season=s_num,
+                        episode=ep_num,
+                        episode_label=f"E{ep_num:02d}",
+                        title=f"Temporada {s_num} Episodio {ep_num}",
+                        url=ep_u,
+                    )
+                )
 
     return display_title, season_pages, episodes
 
@@ -977,6 +1031,13 @@ def _guess_parent_series_urls(
                 f"{origin}/anime/{slug_with_season}/",
                 f"{origin}/anime/{base_slug}/",
                 f"{origin}/{slug_with_season}/",
+            ]
+        )
+    elif "xiansear" in host_low:
+        cands.extend(
+            [
+                f"{origin}/serie/{base_slug}",
+                f"{origin}/serie/{slug_with_season}",
             ]
         )
     else:
