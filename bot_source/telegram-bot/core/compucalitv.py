@@ -99,9 +99,21 @@ class CompucaliPost:
     overview: str = ""
     year: str = ""
     poster_url: str = ""
+    season_number: int = 0
+    episode_number: int = 0
+    series_title: str = ""
     player_sources: list[CompucaliPlayerSource] = field(default_factory=list)
     downloads: list[CompucaliDownloadSource] = field(default_factory=list)
     episodes: list[CompucaliEpisodeInfo] = field(default_factory=list)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or val == "":
+            return default
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
 
 
 def _extract_compucali_poster(raw: dict[str, Any]) -> str:
@@ -428,7 +440,58 @@ async def search_compucalitv(
     return results[:limit]
 
 
-async def fetch_compucalitv_post(url: str) -> CompucaliPost | None:
+def _parse_player_items(raw_items: Any) -> list[CompucaliPlayerSource]:
+    out: list[CompucaliPlayerSource] = []
+    if not isinstance(raw_items, list):
+        return out
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        u = str(item.get("url") or "").strip()
+        if not u.startswith(("http://", "https://")):
+            continue
+        q_lbl = str(item.get("quality") or "").strip()
+        out.append(
+            CompucaliPlayerSource(
+                url=u,
+                lang=str(item.get("lang") or "").strip(),
+                quality=q_lbl,
+                height=_parse_resolution_height(q_lbl, ""),
+            )
+        )
+    return out
+
+
+def _parse_download_items(raw_items: Any) -> list[CompucaliDownloadSource]:
+    out: list[CompucaliDownloadSource] = []
+    if not isinstance(raw_items, list):
+        return out
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        u = str(item.get("url") or "").strip()
+        if not u:
+            continue
+        q_lbl = str(item.get("quality") or "").strip()
+        res_lbl = str(item.get("resolution") or "").strip()
+        sz_lbl = str(item.get("size") or "").strip()
+        out.append(
+            CompucaliDownloadSource(
+                url=u,
+                quality=q_lbl,
+                resolution=res_lbl,
+                size_label=sz_lbl,
+                size_bytes=_parse_size_bytes(sz_lbl),
+                format_name=str(item.get("format") or "").strip(),
+                provider=str(item.get("provider") or item.get("server") or "").strip().lower(),
+                lang=str(item.get("language") or item.get("lang") or "").strip(),
+                height=_parse_resolution_height(q_lbl, res_lbl),
+            )
+        )
+    return out
+
+
+async def fetch_compucalitv_post(url: str, *, force_refresh: bool = False) -> CompucaliPost | None:
     """Obtiene ficha exacta, embeds, descargas y episodios de CompucaliTV con conexión TLS única y caché TTL."""
     if not is_compucalitv_url(url):
         return None
@@ -437,12 +500,13 @@ async def fetch_compucalitv_post(url: str) -> CompucaliPost | None:
         return None
 
     cache_key = f"{pt_hint or '*'}:{slug.lower()}"
-    cached = _POST_CACHE.get(cache_key)
-    if cached and (time.monotonic() - cached[0]) <= _POST_TTL_SEC:
-        return cached[1]
+    if not force_refresh:
+        cached = _POST_CACHE.get(cache_key)
+        if cached and (time.monotonic() - cached[0]) <= _POST_TTL_SEC:
+            return cached[1]
 
     type_candidates = [pt_hint] if pt_hint else ["movies", "tvshows", "animes", "episodes"]
-    single_data: dict[str, Any] | None = None
+    raw_single: dict[str, Any] | None = None
     resolved_type = pt_hint or "movies"
 
     timeout = aiohttp.ClientTimeout(total=18)
@@ -451,89 +515,85 @@ async def fetch_compucalitv_post(url: str) -> CompucaliPost | None:
         for pt in type_candidates:
             resp = await _fetch_api_json("/single", {"post_name": slug, "post_type": pt}, session=sess)
             if resp and not resp.get("error") and isinstance(resp.get("data"), dict):
-                single_data = resp["data"]
-                resolved_type = str(single_data.get("type") or pt)
+                raw_single = resp["data"]
+                resolved_type = pt
                 break
 
-        if not single_data:
+        if not raw_single:
             return None
 
-        post_id = int(single_data.get("_id") or single_data.get("id") or 0)
+        # /single para post_type=episodes devuelve {"episode": {...}, "serie": {...}}
+        serie_data: dict[str, Any] = {}
+        if isinstance(raw_single.get("episode"), dict):
+            single_data = raw_single["episode"]
+            if isinstance(raw_single.get("serie"), dict):
+                serie_data = raw_single["serie"]
+            resolved_type = str(single_data.get("type") or resolved_type or "episodes")
+        else:
+            single_data = raw_single
+            resolved_type = str(single_data.get("type") or resolved_type)
+
+        post_id = _safe_int(single_data.get("_id") or single_data.get("id"))
         if post_id <= 0:
             return None
 
-        player_task = _fetch_api_json("/player", {"post_id": post_id}, session=sess)
-        downloads_task = _fetch_api_json("/downloads", {"post_id": post_id}, session=sess)
-        episodes_task = (
-            _fetch_api_json("/episodes", {"post_id": post_id}, session=sess)
-            if resolved_type in {"tvshows", "animes"}
-            else asyncio.sleep(0, result=None)
-        )
+        is_series_container = resolved_type in {"tvshows", "animes"}
+        if is_series_container:
+            # En series/animes, /player y /downloads en el ID padre devuelven "Wrong post type";
+            # solo consultamos /episodes y preservamos /downloads por si algún especial los trajera.
+            episodes_task = _fetch_api_json("/episodes", {"post_id": post_id}, session=sess)
+            downloads_task = _fetch_api_json("/downloads", {"post_id": post_id}, session=sess)
+            player_task = asyncio.sleep(0, result=None)
+        else:
+            player_task = _fetch_api_json("/player", {"post_id": post_id}, session=sess)
+            downloads_task = _fetch_api_json("/downloads", {"post_id": post_id}, session=sess)
+            episodes_task = asyncio.sleep(0, result=None)
+
         player_resp, dl_resp, ep_resp = await asyncio.gather(
             player_task, downloads_task, episodes_task, return_exceptions=True
         )
 
-    title = str(single_data.get("title") or slug).strip()
-    try:
-        runtime_min = int(float(single_data.get("runtime") or 0))
-    except (TypeError, ValueError):
-        runtime_min = 0
+    title = str(single_data.get("title") or single_data.get("name") or slug).strip()
+    runtime_min = _safe_int(single_data.get("runtime"))
 
-    player_sources: list[CompucaliPlayerSource] = []
-    if isinstance(player_resp, dict) and not player_resp.get("error"):
-        for item in (player_resp.get("data") or []):
-            if not isinstance(item, dict):
-                continue
-            u = str(item.get("url") or "").strip()
-            if not u.startswith(("http://", "https://")):
-                continue
-            q_lbl = str(item.get("quality") or "").strip()
-            player_sources.append(
-                CompucaliPlayerSource(
-                    url=u,
-                    lang=str(item.get("lang") or "").strip(),
-                    quality=q_lbl,
-                    height=_parse_resolution_height(q_lbl, ""),
-                )
-            )
-
-    downloads: list[CompucaliDownloadSource] = []
-    if isinstance(dl_resp, dict) and not dl_resp.get("error"):
-        for item in (dl_resp.get("data") or []):
-            if not isinstance(item, dict):
-                continue
-            u = str(item.get("url") or "").strip()
-            if not u:
-                continue
-            q_lbl = str(item.get("quality") or "").strip()
-            res_lbl = str(item.get("resolution") or "").strip()
-            sz_lbl = str(item.get("size") or "").strip()
-            downloads.append(
-                CompucaliDownloadSource(
-                    url=u,
-                    quality=q_lbl,
-                    resolution=res_lbl,
-                    size_label=sz_lbl,
-                    size_bytes=_parse_size_bytes(sz_lbl),
-                    format_name=str(item.get("format") or "").strip(),
-                    provider=str(item.get("provider") or item.get("server") or "").strip().lower(),
-                    lang=str(item.get("language") or item.get("lang") or "").strip(),
-                    height=_parse_resolution_height(q_lbl, res_lbl),
-                )
-            )
+    player_sources = (
+        _parse_player_items(player_resp.get("data"))
+        if isinstance(player_resp, dict) and not player_resp.get("error")
+        else []
+    )
+    downloads = (
+        _parse_download_items(dl_resp.get("data"))
+        if isinstance(dl_resp, dict) and not dl_resp.get("error")
+        else []
+    )
 
     episodes: list[CompucaliEpisodeInfo] = []
     if isinstance(ep_resp, dict) and not ep_resp.get("error"):
-        for item in (ep_resp.get("data") or []):
-            if not isinstance(item, dict):
-                continue
-            ep_slug = str(item.get("slug") or "").strip()
+        raw_ep_data = ep_resp.get("data")
+        ep_items: list[dict[str, Any]] = []
+        if isinstance(raw_ep_data, list):
+            ep_items = [x for x in raw_ep_data if isinstance(x, dict)]
+        elif isinstance(raw_ep_data, dict):
+            if isinstance(raw_ep_data.get("episodes"), list):
+                ep_items = [x for x in raw_ep_data["episodes"] if isinstance(x, dict)]
+            elif isinstance(raw_ep_data.get("seasons"), list):
+                for sea in raw_ep_data["seasons"]:
+                    if isinstance(sea, dict) and isinstance(sea.get("episodes"), list):
+                        s_hint = _safe_int(sea.get("season_number") or sea.get("season"), 1)
+                        for e_obj in sea["episodes"]:
+                            if isinstance(e_obj, dict):
+                                copy_e = dict(e_obj)
+                                copy_e.setdefault("season_number", s_hint)
+                                ep_items.append(copy_e)
+
+        for item in ep_items:
+            ep_slug = str(item.get("slug") or item.get("post_name") or "").strip()
             if not ep_slug:
                 continue
-            ep_id = int(item.get("_id") or item.get("id") or 0)
-            s_num = int(item.get("season_number") or 1)
-            e_num = int(item.get("episode_number") or 1)
-            ep_title = str(item.get("title") or f"Episodio {e_num}").strip()
+            ep_id = _safe_int(item.get("_id") or item.get("id"))
+            s_num = max(1, _safe_int(item.get("season_number") or item.get("season"), 1))
+            e_num = max(1, _safe_int(item.get("episode_number") or item.get("episode"), 1))
+            ep_title = str(item.get("title") or item.get("name") or f"Episodio {e_num}").strip()
             episodes.append(
                 CompucaliEpisodeInfo(
                     post_id=ep_id,
@@ -545,21 +605,38 @@ async def fetch_compucalitv_post(url: str) -> CompucaliPost | None:
                 )
             )
 
-    rel_single = str(single_data.get("release_date") or "")
-    m_single_year = re.search(r"((?:19|20)\d{2})", f"{title} {rel_single}")
+    rel_single = str(single_data.get("release_date") or serie_data.get("release_date") or "")
+    m_single_year = re.search(
+        r"((?:19|20)\d{2})",
+        f"{title} {serie_data.get('title') or ''} {rel_single}",
+    )
     single_year = m_single_year.group(1) if m_single_year else ""
+    poster_url = _extract_compucali_poster(serie_data) if serie_data else ""
+    if not poster_url:
+        poster_url = _extract_compucali_poster(single_data)
+    if not poster_url and single_data.get("still_path"):
+        poster_url = _extract_compucali_poster({"poster_path": single_data.get("still_path")})
+
+    overview = str(single_data.get("overview") or serie_data.get("overview") or "").strip()
+    rating = str(single_data.get("rating") or serie_data.get("rating") or single_data.get("vote_average") or "").strip()
+    orig_title = str(single_data.get("original_title") or serie_data.get("original_title") or "").strip()
+    resolved_slug = str(single_data.get("slug") or slug)
+
     post = CompucaliPost(
         post_id=post_id,
         title=title,
-        original_title=str(single_data.get("original_title") or "").strip(),
-        slug=str(single_data.get("slug") or slug),
+        original_title=orig_title,
+        slug=resolved_slug,
         post_type=resolved_type,
-        url=build_compucalitv_url(resolved_type, str(single_data.get("slug") or slug)),
+        url=build_compucalitv_url(resolved_type, resolved_slug),
         runtime_min=runtime_min,
-        rating=str(single_data.get("rating") or "").strip(),
-        overview=str(single_data.get("overview") or "").strip(),
+        rating=rating,
+        overview=overview,
         year=single_year,
-        poster_url=_extract_compucali_poster(single_data),
+        poster_url=poster_url,
+        season_number=_safe_int(single_data.get("season_number")),
+        episode_number=_safe_int(single_data.get("episode_number")),
+        series_title=str(serie_data.get("title") or "").strip(),
         player_sources=player_sources,
         downloads=downloads,
         episodes=episodes,
@@ -567,6 +644,93 @@ async def fetch_compucalitv_post(url: str) -> CompucaliPost | None:
     _prune_cache(_POST_CACHE, _POST_TTL_SEC)
     _POST_CACHE[cache_key] = (time.monotonic(), post)
     return post
+
+
+async def probe_compucalitv_series_stats(
+    post: CompucaliPost,
+    max_samples: int = 2,
+) -> dict[str, Any]:
+    """Muestrea 1-2 episodios de una serie CompucaliTV para estimar resoluciones y peso."""
+    with_ids = [ep for ep in post.episodes if ep.post_id > 0]
+    if not with_ids:
+        return {}
+    samples: list[CompucaliEpisodeInfo] = [with_ids[0]]
+    if len(with_ids) > 1 and max_samples > 1 and with_ids[-1].post_id != with_ids[0].post_id:
+        samples.append(with_ids[-1])
+
+    timeout = aiohttp.ClientTimeout(total=8)
+    connector = aiohttp.TCPConnector(limit=4)
+    all_players: list[CompucaliPlayerSource] = []
+    all_downloads: list[CompucaliDownloadSource] = []
+
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as sess:
+        tasks: list[Any] = []
+        for ep in samples[:max_samples]:
+            tasks.append(_fetch_api_json("/downloads", {"post_id": ep.post_id}, session=sess))
+            tasks.append(_fetch_api_json("/player", {"post_id": ep.post_id}, session=sess))
+        responses = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for idx in range(0, len(responses), 2):
+        dl_r = responses[idx]
+        pl_r = responses[idx + 1] if (idx + 1) < len(responses) else None
+        if isinstance(dl_r, dict) and not dl_r.get("error"):
+            all_downloads.extend(_parse_download_items(dl_r.get("data")))
+        if isinstance(pl_r, dict) and not pl_r.get("error"):
+            all_players.extend(_parse_player_items(pl_r.get("data")))
+
+    size_by_height: dict[int, list[int]] = {}
+    untagged_sizes: list[int] = []
+    heights_seen: set[int] = set()
+
+    for dl in all_downloads:
+        if dl.height > 0:
+            heights_seen.add(dl.height)
+            if dl.size_bytes > 0:
+                size_by_height.setdefault(dl.height, []).append(dl.size_bytes)
+        elif dl.size_bytes > 0:
+            untagged_sizes.append(dl.size_bytes)
+
+    for ps in all_players:
+        h = ps.height or 1080
+        if h > 0:
+            heights_seen.add(h)
+
+    sorted_heights = sorted(heights_seen, reverse=True)
+    resolutions = [f"{h}p" for h in sorted_heights]
+
+    def _fmt_gb_mb(num_bytes: int) -> str:
+        if num_bytes >= 1024**3:
+            return f"{num_bytes / (1024**3):.2f} GB"
+        return f"{max(1, round(num_bytes / (1024**2)))} MB"
+
+    quality_notes: list[str] = []
+    for h in sorted_heights[:4]:
+        szs = sorted(size_by_height.get(h, []))
+        if szs:
+            typ_sz = szs[len(szs) // 2]
+            quality_notes.append(f"{h}p (~{_fmt_gb_mb(typ_sz)}/cap)")
+        else:
+            quality_notes.append(f"{h}p")
+
+    sample_episode_bytes = 0
+    for h in sorted_heights:
+        szs = sorted(size_by_height.get(h, []))
+        if szs:
+            sample_episode_bytes = szs[len(szs) // 2]
+            break
+    if sample_episode_bytes <= 0 and untagged_sizes:
+        untagged_sizes.sort()
+        sample_episode_bytes = untagged_sizes[len(untagged_sizes) // 2]
+
+    estimated_total_bytes = (
+        sample_episode_bytes * len(post.episodes) if sample_episode_bytes > 0 else 0
+    )
+    return {
+        "resolutions": resolutions,
+        "quality_notes": quality_notes,
+        "sample_episode_bytes": sample_episode_bytes,
+        "estimated_total_bytes": estimated_total_bytes,
+    }
 
 
 def rank_compucalitv_sources(
@@ -603,8 +767,9 @@ def rank_compucalitv_sources(
         "dropbox": 5,
         "krakenfiles": 6,
         "1fichier": 7,
+        "mega": 8,
     }
-    direct_hosts: list[tuple[int, int, str]] = []
+    direct_hosts: list[tuple[int, int, int, str]] = []
     magnets: list[str] = []
 
     for dl in sorted_dls:
@@ -618,12 +783,14 @@ def rank_compucalitv_sources(
         fhost = identify_file_host(u)
         if fhost:
             prio = host_prio_order.get(fhost, 10)
+            low_u = u.lower()
+            is_folder_link = 1 if ("/folder/" in low_u or "/dir/" in low_u) else 0
             h_bucket = 0 if (not max_height or (0 < dl.height <= max_height)) else 1
-            direct_hosts.append((h_bucket, prio, u))
+            direct_hosts.append((h_bucket, is_folder_link, prio, u))
 
-    direct_hosts.sort(key=lambda t: (t[0], t[1]))
+    direct_hosts.sort(key=lambda t: (t[0], t[1], t[2]))
     seen_hosts: list[str] = []
-    for _, _, u in direct_hosts:
+    for _, _, _, u in direct_hosts:
         if u not in seen_hosts:
             seen_hosts.append(u)
 

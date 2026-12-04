@@ -65,7 +65,13 @@ from core.host_extractors import (
     resolve_host_link,
     sort_urls_by_host_health,
 )
-from core.mega_dl import download_mega_url, is_mega_url
+from core.mega_dl import (
+    MegaClient,
+    download_mega_url,
+    is_mega_url,
+    parse_mega_url,
+    probe_mega,
+)
 from core.torrent_downloader import download_torrent_or_magnet
 from core.web_sniffer import (
     _validate_external_url,
@@ -1231,8 +1237,11 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             ccv_post = await fetch_compucalitv_post(url)
             if ccv_post is not None:
                 by_height: dict[int, UrlQualityOption] = {}
+                untagged_size = 0
                 for dl in ccv_post.downloads:
                     if dl.height <= 0:
+                        if dl.size_bytes > 0 and (untagged_size == 0 or dl.size_bytes < untagged_size):
+                            untagged_size = dl.size_bytes
                         continue
                     prev = by_height.get(dl.height)
                     if prev is None or (dl.size_bytes > 0 and (prev.estimated_bytes == 0 or dl.size_bytes < prev.estimated_bytes)):
@@ -1250,6 +1259,13 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                             height=h,
                             label=f"{h}p",
                         )
+                if not by_height and untagged_size > 0:
+                    by_height[480] = UrlQualityOption(
+                        format_id=ccv_post.url,
+                        height=480,
+                        label="SD",
+                        estimated_bytes=untagged_size,
+                    )
                 qualities = sorted(by_height.values(), key=lambda q: q.height, reverse=True)[:6]
                 return UrlProbeResult(
                     url=ccv_post.url,
@@ -1258,7 +1274,8 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     extractor_key="compucalitv",
                     media_id=str(ccv_post.post_id),
                     qualities=qualities,
-                    rescued_by_playwright=True,
+                    direct_size=untagged_size if not qualities else 0,
+                    rescued_by_playwright=bool(qualities),
                     poster_url=getattr(ccv_post, "poster_url", "") or "",
                     overview=getattr(ccv_post, "overview", "") or "",
                     year=getattr(ccv_post, "year", "") or "",
@@ -1983,9 +2000,66 @@ async def download_from_url(
         except OSError:
             return downloaded
 
+    def _match_ccv_folder_node(nodes: list[Any], post_obj: Any, hint: str) -> Any | None:
+        if not nodes:
+            return None
+        if len(nodes) == 1:
+            return nodes[0]
+        s_num = int(getattr(post_obj, "season_number", 0) or 0)
+        e_num = int(getattr(post_obj, "episode_number", 0) or 0)
+        if e_num <= 0:
+            m_hint = re.search(r"[sStT]\s*0*(\d{1,2})\s*[eE]\s*0*(\d{1,3})", f"{hint} {getattr(post_obj, 'slug', '')}")
+            if m_hint:
+                s_num = int(m_hint.group(1))
+                e_num = int(m_hint.group(2))
+        if e_num <= 0:
+            return None
+
+        vid_exts = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm"}
+        scored: list[tuple[int, Any]] = []
+        for nd in nodes:
+            name = str(getattr(nd, "name", "") or "")
+            rel = str(getattr(nd, "rel_path", "") or name)
+            low_name = name.lower()
+            low_rel = rel.lower()
+            if any(bad in low_name for bad in ("sample", "trailer")) or low_name.endswith((".txt", ".nfo", ".url", ".srt")):
+                continue
+            sc = 0
+            if s_num > 0 and (
+                re.search(rf"[sStT]\s*0*{s_num}\s*[eE]\s*0*{e_num}(?:\D|$)", low_rel)
+                or re.search(rf"(?:^|\D)0*{s_num}\s*[xX×]\s*0*{e_num}(?:\D|$)", low_rel)
+            ):
+                sc = 100
+            elif re.search(rf"(?:^|\D)(?:cap|capitulo|capítulo|ep|episodio|episode|e)[\s._-]*0*{e_num}(?:\D|$)", low_name):
+                sc = 60
+            elif re.search(rf"(?:^|[\s._-])0*{e_num}(?:[\s._-]|$)", Path(low_name).stem):
+                sc = 45
+            if sc <= 0:
+                continue
+            if Path(low_name).suffix in vid_exts:
+                sc += 15
+            scored.append((sc, nd))
+        if not scored:
+            return None
+        scored.sort(key=lambda item: item[0], reverse=True)
+        if len(scored) > 1 and scored[0][0] == scored[1][0]:
+            # Empate exacto entre varios archivos para el mismo episodio -> evitar bajar el equivocado
+            return None
+        return scored[0][1]
+
     if is_compucalitv_url(url):
         ccv_post = await fetch_compucalitv_post(url)
         if ccv_post is not None:
+            if (
+                ccv_post.post_type in {"tvshows", "animes"}
+                and ccv_post.episodes
+                and not ccv_post.downloads
+                and not ccv_post.player_sources
+            ):
+                raise RuntimeError(
+                    f"'{ccv_post.title}' es una serie con {len(ccv_post.episodes)} capítulo(s). "
+                    "Envía el enlace en el chat o ábrela desde /buscar para elegir temporada y episodios."
+                )
             filename_hint = filename_hint or f"{ccv_post.title}.mp4"
             embeds, host_urls, magnet_urls = rank_compucalitv_sources(ccv_post, max_height=max_height)
             host_urls = sort_urls_by_host_health(host_urls)
@@ -2054,8 +2128,22 @@ async def download_from_url(
             async def _try_ccv_host(host_u: str) -> Path | None:
                 try:
                     if is_mega_url(host_u):
+                        safe_mega_u = _validate_external_url(host_u)
+                        parsed_m = parse_mega_url(safe_mega_u)
+                        if parsed_m.kind == "folder" and not parsed_m.sub_id:
+                            listing = await probe_mega(safe_mega_u, bin_dir)
+                            matched_node = _match_ccv_folder_node(listing.nodes, ccv_post, filename_hint)
+                            if matched_node is None:
+                                return None
+                            clean_nd_name = "".join(
+                                c if c.isalnum() or c in " -_.()[]" else "_" for c in (matched_node.name or "episodio.mkv")
+                            ).strip(" .") or "episodio.mkv"
+                            async with MegaClient(bin_dir=bin_dir) as cli:
+                                return await cli.download_node(
+                                    matched_node, dest_dir / clean_nd_name, cancel_event, on_progress
+                                )
                         return await download_mega_url(
-                            _validate_external_url(host_u), dest_dir, cancel_event, on_progress, bin_dir
+                            safe_mega_u, dest_dir, cancel_event, on_progress, bin_dir
                         )
                     resolved = await resolve_host_link(_validate_external_url(host_u))
                     if not resolved:

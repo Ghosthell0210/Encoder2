@@ -222,6 +222,14 @@ class SeriesCatalog:
     current_episode: SeriesEpisode | None = None
     headers: dict[str, str] = field(default_factory=dict)
     cookies: list[dict[str, Any]] = field(default_factory=list)
+    available_resolutions: list[str] = field(default_factory=list)
+    sample_episode_bytes: int = 0
+    estimated_total_bytes: int = 0
+    quality_notes: list[str] = field(default_factory=list)
+    poster_url: str = ""
+    overview: str = ""
+    year: str = ""
+    rating: str = ""
 
     @property
     def total_episodes(self) -> int:
@@ -1070,7 +1078,12 @@ async def extract_series_catalog(
     force_playwright: bool = False,
 ) -> SeriesCatalog | None:
     """Analiza una URL de serie o capítulo y devuelve todas las temporadas y episodios disponibles."""
-    from core.compucalitv import fetch_compucalitv_post, is_compucalitv_url, parse_compucalitv_url
+    from core.compucalitv import (
+        fetch_compucalitv_post,
+        is_compucalitv_url,
+        parse_compucalitv_url,
+        probe_compucalitv_series_stats,
+    )
 
     if is_compucalitv_url(url):
         pt, _ = parse_compucalitv_url(url)
@@ -1078,7 +1091,7 @@ async def extract_series_catalog(
             return None
         try:
             post = await asyncio.wait_for(
-                fetch_compucalitv_post(url),
+                fetch_compucalitv_post(url, force_refresh=force_playwright),
                 timeout=_EXTRACT_CATALOG_TIMEOUT_SEC,
             )
         except asyncio.TimeoutError:
@@ -1113,11 +1126,29 @@ async def extract_series_catalog(
                     episodes=eps_sorted,
                 )
             )
+        if not seasons_ccv:
+            return None
+        stats: dict[str, Any] = {}
+        try:
+            stats = await asyncio.wait_for(
+                probe_compucalitv_series_stats(post, max_samples=2),
+                timeout=6.0,
+            )
+        except Exception as exc:
+            logger.debug("Estadísticas de serie CompucaliTV omitidas (%s): %s", url[:60], exc)
         return SeriesCatalog(
             series_title=post.title,
             series_url=post.url,
             seasons=seasons_ccv,
-        ) if seasons_ccv else None
+            available_resolutions=list(stats.get("resolutions") or []),
+            sample_episode_bytes=int(stats.get("sample_episode_bytes") or 0),
+            estimated_total_bytes=int(stats.get("estimated_total_bytes") or 0),
+            quality_notes=list(stats.get("quality_notes") or []),
+            poster_url=getattr(post, "poster_url", "") or "",
+            overview=getattr(post, "overview", "") or "",
+            year=getattr(post, "year", "") or "",
+            rating=getattr(post, "rating", "") or "",
+        )
 
     state: dict[str, Any] = {
         "disp_title": "",

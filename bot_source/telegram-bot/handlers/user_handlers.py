@@ -26,12 +26,24 @@ from core.archive_tools import (
     resolve_workspace_path,
 )
 try:
-    from core.compucalitv import CompucaliSearchResult, search_compucalitv, is_compucalitv_url
+    from core.compucalitv import (
+        CompucaliSearchResult,
+        fetch_compucalitv_post,
+        is_compucalitv_series_url,
+        is_compucalitv_url,
+        parse_compucalitv_url,
+        search_compucalitv,
+    )
 except ImportError:
     CompucaliSearchResult = Any  # type: ignore
+    fetch_compucalitv_post = None  # type: ignore
     search_compucalitv = None  # type: ignore
     def is_compucalitv_url(url: str) -> bool:  # type: ignore
         return False
+    def is_compucalitv_series_url(url: str) -> bool:  # type: ignore
+        return False
+    def parse_compucalitv_url(url: str) -> tuple[str, str]:  # type: ignore
+        return "", ""
 
 try:
     from core.animeyt import (
@@ -862,12 +874,37 @@ def register_user_handlers(
             if defer_upload
             else "⚡ Subir cada capítulo al instante"
         )
+        year_val = str(ctx.get("year") or getattr(catalog, "year", "") or "").strip()
+        rating_val = str(ctx.get("rating") or getattr(catalog, "rating", "") or "").strip()
+        meta_bits: list[str] = []
+        if year_val:
+            meta_bits.append(year_val)
+        if rating_val and rating_val != "0":
+            meta_bits.append(f"⭐ {rating_val}")
+        meta_line = f"├ **Ficha:** `{' · '.join(meta_bits)}`\n" if meta_bits else ""
+
+        q_notes = list(getattr(catalog, "quality_notes", None) or [])
+        avail_res = list(getattr(catalog, "available_resolutions", None) or [])
+        avail_txt = ", ".join(q_notes[:4]) if q_notes else ", ".join(avail_res[:4])
+        avail_line = f"├ **Calidades:** `{safe_code(avail_txt, 68)}`\n" if avail_txt else ""
+
+        sample_b = int(getattr(catalog, "sample_episode_bytes", 0) or 0)
+        total_b = int(getattr(catalog, "estimated_total_bytes", 0) or 0)
+        if sample_b > 0:
+            tot_part = f" · ~{human_size(total_b)} total" if total_b > 0 else ""
+            weight_line = f"├ **Peso aprox.:** `~{human_size(sample_b)}/cap{tot_part}`\n"
+        else:
+            weight_line = ""
+
         txt = (
             f"📺 **Serie Detectada**\n"
             f"`{DIVIDER}`\n"
             f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
+            f"{meta_line}"
             f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
-            f"├ **Capítulos:** `{catalog.total_episodes}` · **Resolución:** `{res_lbl}`\n"
+            f"├ **Capítulos:** `{catalog.total_episodes}` · **Descarga:** `{res_lbl}`\n"
+            f"{avail_line}"
+            f"{weight_line}"
             f"├ **Entrega:** `{batch_line}`\n"
             f"└ **Ajusta opciones, re-escanea o elige temporada:**"
         )
@@ -1256,9 +1293,8 @@ def register_user_handlers(
     ) -> None:
         meta_hint = dict(hint_meta or {})
         likely_series = (
-            is_likely_series_url(url)
+            (is_likely_series_url(url) or is_compucalitv_series_url(url))
             and not is_torrent_url(url)
-            and not is_compucalitv_url(url)
             and not is_animeyt_url(url)
             and not is_non_video_file("", url)
         )
@@ -1289,11 +1325,81 @@ def register_user_handlers(
                         opts,
                         catalog,
                         source_url=url,
-                        poster_url=str(meta_hint.get("poster_url") or ""),
-                        overview=str(meta_hint.get("overview") or ""),
-                        year=str(meta_hint.get("year") or ""),
-                        rating=str(meta_hint.get("rating") or ""),
-                        source_site=str(meta_hint.get("source_site") or ""),
+                        poster_url=str(meta_hint.get("poster_url") or getattr(catalog, "poster_url", "") or ""),
+                        overview=str(meta_hint.get("overview") or getattr(catalog, "overview", "") or ""),
+                        year=str(meta_hint.get("year") or getattr(catalog, "year", "") or ""),
+                        rating=str(meta_hint.get("rating") or getattr(catalog, "rating", "") or ""),
+                        source_site=str(
+                            meta_hint.get("source_site")
+                            or ("compucalitv" if is_compucalitv_url(url) else "")
+                        ),
+                    )
+                    return
+
+        if is_compucalitv_url(url) and fetch_compucalitv_post is not None:
+            pt_ccv, _ = parse_compucalitv_url(url)
+            if pt_ccv not in {"movies", "episodes"}:
+                ccv_post = None
+                with contextlib.suppress(Exception):
+                    ccv_post = await fetch_compucalitv_post(url)
+                if ccv_post is None:
+                    await safe_edit_text(
+                        wait,
+                        "⚠️ **No se pudo obtener la ficha desde CompucaliTV.**\n"
+                        "La entrada puede no existir o el sitio devolvió un error temporal.",
+                        disable_web_page_preview=True,
+                    )
+                    return
+                if not meta_hint.get("poster_url") and getattr(ccv_post, "poster_url", ""):
+                    meta_hint["poster_url"] = ccv_post.poster_url
+                if not meta_hint.get("overview") and getattr(ccv_post, "overview", ""):
+                    meta_hint["overview"] = ccv_post.overview
+                if not meta_hint.get("year") and getattr(ccv_post, "year", ""):
+                    meta_hint["year"] = ccv_post.year
+                if not meta_hint.get("rating") and getattr(ccv_post, "rating", ""):
+                    meta_hint["rating"] = ccv_post.rating
+                meta_hint.setdefault("source_site", "compucalitv")
+
+                if ccv_post.episodes:
+                    with contextlib.suppress(Exception):
+                        ccv_catalog = await extract_series_catalog(ccv_post.url, bin_dir=config.bin_dir)
+                        if ccv_catalog and ccv_catalog.seasons:
+                            await _present_series_catalog(
+                                wait,
+                                user_id,
+                                user_label,
+                                chat_id,
+                                opts,
+                                ccv_catalog,
+                                source_url=url,
+                                poster_url=str(meta_hint.get("poster_url") or ""),
+                                overview=str(meta_hint.get("overview") or ""),
+                                year=str(meta_hint.get("year") or ""),
+                                rating=str(meta_hint.get("rating") or ""),
+                                source_site="compucalitv",
+                            )
+                            return
+
+                if (
+                    ccv_post.post_type in {"tvshows", "animes"}
+                    and not ccv_post.downloads
+                    and not ccv_post.player_sources
+                ):
+                    meta_bits: list[str] = []
+                    if meta_hint.get("year"):
+                        meta_bits.append(str(meta_hint["year"]))
+                    if meta_hint.get("rating") and str(meta_hint["rating"]) != "0":
+                        meta_bits.append(f"⭐ {meta_hint['rating']}")
+                    meta_line = f"├ **Ficha:** `{' · '.join(meta_bits)}`\n" if meta_bits else ""
+                    await safe_edit_text(
+                        wait,
+                        f"📺 **Serie sin capítulos ni enlaces en CompucaliTV**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Título:** `{safe_code(ccv_post.title, 56, fallback='Serie')}`\n"
+                        f"{meta_line}"
+                        f"├ **Estado:** `CompucaliTV aún no tiene episodios ni enlaces indexados para esta serie.`\n"
+                        f"└ Prueba buscarla en **AnimeYT** (`/anime`) o inténtalo más tarde.",
+                        disable_web_page_preview=True,
                     )
                     return
 

@@ -17,7 +17,7 @@ from core.animeyt import (
     fetch_animeyt_post,
     is_animeyt_url,
 )
-from core.compucalitv import is_compucalitv_series_url
+from core.compucalitv import is_compucalitv_series_url, is_compucalitv_url
 from core.database import Database, WatchedChannelRecord, make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.queue_manager import ActionKind, CompressionJob, QueueManager
@@ -175,6 +175,9 @@ class LiveChannelMonitor:
                 cat = build_animeyt_series_catalog(ayt_post)
                 return cat, poster_url, overview
         cat = await extract_series_catalog(url, bin_dir=self.config.bin_dir)
+        if cat is not None:
+            poster_url = poster_url or getattr(cat, "poster_url", "") or ""
+            overview = overview or getattr(cat, "overview", "") or ""
         return cat, poster_url, overview
 
     async def _check_single_series(self, ch: WatchedChannelRecord) -> tuple[bool, str]:
@@ -267,7 +270,11 @@ class LiveChannelMonitor:
                 "episode": int(ep.episode or 0),
                 "audio_lang": ch.audio_lang or "",
                 "overview": overview,
-                "source_site": "animeyt" if is_animeyt_url(ch.channel_url) else "series",
+                "source_site": (
+                    "animeyt"
+                    if is_animeyt_url(ch.channel_url)
+                    else ("compucalitv" if is_compucalitv_url(ch.channel_url) else "series")
+                ),
             }
             job = CompressionJob(
                 job_id=job_id,

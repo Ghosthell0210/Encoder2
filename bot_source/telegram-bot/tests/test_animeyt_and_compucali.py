@@ -337,6 +337,367 @@ class TestAnimeYTAndCompucaliTV(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(out_file.is_file())
             self.assertEqual(out_file.name, "Dune - Part Two (2024).mp4")
 
+    async def test_compucalitv_episode_post_unwraps_nested_episode_and_serie(self) -> None:
+        from core import compucalitv
+
+        compucalitv.clear_compucalitv_cache()
+
+        async def fake_api(path: str, params=None, session=None):
+            if path == "/single":
+                return {
+                    "error": False,
+                    "data": {
+                        "episode": {
+                            "_id": 3461,
+                            "title": "Breaking Bad: Temporada 5 Episodio 16",
+                            "slug": "breaking-bad-temporada-5-episodio-16",
+                            "type": "episodes",
+                            "overview": "El final de la serie.",
+                            "runtime": "56",
+                            "season_number": 5,
+                            "episode_number": 16,
+                        },
+                        "serie": {
+                            "_id": 3459,
+                            "title": "Breaking Bad (2008)",
+                            "images": {"poster": "/thumbs/bb_hd.webp"},
+                            "rating": "9.2",
+                            "release_date": "2008-01-20",
+                        },
+                    },
+                }
+            if path == "/player":
+                return {
+                    "error": False,
+                    "data": [{"lang": "latino", "quality": "Full HD", "url": "https://vimeos.net/embed-u7nuwba2i57o.html"}],
+                }
+            if path == "/downloads":
+                return {
+                    "error": False,
+                    "data": [
+                        {
+                            "provider": "pixeldrain",
+                            "quality": "WEB-DL 1080p",
+                            "resolution": "1920 x 1080",
+                            "size": "1.39 GB",
+                            "url": "https://pixeldrain.com/u/ep516",
+                        }
+                    ],
+                }
+            return {"error": True}
+
+        with (
+            patch.object(compucalitv, "_fetch_api_json", side_effect=fake_api),
+            patch.object(compucalitv, "_validate_external_url", side_effect=lambda u: u),
+        ):
+            post = await compucalitv.fetch_compucalitv_post(
+                "https://compucalitv.tv/episodio/breaking-bad-temporada-5-episodio-16"
+            )
+            assert post is not None
+            self.assertEqual(post.post_id, 3461)
+            self.assertEqual(post.season_number, 5)
+            self.assertEqual(post.episode_number, 16)
+            self.assertEqual(post.series_title, "Breaking Bad (2008)")
+            self.assertEqual(post.poster_url, "https://compucalitv.tv/thumbs/bb_hd.webp")
+            self.assertEqual(len(post.player_sources), 1)
+            self.assertEqual(len(post.downloads), 1)
+
+            probe = await uploader.probe_url_info(post.url, Path("/tmp/bin"))
+            self.assertEqual(probe.qualities[0].height, 1080)
+            self.assertGreater(probe.qualities[0].estimated_bytes, 1024**3)
+
+    async def test_compucalitv_series_catalog_includes_seasons_resolutions_and_weights(self) -> None:
+        from core import compucalitv, series_extractor
+
+        compucalitv.clear_compucalitv_cache()
+
+        async def fake_api(path: str, params=None, session=None):
+            if path == "/single":
+                return {
+                    "error": False,
+                    "data": {
+                        "_id": 3459,
+                        "title": "Breaking Bad (2008)",
+                        "slug": "breaking-bad-2008",
+                        "type": "tvshows",
+                        "rating": "9.2",
+                        "release_date": "2008-01-20",
+                        "images": {"poster": "/thumbs/bb_hd.webp"},
+                    },
+                }
+            if path == "/episodes":
+                return {
+                    "error": False,
+                    "data": [
+                        {"_id": 101, "title": "T1 E1", "slug": "bb-t1-e1", "season_number": 1, "episode_number": 1},
+                        {"_id": 102, "title": "T1 E2", "slug": "bb-t1-e2", "season_number": 1, "episode_number": 2},
+                        {"_id": 201, "title": "T2 E1", "slug": "bb-t2-e1", "season_number": 2, "episode_number": 1},
+                        {"_id": 202, "title": "T2 E2", "slug": "bb-t2-e2", "season_number": 2, "episode_number": 2},
+                    ],
+                }
+            if path == "/downloads":
+                pid = (params or {}).get("post_id")
+                if pid in {101, 202}:
+                    return {
+                        "error": False,
+                        "data": [
+                            {"quality": "WEB-DL 1080p", "resolution": "1920x1080", "size": "1.50 GB", "url": "https://pixeldrain.com/u/x1"},
+                            {"quality": "WEB-DL 720p", "resolution": "1280x720", "size": "600 MB", "url": "https://pixeldrain.com/u/x2"},
+                        ],
+                    }
+                return {"error": True, "message": "Wrong post type"}
+            if path == "/player":
+                pid = (params or {}).get("post_id")
+                if pid in {101, 202}:
+                    return {"error": False, "data": [{"quality": "Full HD", "url": "https://vimeos.net/embed-x.html"}]}
+                return {"error": True, "message": "Wrong post type"}
+            return {"error": True}
+
+        with (
+            patch.object(compucalitv, "_fetch_api_json", side_effect=fake_api),
+            patch.object(compucalitv, "_validate_external_url", side_effect=lambda u: u),
+        ):
+            series_url = "https://compucalitv.tv/series/breaking-bad-2008"
+            cat = await series_extractor.extract_series_catalog(series_url)
+            assert cat is not None
+            self.assertEqual(len(cat.seasons), 2)
+            self.assertEqual(cat.total_episodes, 4)
+            self.assertEqual(cat.available_resolutions, ["1080p", "720p"])
+            self.assertGreater(cat.sample_episode_bytes, 1024**3)
+            self.assertEqual(cat.estimated_total_bytes, cat.sample_episode_bytes * 4)
+            self.assertEqual(cat.poster_url, "https://compucalitv.tv/thumbs/bb_hd.webp")
+
+            probe = await uploader.probe_url_info(series_url, Path("/tmp/bin"))
+            self.assertEqual(probe.qualities, [])
+            self.assertFalse(probe.rescued_by_playwright)
+
+    def test_compucalitv_series_ui_flow_presents_catalog_and_handles_unindexed(self) -> None:
+        from config import BotConfig
+        from core import compucalitv
+        from core.ffmpeg_engine import CompressionOptions
+        from core.series_extractor import SeasonInfo, SeriesCatalog, SeriesEpisode
+        from handlers import user_handlers
+
+        compucalitv.clear_compucalitv_cache()
+
+        class _FakeApp:
+            def __init__(self) -> None:
+                self.handlers = []
+
+            def on_message(self, flt):
+                def _dec(fn):
+                    self.handlers.append(("message", flt, fn))
+                    return fn
+                return _dec
+
+            def on_callback_query(self, flt):
+                def _dec(fn):
+                    self.handlers.append(("callback", flt, fn))
+                    return fn
+                return _dec
+
+        class _FakeMsg:
+            def __init__(self, text: str, uid: int = 100) -> None:
+                self.text = text
+                self.caption = ""
+                self.chat = SimpleNamespace(id=uid, type="private")
+                self.from_user = SimpleNamespace(id=uid, username="tester", first_name="Tester")
+                self.reply_markup = None
+                self.replies: list[_FakeMsg] = []
+
+            async def reply_text(self, text: str, **kwargs):
+                m = _FakeMsg(text, self.from_user.id)
+                m.reply_markup = kwargs.get("reply_markup")
+                self.replies.append(m)
+                return m
+
+            async def edit_text(self, text: str, **kwargs):
+                self.text = text
+                self.reply_markup = kwargs.get("reply_markup")
+                return self
+
+        class _FakeDB:
+            async def is_authorized(self, _uid: int, _owner_id: int = 0) -> bool:
+                return True
+
+            async def get_user(self, _uid: int):
+                return SimpleNamespace(watermark_text="", watermark_pos="br", send_as_document=False)
+
+            async def get_default_options(self, _uid: int) -> dict:
+                return {}
+
+            async def set_user_auto_mode(self, _uid: int, _mode: bool) -> None:
+                return None
+
+        class _FakeQM:
+            def __init__(self) -> None:
+                self.enqueued = []
+
+            async def enqueue(self, job) -> int:
+                self.enqueued.append(job)
+                return len(self.enqueued)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cfg = BotConfig(
+                api_id=1,
+                api_hash="h",
+                bot_token="1:t",
+                owner_id=100,
+                data_dir=tdir,
+                work_dir=tdir / "w",
+                links_dir=tdir / "l",
+                workspace_dir=tdir / "ws",
+                bin_dir=tdir / "b",
+                db_path=tdir / "bot.db",
+            )
+            fake_app = _FakeApp()
+            fake_qm = _FakeQM()
+            user_handlers.register_user_handlers(
+                fake_app, cfg, _FakeDB(), fake_qm, SimpleNamespace(), CompressionOptions()
+            )
+            on_text = [fn for kind, _f, fn in fake_app.handlers if kind == "message"][-1]
+            cb_ser = next(fn for kind, _f, fn in fake_app.handlers if kind == "callback" and fn.__name__ == "cb_series")
+
+            cat = SeriesCatalog(
+                series_title="Breaking Bad (2008)",
+                series_url="https://compucalitv.tv/series/breaking-bad-2008",
+                seasons=[
+                    SeasonInfo(
+                        season_number=1,
+                        label="Temporada 1",
+                        episodes=[
+                            SeriesEpisode(
+                                series_title="Breaking Bad (2008)",
+                                season=1,
+                                episode=1,
+                                episode_label="E01",
+                                title="Piloto",
+                                url="https://compucalitv.tv/episodio/bb-t1-e1",
+                            )
+                        ],
+                    )
+                ],
+                available_resolutions=["1080p", "720p"],
+                quality_notes=["1080p (~1.40 GB/cap)", "720p (~600 MB/cap)"],
+                sample_episode_bytes=int(1.4 * 1024**3),
+                estimated_total_bytes=int(1.4 * 1024**3),
+                poster_url="https://compucalitv.tv/thumbs/bb.webp",
+                year="2008",
+                rating="9.2",
+            )
+            empty_series_post = CompucaliPost(
+                post_id=555,
+                title="Serie Pendiente (2026)",
+                original_title="Pending Show",
+                slug="serie-pendiente-2026",
+                post_type="tvshows",
+                url="https://compucalitv.tv/series/serie-pendiente-2026",
+                year="2026",
+                rating="8.1",
+            )
+
+            async def _run() -> None:
+                m1 = _FakeMsg("https://compucalitv.tv/series/breaking-bad-2008")
+                with patch.object(user_handlers, "extract_series_catalog", AsyncMock(return_value=cat)):
+                    await on_text(fake_app, m1)
+                panel = m1.replies[0]
+                self.assertIn("Serie Detectada", panel.text)
+                self.assertIn("1080p (~1.40 GB/cap)", panel.text)
+                self.assertIn("Peso aprox.", panel.text)
+                cbs = [getattr(b, "callback_data", "") for r in panel.reply_markup.inline_keyboard for b in r]
+                s_job_id = next(c for c in cbs if c.startswith("ser:s:")).split(":")[2]
+
+                q1 = SimpleNamespace(
+                    data=f"ser:s:{s_job_id}:1",
+                    from_user=m1.from_user,
+                    message=panel,
+                    answer=AsyncMock(),
+                )
+                await cb_ser(fake_app, q1)
+                q_ep = SimpleNamespace(
+                    data=f"ser:ep:{s_job_id}:1:0:0",
+                    from_user=m1.from_user,
+                    message=panel,
+                    answer=AsyncMock(),
+                )
+                await cb_ser(fake_app, q_ep)
+
+                m2 = _FakeMsg("https://compucalitv.tv/series/serie-pendiente-2026")
+                with (
+                    patch.object(user_handlers, "extract_series_catalog", AsyncMock(return_value=None)),
+                    patch.object(user_handlers, "fetch_compucalitv_post", AsyncMock(return_value=empty_series_post)),
+                ):
+                    await on_text(fake_app, m2)
+                self.assertIn("Serie sin capítulos ni enlaces en CompucaliTV", m2.replies[0].text)
+                self.assertIsNone(m2.replies[0].reply_markup)
+
+            asyncio.run(_run())
+            self.assertEqual(len(fake_qm.enqueued), 1)
+            self.assertEqual(fake_qm.enqueued[0].source_url, "https://compucalitv.tv/episodio/bb-t1-e1")
+            self.assertEqual(fake_qm.enqueued[0].filename, "Breaking Bad (2008) - T01E01.mp4")
+
+    async def test_compucalitv_episode_downloads_matching_node_from_mega_folder(self) -> None:
+        ep_post = CompucaliPost(
+            post_id=908,
+            title="The Show: Temporada 2 Episodio 8",
+            original_title="The Show",
+            slug="the-show-temporada-2-episodio-8",
+            post_type="episodes",
+            url="https://compucalitv.tv/episodio/the-show-temporada-2-episodio-8",
+            season_number=2,
+            episode_number=8,
+            downloads=[
+                CompucaliDownloadSource(
+                    url="https://mega.nz/folder/puYjjCwJ#AAAAAAAAAAAAAAAAAAAAAA",
+                    quality="WEB-DL 1080p",
+                    provider="mega",
+                    height=1080,
+                )
+            ],
+        )
+        fake_nodes = [
+            SimpleNamespace(name="The.Show.S02E07.1080p.mkv", rel_path="The.Show.S02E07.1080p.mkv", size=100, url="u7"),
+            SimpleNamespace(name="The.Show.S02E08.1080p.mkv", rel_path="The.Show.S02E08.1080p.mkv", size=200, url="u8"),
+        ]
+        downloaded_nodes: list[str] = []
+
+        class _FakeMegaClient:
+            def __init__(self, bin_dir=None) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a) -> None:
+                return None
+
+            async def download_node(self, node, out_path: Path, cancel_ev, on_prog):
+                downloaded_nodes.append(node.name)
+                out_path.write_bytes(b"mkvdata")
+                return out_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            with (
+                patch.object(uploader, "fetch_compucalitv_post", AsyncMock(return_value=ep_post)),
+                patch.object(uploader, "ensure_ytdlp", return_value=None),
+                patch.object(uploader, "probe_mega", AsyncMock(return_value=SimpleNamespace(nodes=fake_nodes))),
+                patch.object(uploader, "MegaClient", _FakeMegaClient),
+                patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+            ):
+                out_file = await uploader.download_from_url(
+                    ep_post.url,
+                    dest,
+                    dest / "bin",
+                    asyncio.Event(),
+                    filename_hint="The Show (2026) - T02E08.mp4",
+                )
+
+            self.assertEqual(downloaded_nodes, ["The.Show.S02E08.1080p.mkv"])
+            self.assertTrue(out_file.is_file())
+            self.assertEqual(out_file.name, "The Show (2026) - T02E08.mkv")
+
 
 if __name__ == "__main__":
     unittest.main()
