@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import re
@@ -15,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import aiohttp
 from aiohttp import web
@@ -48,7 +49,13 @@ except ImportError:
         return [], [], []
 from core import net_guard
 from core.error_classify import HostLinkError, classify_download_error
-from core.ffmpeg_bootstrap import build_disk_safe_env, ensure_curl_cffi, ensure_ytdlp, has_curl_cffi
+from core.ffmpeg_bootstrap import (
+    build_disk_safe_env,
+    ensure_curl_cffi,
+    ensure_ytdlp,
+    find_playwright_chromium_executable,
+    has_curl_cffi,
+)
 from core.ffmpeg_engine import JobCancelledError
 from core.host_extractors import (
     HostFolder,
@@ -62,6 +69,7 @@ from core.torrent_downloader import download_torrent_or_magnet
 from core.web_sniffer import (
     _validate_external_url,
     extract_media_resolution_hint,
+    is_playwright_available,
     parse_hls_master_text,
     sniff_web_media,
     write_netscape_cookies,
@@ -637,6 +645,62 @@ def _site_options_to_probe_result(
     )
 
 
+_SITE_HANDLER_TOTAL_TIMEOUT_SEC = 180.0
+_REAL_SNIFF_WEB_MEDIA = sniff_web_media
+_REAL_IS_PLAYWRIGHT_AVAILABLE = is_playwright_available
+_REAL_FIND_CHROMIUM_EXE = find_playwright_chromium_executable
+
+_RUMBLE_EMBED_ID_RE = re.compile(r"/embed/([A-Za-z0-9_-]+)", re.IGNORECASE)
+_DM_VIDEO_ID_RE = re.compile(r"/(?:embed/)?video/([A-Za-z0-9_-]+)", re.IGNORECASE)
+_OK_VIDEO_ID_RE = re.compile(r"/video(?:embed)?/([A-Za-z0-9_-]+)", re.IGNORECASE)
+_YT_VIDEO_ID_RE = re.compile(r"/(?:embed|shorts|live)/([A-Za-z0-9_-]+)", re.IGNORECASE)
+_GENERIC_EMBED_ID_RE = re.compile(r"/(?:embed|videoembed|e|v)/([A-Za-z0-9_-]+)", re.IGNORECASE)
+
+
+def _site_option_dedup_key(opt: SiteOption, cand_url: str) -> tuple[str, ...]:
+    """Clave canónica para deduplicar embeds por ID de video (ignora ?pub= y mirrors redundantes)."""
+    parsed = urlparse(cand_url)
+    cand_path = parsed.path or ""
+    low_path = cand_path.lower()
+    if opt.is_direct_file or any(ext in low_path for ext in (".m3u8", ".mp4", ".webm", ".mkv", ".mpd")):
+        return ("direct", cand_url)
+
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    qs = parse_qs(parsed.query)
+
+    if host == "rumble.com" or host.endswith(".rumble.com"):
+        m = _RUMBLE_EMBED_ID_RE.search(cand_path)
+        if m:
+            return ("embed", "rumble.com", m.group(1))
+    if host == "dailymotion.com" or host.endswith(".dailymotion.com"):
+        vid = (qs.get("video") or [""])[0].strip()
+        if not vid:
+            m = _DM_VIDEO_ID_RE.search(cand_path)
+            vid = m.group(1) if m else ""
+        if vid:
+            return ("embed", "dailymotion.com", vid)
+    if host == "dai.ly" and cand_path.strip("/"):
+        return ("embed", "dailymotion.com", cand_path.strip("/").split("/", 1)[0])
+    if host in {"ok.ru", "odnoklassniki.ru"} or host.endswith((".ok.ru", ".odnoklassniki.ru")):
+        m = _OK_VIDEO_ID_RE.search(cand_path)
+        if m:
+            return ("embed", "ok.ru", m.group(1))
+    if host in {"youtube.com", "youtube-nocookie.com", "m.youtube.com"}:
+        vid = (qs.get("v") or [""])[0].strip()
+        if not vid:
+            m = _YT_VIDEO_ID_RE.search(cand_path)
+            vid = m.group(1) if m else ""
+        if vid:
+            return ("embed", "youtube.com", vid)
+    if host == "youtu.be" and cand_path.strip("/"):
+        return ("embed", "youtube.com", cand_path.strip("/").split("/", 1)[0])
+
+    m_gen = _GENERIC_EMBED_ID_RE.search(cand_path)
+    if m_gen:
+        return ("embed", host, m_gen.group(1))
+    return ("embed_url", cand_url)
+
+
 async def _download_with_site_handler(
     site_handler: SiteHandler,
     site_opts: list[SiteOption],
@@ -649,7 +713,7 @@ async def _download_with_site_handler(
     on_progress: DownloadProgressCb | None,
     audio_lang: str | None,
 ) -> Path:
-    """Ejecuta la cascada de descarga (directa -> yt-dlp -> ffmpeg) sobre las opciones de un SiteHandler."""
+    """Ejecuta la cascada de descarga (directa -> yt-dlp -> rescate Chromium -> ffmpeg) con tope de 3 min."""
     sorted_opts = sorted(
         site_opts,
         key=lambda o: (
@@ -658,10 +722,37 @@ async def _download_with_site_handler(
             -(o.estimated_bytes or 0),
         ),
     )
-    ytdlp_site = await asyncio.to_thread(ensure_ytdlp, bin_dir)
-    cand_failures: list[tuple[str, str, bool, str]] = []
+    deduped_opts: list[tuple[SiteOption, str]] = []
+    seen_keys: set[tuple[str, ...]] = set()
     for opt in sorted_opts:
         cand_url = _validate_external_url(opt.url)
+        dkey = _site_option_dedup_key(opt, cand_url)
+        if dkey in seen_keys:
+            continue
+        seen_keys.add(dkey)
+        deduped_opts.append((opt, cand_url))
+
+    deadline = time.monotonic() + _SITE_HANDLER_TOTAL_TIMEOUT_SEC
+
+    def _remaining() -> float:
+        return deadline - time.monotonic()
+
+    ytdlp_site = await asyncio.to_thread(ensure_ytdlp, bin_dir)
+    cand_failures: list[tuple[str, str, bool, str]] = []
+    for opt, cand_url in deduped_opts:
+        if cancel_event.is_set():
+            raise JobCancelledError("Descarga cancelada por el usuario.")
+        rem = _remaining()
+        if rem <= 0:
+            logger.warning(
+                "SiteHandler (%s) alcanzó el tope total de %.0fs; deteniendo candidatos restantes.",
+                site_handler.name or "sitio",
+                _SITE_HANDLER_TOTAL_TIMEOUT_SEC,
+            )
+            if not cand_failures:
+                cand_failures.append((site_handler.name or "sitio", "timeout", True, "tope total de 3 minutos alcanzado"))
+            break
+
         cand_url_log = cand_url.split("?", 1)[0].split("#", 1)[0]
         cand_host = (urlparse(cand_url).hostname or cand_url_log).lower()
         cand_hdrs = {**extra_headers, **opt.headers}
@@ -672,106 +763,356 @@ async def _download_with_site_handler(
             ).strip(" .")
             or "download.mp4"
         )
+        cand_path = (urlparse(cand_url).path or "").lower()
+        is_direct_cand = opt.is_direct_file or (
+            any(ext in cand_url.lower() for ext in (".mp4", ".webm", ".mkv"))
+            and ".m3u8" not in cand_url.lower()
+        )
+        is_stream_path = any(ext in cand_path for ext in (".m3u8", ".mp4", ".webm", ".mpd"))
+        is_embed = (not opt.is_direct_file) and (not is_stream_path)
         cand_cat = "other"
         cand_transient = False
         cand_reason = ""
-        if opt.is_direct_file or (
-            any(ext in cand_url.lower() for ext in (".mp4", ".webm", ".mkv"))
-            and ".m3u8" not in cand_url.lower()
-        ):
-            try:
-                return await _stream_direct_http_or_curl(
-                    cand_url,
-                    dest_dir / cand_name,
-                    cand_hdrs,
-                    cancel_event,
-                    opt.estimated_bytes,
-                    on_progress,
-                )
-            except (JobCancelledError, ValueError):
-                raise
-            except Exception as exc:
-                cand_cat, cand_transient = classify_download_error(exc)
-                cand_reason = str(exc) or type(exc).__name__
-                logger.warning("SiteHandler descarga directa falló (%s): %s", cand_url_log, exc)
-        if ytdlp_site:
-            try:
-                rc_s, f_s, err_s = await _run_ytdlp_download(
-                    ytdlp_site,
-                    cand_url,
-                    dest_dir,
-                    cancel_event,
-                    max_height,
-                    cand_hdrs,
-                    on_progress=on_progress,
-                    audio_lang=audio_lang,
-                )
-                if rc_s == 0 and f_s is not None:
-                    return f_s
-                err_lines = [ln.strip() for ln in (err_s or "").splitlines() if ln.strip()]
-                err_tail = " | ".join(err_lines[-3:]) if err_lines else f"rc={rc_s}"
-                cat_s, trans_s = classify_download_error(err_s or f"rc={rc_s}")
-                cand_cat, cand_transient, cand_reason = cat_s, trans_s, err_tail
-                logger.warning(
-                    "SiteHandler yt-dlp falló (%s) [%s]: %s",
-                    cand_url_log,
-                    cat_s,
-                    err_tail,
-                )
-                if cat_s == "antibot":
-                    rc_imp, f_imp, err_imp = await _run_ytdlp_download(
-                        ytdlp_site,
-                        cand_url,
-                        dest_dir,
-                        cancel_event,
-                        max_height,
-                        cand_hdrs,
-                        impersonate=True,
-                        on_progress=on_progress,
-                        audio_lang=audio_lang,
+        timed_out = False
+
+        if is_direct_cand:
+            rem = _remaining()
+            if rem <= 0:
+                timed_out = True
+            else:
+                try:
+                    return await asyncio.wait_for(
+                        _stream_direct_http_or_curl(
+                            cand_url,
+                            dest_dir / cand_name,
+                            cand_hdrs,
+                            cancel_event,
+                            opt.estimated_bytes,
+                            on_progress,
+                        ),
+                        timeout=rem,
                     )
-                    if rc_imp == 0 and f_imp is not None:
-                        return f_imp
-                    imp_lines = [ln.strip() for ln in (err_imp or "").splitlines() if ln.strip()]
-                    imp_tail = " | ".join(imp_lines[-3:]) if imp_lines else f"rc={rc_imp}"
-                    imp_cat, imp_trans = classify_download_error(err_imp or f"rc={rc_imp}")
-                    cand_cat, cand_transient, cand_reason = imp_cat, imp_trans, imp_tail
+                except (JobCancelledError, ValueError):
+                    raise
+                except asyncio.TimeoutError:
+                    cand_cat, cand_transient, cand_reason = "timeout", True, "tope total de 3 minutos alcanzado"
+                    timed_out = True
+                    logger.warning("SiteHandler descarga directa agotó el tope de 3 minutos (%s).", cand_url_log)
+                except Exception as exc:
+                    cand_cat, cand_transient = classify_download_error(exc)
+                    cand_reason = str(exc) or type(exc).__name__
+                    logger.warning("SiteHandler descarga directa falló (%s): %s", cand_url_log, exc)
+
+        if not timed_out and ytdlp_site:
+            rem = _remaining()
+            if rem <= 0:
+                timed_out = True
+            else:
+                try:
+                    rc_s, f_s, err_s = await asyncio.wait_for(
+                        _run_ytdlp_download(
+                            ytdlp_site,
+                            cand_url,
+                            dest_dir,
+                            cancel_event,
+                            max_height,
+                            cand_hdrs,
+                            on_progress=on_progress,
+                            audio_lang=audio_lang,
+                        ),
+                        timeout=rem,
+                    )
+                    if rc_s == 0 and f_s is not None:
+                        return f_s
+                    err_lines = [ln.strip() for ln in (err_s or "").splitlines() if ln.strip()]
+                    err_tail = " | ".join(err_lines[-3:]) if err_lines else f"rc={rc_s}"
+                    cat_s, trans_s = classify_download_error(err_s or f"rc={rc_s}")
+                    cand_cat, cand_transient, cand_reason = cat_s, trans_s, err_tail
                     logger.warning(
-                        "SiteHandler yt-dlp impersonate falló (%s) [%s]: %s",
+                        "SiteHandler yt-dlp falló (%s) [%s]: %s",
                         cand_url_log,
-                        imp_cat,
-                        imp_tail,
+                        cat_s,
+                        err_tail,
                     )
-            except (JobCancelledError, ValueError):
-                raise
-            except Exception as exc:
-                cand_cat, cand_transient = classify_download_error(exc)
-                cand_reason = str(exc) or type(exc).__name__
-                logger.warning("SiteHandler yt-dlp lanzó excepción (%s) [%s]: %s", cand_url_log, cand_cat, exc)
-        cand_path = (urlparse(cand_url).path or "").lower()
-        if any(ext in cand_path for ext in (".m3u8", ".mp4", ".webm", ".mpd")):
-            try:
-                resolved_s = _validate_external_url(
-                    await _resolve_hls_variant_for_height(cand_url, cand_hdrs, max_height)
+                    if cat_s == "antibot":
+                        rem_imp = _remaining()
+                        if rem_imp <= 0:
+                            timed_out = True
+                        else:
+                            rc_imp, f_imp, err_imp = await asyncio.wait_for(
+                                _run_ytdlp_download(
+                                    ytdlp_site,
+                                    cand_url,
+                                    dest_dir,
+                                    cancel_event,
+                                    max_height,
+                                    cand_hdrs,
+                                    impersonate=True,
+                                    on_progress=on_progress,
+                                    audio_lang=audio_lang,
+                                ),
+                                timeout=rem_imp,
+                            )
+                            if rc_imp == 0 and f_imp is not None:
+                                return f_imp
+                            imp_lines = [ln.strip() for ln in (err_imp or "").splitlines() if ln.strip()]
+                            imp_tail = " | ".join(imp_lines[-3:]) if imp_lines else f"rc={rc_imp}"
+                            imp_cat, imp_trans = classify_download_error(err_imp or f"rc={rc_imp}")
+                            cand_cat, cand_transient, cand_reason = imp_cat, imp_trans, imp_tail
+                            if cat_s == "antibot" and "no such option" in (err_imp or "").lower():
+                                cand_cat, cand_transient = "antibot", True
+                            logger.warning(
+                                "SiteHandler yt-dlp impersonate falló (%s) [%s]: %s",
+                                cand_url_log,
+                                imp_cat,
+                                imp_tail,
+                            )
+                except (JobCancelledError, ValueError):
+                    raise
+                except asyncio.TimeoutError:
+                    cand_cat, cand_transient, cand_reason = "timeout", True, "tope total de 3 minutos alcanzado"
+                    timed_out = True
+                    logger.warning("SiteHandler yt-dlp agotó el tope de 3 minutos (%s).", cand_url_log)
+                except Exception as exc:
+                    cand_cat, cand_transient = classify_download_error(exc)
+                    cand_reason = str(exc) or type(exc).__name__
+                    logger.warning("SiteHandler yt-dlp lanzó excepción (%s) [%s]: %s", cand_url_log, cand_cat, exc)
+
+        if not timed_out and is_embed and cand_cat == "antibot":
+            rem_pw = _remaining()
+            if rem_pw <= 0:
+                timed_out = True
+            else:
+                pw_explicit_off = (
+                    (is_playwright_available is not _REAL_IS_PLAYWRIGHT_AVAILABLE and not is_playwright_available())
+                    or (
+                        find_playwright_chromium_executable is not _REAL_FIND_CHROMIUM_EXE
+                        and find_playwright_chromium_executable(bin_dir) is None
+                    )
                 )
-                ff_s = await _ffmpeg_stream_copy_download(
-                    resolved_s,
-                    dest_dir / f"{Path(cand_name).stem or 'video'}.mp4",
-                    cand_hdrs,
-                    cancel_event,
+                pw_missing_real = (
+                    sniff_web_media is _REAL_SNIFF_WEB_MEDIA
+                    and (not is_playwright_available() or find_playwright_chromium_executable(bin_dir) is None)
                 )
-                if ff_s is not None:
-                    return ff_s
-                if not cand_reason:
-                    cand_reason = "ffmpeg falló"
-                logger.warning("SiteHandler ffmpeg falló (%s)", cand_url_log)
-            except (JobCancelledError, ValueError):
-                raise
-            except Exception as exc:
-                cand_cat, cand_transient = classify_download_error(exc)
-                cand_reason = str(exc) or type(exc).__name__
-                logger.warning("SiteHandler ffmpeg lanzó excepción (%s): %s", cand_url_log, exc)
+                if pw_explicit_off or pw_missing_real:
+                    logger.warning(
+                        "Rescate con Chromium no disponible para %s (Playwright/Chromium no instalado); continuando con siguiente candidato.",
+                        cand_url_log,
+                    )
+                else:
+                    ep_referer = str(cand_hdrs.get("Referer") or extra_headers.get("Referer") or cand_url)
+                    logger.info(
+                        "SiteHandler activando rescate Chromium para embed antibot (%s, Referer=%s)...",
+                        cand_url_log,
+                        ep_referer.split("?", 1)[0],
+                    )
+                    try:
+                        sniff_kw: dict[str, Any] = {"bin_dir": bin_dir}
+                        try:
+                            sig = inspect.signature(sniff_web_media)
+                            if "timeout_sec" in sig.parameters or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                            ):
+                                sniff_kw["timeout_sec"] = min(26.0, max(1.0, rem_pw))
+                            if "referer" in sig.parameters:
+                                sniff_kw["referer"] = ep_referer
+                        except (TypeError, ValueError):
+                            pass
+
+                        sniff_res = await asyncio.wait_for(
+                            sniff_web_media(cand_url, **sniff_kw),
+                            timeout=rem_pw,
+                        )
+                        sniff_media = list(getattr(sniff_res, "media_urls", None) or [])
+                        if sniff_media:
+                            sniff_hdrs = dict(getattr(sniff_res, "headers", None) or {})
+                            inner_hdrs = {**cand_hdrs, **sniff_hdrs}
+                            if not inner_hdrs.get("Referer"):
+                                inner_hdrs["Referer"] = ep_referer
+                            inner_cookies = write_netscape_cookies(
+                                list(getattr(sniff_res, "cookies", None) or []),
+                                dest_dir / "cookies.txt",
+                            )
+                            sorted_media = await asyncio.wait_for(
+                                _sort_candidates_by_resolution_and_size(
+                                    sniff_media,
+                                    max_height=max_height,
+                                    headers=inner_hdrs,
+                                ),
+                                timeout=max(0.1, _remaining()),
+                            )
+                            for m_u in sorted_media[:4]:
+                                if cancel_event.is_set():
+                                    raise JobCancelledError("Descarga cancelada por el usuario.")
+                                rem_m = _remaining()
+                                if rem_m <= 0:
+                                    raise asyncio.TimeoutError("tope total de 3 minutos alcanzado")
+                                m_u = _validate_external_url(m_u)
+                                low_m = m_u.lower()
+                                if any(ext in low_m for ext in (".mp4", ".webm")) and ".m3u8" not in low_m:
+                                    try:
+                                        m_name = (
+                                            cand_name
+                                            if cand_name.endswith((".mp4", ".webm"))
+                                            else f"{Path(cand_name).stem or 'video'}.mp4"
+                                        )
+                                        res_dir = await asyncio.wait_for(
+                                            _stream_direct_http_or_curl(
+                                                m_u,
+                                                dest_dir / m_name,
+                                                inner_hdrs,
+                                                cancel_event,
+                                                0,
+                                                on_progress,
+                                            ),
+                                            timeout=rem_m,
+                                        )
+                                        if res_dir is not None:
+                                            return res_dir
+                                    except (JobCancelledError, ValueError, asyncio.TimeoutError):
+                                        raise
+                                    except Exception as exc_m:
+                                        logger.debug(
+                                            "SiteHandler rescate descarga directa falló (%s): %s",
+                                            cand_url_log,
+                                            exc_m,
+                                        )
+                                rem_m = _remaining()
+                                if rem_m <= 0:
+                                    raise asyncio.TimeoutError("tope total de 3 minutos alcanzado")
+                                if ytdlp_site:
+                                    rc_m, f_m, err_m = await asyncio.wait_for(
+                                        _run_ytdlp_download(
+                                            ytdlp_site,
+                                            m_u,
+                                            dest_dir,
+                                            cancel_event,
+                                            max_height,
+                                            inner_hdrs,
+                                            cookies_file=inner_cookies,
+                                            impersonate=False,
+                                            on_progress=on_progress,
+                                            audio_lang=audio_lang,
+                                        ),
+                                        timeout=rem_m,
+                                    )
+                                    if rc_m == 0 and f_m is not None:
+                                        return f_m
+                                    if err_m:
+                                        m_cat, _ = classify_download_error(err_m)
+                                        if m_cat == "antibot" and _remaining() > 0:
+                                            rc_m2, f_m2, _ = await asyncio.wait_for(
+                                                _run_ytdlp_download(
+                                                    ytdlp_site,
+                                                    m_u,
+                                                    dest_dir,
+                                                    cancel_event,
+                                                    max_height,
+                                                    inner_hdrs,
+                                                    cookies_file=inner_cookies,
+                                                    impersonate=True,
+                                                    on_progress=on_progress,
+                                                    audio_lang=audio_lang,
+                                                ),
+                                                timeout=max(0.1, _remaining()),
+                                            )
+                                            if rc_m2 == 0 and f_m2 is not None:
+                                                return f_m2
+                                rem_m = _remaining()
+                                if rem_m <= 0:
+                                    raise asyncio.TimeoutError("tope total de 3 minutos alcanzado")
+                                m_path = (urlparse(m_u).path or "").lower()
+                                if any(
+                                    ext in m_path or ext in low_m
+                                    for ext in (".m3u8", ".mpd", ".mp4", ".webm", "master.txt", "playlist")
+                                ):
+                                    resolved_m = _validate_external_url(
+                                        await asyncio.wait_for(
+                                            _resolve_hls_variant_for_height(m_u, inner_hdrs, max_height),
+                                            timeout=rem_m,
+                                        )
+                                    )
+                                    rem_ff = _remaining()
+                                    if rem_ff <= 0:
+                                        raise asyncio.TimeoutError("tope total de 3 minutos alcanzado")
+                                    ff_m = await asyncio.wait_for(
+                                        _ffmpeg_stream_copy_download(
+                                            resolved_m,
+                                            dest_dir / f"{Path(cand_name).stem or 'video'}.mp4",
+                                            inner_hdrs,
+                                            cancel_event,
+                                        ),
+                                        timeout=rem_ff,
+                                    )
+                                    if ff_m is not None:
+                                        return ff_m
+                        else:
+                            logger.warning(
+                                "Rescate Chromium no capturó URLs de media para %s; pasando al siguiente candidato.",
+                                cand_url_log,
+                            )
+                    except (JobCancelledError, ValueError):
+                        raise
+                    except asyncio.TimeoutError:
+                        cand_cat, cand_transient, cand_reason = "timeout", True, "tope total de 3 minutos alcanzado"
+                        timed_out = True
+                        logger.warning("SiteHandler rescate Chromium agotó el tope de 3 minutos (%s).", cand_url_log)
+                    except Exception as sniff_exc:
+                        low_sniff = str(sniff_exc).lower()
+                        if any(tok in low_sniff for tok in ("chromium", "playwright", "no disponible", "not available")):
+                            logger.warning("Rescate con Chromium no disponible para %s: %s", cand_url_log, sniff_exc)
+                        else:
+                            logger.warning("SiteHandler rescate Chromium falló (%s): %s", cand_url_log, sniff_exc)
+
+        if not timed_out and is_stream_path:
+            rem = _remaining()
+            if rem <= 0:
+                timed_out = True
+            else:
+                try:
+                    resolved_s = _validate_external_url(
+                        await asyncio.wait_for(
+                            _resolve_hls_variant_for_height(cand_url, cand_hdrs, max_height),
+                            timeout=rem,
+                        )
+                    )
+                    rem_ff = _remaining()
+                    if rem_ff <= 0:
+                        timed_out = True
+                    else:
+                        ff_s = await asyncio.wait_for(
+                            _ffmpeg_stream_copy_download(
+                                resolved_s,
+                                dest_dir / f"{Path(cand_name).stem or 'video'}.mp4",
+                                cand_hdrs,
+                                cancel_event,
+                            ),
+                            timeout=rem_ff,
+                        )
+                        if ff_s is not None:
+                            return ff_s
+                        if not cand_reason:
+                            cand_reason = "ffmpeg falló"
+                        logger.warning("SiteHandler ffmpeg falló (%s)", cand_url_log)
+                except (JobCancelledError, ValueError):
+                    raise
+                except asyncio.TimeoutError:
+                    cand_cat, cand_transient, cand_reason = "timeout", True, "tope total de 3 minutos alcanzado"
+                    timed_out = True
+                    logger.warning("SiteHandler ffmpeg agotó el tope de 3 minutos (%s).", cand_url_log)
+                except Exception as exc:
+                    cand_cat, cand_transient = classify_download_error(exc)
+                    cand_reason = str(exc) or type(exc).__name__
+                    logger.warning("SiteHandler ffmpeg lanzó excepción (%s): %s", cand_url_log, exc)
+
         cand_failures.append((cand_host, cand_cat, cand_transient, cand_reason))
+        if timed_out or _remaining() <= 0:
+            logger.warning(
+                "SiteHandler (%s) alcanzó el tope total de %.0fs; deteniendo candidatos restantes.",
+                site_handler.name or "sitio",
+                _SITE_HANDLER_TOTAL_TIMEOUT_SEC,
+            )
+            break
 
     transient_hits = [
         item for item in cand_failures if item[2] and item[1] in {"dns", "antibot", "timeout"}
