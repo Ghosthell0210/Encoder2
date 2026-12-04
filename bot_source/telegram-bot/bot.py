@@ -98,6 +98,8 @@ from core.uploader import DirectLinkStore
 from core.user_session import UserSessionManager
 from handlers.admin_handlers import register_admin_handlers
 from handlers.user_handlers import register_user_handlers
+from sites.animeyt import AnimeYTHandler
+from sites.compucalitv import CompucaliTVHandler
 from sites.registry import register_site_handler
 from sites.seriesdonghua import SeriesDonghuaHandler
 from sites.xiansear import XiansearHandler
@@ -111,8 +113,8 @@ logger = logging.getLogger("hydrocompress")
 
 USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("start", "Inicio rápido y menú principal"),
-    BotCommand("buscar", "Buscar película/serie en CompucaliTV y descargar"),
-    BotCommand("anime", "Buscar anime en AnimeYT y descargar"),
+    BotCommand("buscar", "Buscar en CompucaliTV y AnimeYT"),
+    BotCommand("anime", "Buscar anime directo en AnimeYT"),
     BotCommand("help", "Guía de uso y lista de comandos"),
     BotCommand("leech", "Modo Leech o /leech <url> (bajar sin comprimir)"),
     BotCommand("ls", "Explorar archivos del servidor y descomprimir"),
@@ -121,6 +123,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("auto", "Activar o desactivar Modo Lotes automático"),
     BotCommand("canal", "Configurar canal donde enviar los resultados"),
     BotCommand("canales", "Seguir canales en vivo y gestionar anti-duplicados"),
+    BotCommand("seguir", "Seguir serie o anime para recibir nuevos capítulos"),
     BotCommand("mediainfo", "Ficha técnica MediaInfo (responde a un video)"),
     BotCommand("ss", "Cuadrícula 3×3 de capturas (responde a un video)"),
     BotCommand("queue", "Ver cola de compresión y trabajos activos"),
@@ -371,6 +374,8 @@ async def main() -> None:
     register_user_handlers(app, config, db, queue_mgr, user_session, live_monitor=live_monitor)
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
+    register_site_handler(CompucaliTVHandler())
+    register_site_handler(AnimeYTHandler())
 
     await direct_store.start()
     await app.start()
@@ -381,6 +386,7 @@ async def main() -> None:
             logger.debug("No se pudo precargar grupo destino %s: %s", config.default_output_channel_id, exc)
     await _sync_bot_commands(app, config.owner_id)
     await queue_mgr.start()
+    await queue_mgr.restore_pending_jobs()
     await live_monitor.start()
     await self_healer.start()
     startup_audit_task = asyncio.create_task(self_healer.handle_startup_notices(module_auditor))

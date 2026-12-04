@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from core.host_extractors import HostFolder
     from core.resource_monitor import OwnerTelemetry
     from core.series_extractor import SeasonInfo, SeriesCatalog
+    from core.unified_search import UnifiedSearchItem
     from core.uploader import AudioTrackOption, UrlQualityOption
     from core.web_sniffer import DetectedChapter
 
@@ -258,7 +259,7 @@ def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineK
     auto_lbl = "⚡ Modo Lotes: ON" if auto_mode else "⚡ Modo Lotes: OFF"
     rows: list[list[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton("🔎 Buscar en CompucaliTV", callback_data="menu:buscar"),
+            InlineKeyboardButton("🔎 Buscador (Cine y Anime)", callback_data="menu:buscar"),
             InlineKeyboardButton("🌸 Buscar en AnimeYT", callback_data="menu:animet"),
         ],
         [
@@ -511,6 +512,7 @@ def build_series_seasons_keyboard(
     action_kind: str = "leech",
     *,
     defer_upload: bool = False,
+    can_watch: bool = True,
 ) -> InlineKeyboardMarkup:
     res_lbl = format_series_res_label(max_height, short=False)
     res_short = format_series_res_label(max_height, short=True)
@@ -559,6 +561,13 @@ def build_series_seasons_keyboard(
             chunk = []
     if chunk:
         rows.append(chunk)
+
+    if can_watch and (catalog.series_url or "").startswith(("http://", "https://")):
+        rows.append(
+            [
+                InlineKeyboardButton("🔔 Seguir estrenos", callback_data=f"ser:watch:{job_id}"),
+            ]
+        )
 
     rows.append(
         [
@@ -764,11 +773,13 @@ def build_channels_keyboard(channels: list[WatchedChannelRecord]) -> InlineKeybo
     rows: list[list[InlineKeyboardButton]] = []
     for ch in channels[:12]:
         state_icon = "🟢" if ch.enabled else "⏸️"
+        kind_icon = "📺" if getattr(ch, "watch_kind", "live") == "series" else "🔴"
         act_icon = "🎬" if ch.post_action == "compress" else "📤"
-        name = (ch.channel_name or ch.channel_url)[:22]
+        ep_hint = f" ({ch.last_live_id})" if getattr(ch, "watch_kind", "live") == "series" and ch.last_live_id else ""
+        name = f"{(ch.channel_name or ch.channel_url)[:18]}{ep_hint}"[:24]
         rows.append(
             [
-                InlineKeyboardButton(f"{state_icon} {name}", callback_data=f"ch:tog:{ch.id}"),
+                InlineKeyboardButton(f"{state_icon}{kind_icon} {name}", callback_data=f"ch:tog:{ch.id}"),
                 InlineKeyboardButton(f"{act_icon} Acción", callback_data=f"ch:act:{ch.id}"),
                 InlineKeyboardButton("🔎 Probar", callback_data=f"ch:chk:{ch.id}"),
                 InlineKeyboardButton("🗑️", callback_data=f"ch:del:{ch.id}"),
@@ -929,6 +940,62 @@ def build_animeyt_search_keyboard(
         rows.append(nav)
 
     rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"ayt:cancel:{search_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_unified_search_keyboard(
+    search_id: str,
+    items: list[UnifiedSearchItem],
+    active_source: str = "all",
+    page: int = 0,
+    per_page: int = 6,
+) -> InlineKeyboardMarkup:
+    """Construye teclado interactivo para el buscador unificado CompucaliTV + AnimeYT."""
+    filtered = (
+        items
+        if active_source == "all"
+        else [it for it in items if it.source_site == active_source]
+    )
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = filtered[start : start + per_page]
+
+    def _src_lbl(code: str, lbl: str) -> str:
+        return f"✅ {lbl}" if active_source == code else lbl
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(_src_lbl("all", "Todo"), callback_data=f"uni:flt:{search_id}:all"),
+            InlineKeyboardButton(_src_lbl("compucalitv", "CompucaliTV"), callback_data=f"uni:flt:{search_id}:compucalitv"),
+            InlineKeyboardButton(_src_lbl("animeyt", "AnimeYT"), callback_data=f"uni:flt:{search_id}:animeyt"),
+        ]
+    ]
+
+    for item in slice_items:
+        lbl = f"{item.site_badge} {item.title}"
+        if item.year and item.year not in item.title:
+            lbl = f"{lbl} ({item.year})"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"uni:pick:{search_id}:{item.item_id}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"uni:pg:{search_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"uni:noop:{search_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"uni:pg:{search_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"uni:cancel:{search_id}")])
     return InlineKeyboardMarkup(rows)
 
 

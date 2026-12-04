@@ -52,6 +52,7 @@ class CompucaliSearchResult:
     rating: str = ""
     runtime_min: int = 0
     overview: str = ""
+    poster_url: str = ""
 
 
 @dataclass(slots=True)
@@ -96,9 +97,36 @@ class CompucaliPost:
     runtime_min: int = 0
     rating: str = ""
     overview: str = ""
+    year: str = ""
+    poster_url: str = ""
     player_sources: list[CompucaliPlayerSource] = field(default_factory=list)
     downloads: list[CompucaliDownloadSource] = field(default_factory=list)
     episodes: list[CompucaliEpisodeInfo] = field(default_factory=list)
+
+
+def _extract_compucali_poster(raw: dict[str, Any]) -> str:
+    """Extrae la URL de carátula/póster desde las variantes del REST API de CompucaliTV."""
+    candidates: list[str] = []
+    images = raw.get("images")
+    if isinstance(images, dict):
+        for k in ("poster", "thumbnail", "thumb", "backdrop", "cover"):
+            val = images.get(k)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
+    for k in ("poster_url", "poster", "poster_path", "image", "thumbnail", "thumb", "backdrop_path"):
+        val = raw.get(k)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+    for cand in candidates:
+        if cand.startswith(("http://", "https://")):
+            return cand
+        if cand.startswith("//"):
+            return f"https:{cand}"
+        if cand.startswith("/"):
+            if re.match(r"^/[A-Za-z0-9]{15,}\.(?:jpg|jpeg|png|webp)", cand, re.IGNORECASE):
+                return f"https://image.tmdb.org/t/p/w500{cand}"
+            return f"{COMPUCALI_BASE}{cand}"
+    return ""
 
 
 def is_compucalitv_url(url: str) -> bool:
@@ -372,6 +400,7 @@ async def search_compucalitv(
                     rating=str(raw.get("rating") or "").strip(),
                     runtime_min=rt,
                     overview=str(raw.get("overview") or "").strip(),
+                    poster_url=_extract_compucali_poster(raw),
                 )
                 prev = by_id.get(pid)
                 if prev is None or score > prev[0]:
@@ -516,6 +545,9 @@ async def fetch_compucalitv_post(url: str) -> CompucaliPost | None:
                 )
             )
 
+    rel_single = str(single_data.get("release_date") or "")
+    m_single_year = re.search(r"((?:19|20)\d{2})", f"{title} {rel_single}")
+    single_year = m_single_year.group(1) if m_single_year else ""
     post = CompucaliPost(
         post_id=post_id,
         title=title,
@@ -526,6 +558,8 @@ async def fetch_compucalitv_post(url: str) -> CompucaliPost | None:
         runtime_min=runtime_min,
         rating=str(single_data.get("rating") or "").strip(),
         overview=str(single_data.get("overview") or "").strip(),
+        year=single_year,
+        poster_url=_extract_compucali_poster(single_data),
         player_sources=player_sources,
         downloads=downloads,
         episodes=episodes,

@@ -57,6 +57,7 @@ from core.host_extractors import (
     expand_host_folder,
     identify_file_host,
 )
+from core.live_monitor import is_series_watch_url
 from core.media_probe import format_mediainfo_report, probe_media
 from core.media_tools import generate_hd_frames, generate_screenshot_grid
 from core.queue_manager import ActionKind, CompressionJob, QueueManager
@@ -83,6 +84,7 @@ from core.ui_helpers import (
     build_series_episodes_keyboard,
     build_series_seasons_keyboard,
     build_sniffer_chapters_keyboard,
+    build_unified_search_keyboard,
     build_url_quality_keyboard,
     format_parts_mode_label,
     format_series_res_label,
@@ -92,6 +94,7 @@ from core.ui_helpers import (
     safe_edit_text,
     safe_reply_text,
 )
+from core.unified_search import UnifiedSearchItem, search_unified
 from core.uploader import UrlProbeResult, download_from_url, is_non_video_file, probe_url_info
 from core.user_session import UserSessionManager
 from core.web_sniffer import DetectedChapter, parse_episode_range, sniff_web_media
@@ -120,6 +123,7 @@ def register_user_handlers(
     pending_folders: dict[str, dict[str, Any]] = {}
     pending_series: dict[str, dict[str, Any]] = {}
     pending_searches: dict[str, dict[str, Any]] = {}
+    pending_unified_searches: dict[str, dict[str, Any]] = {}
     awaiting_search_users: set[int] = set()
     pending_anime_searches: dict[str, dict[str, Any]] = {}
     awaiting_anime_search_users: set[int] = set()
@@ -208,14 +212,15 @@ def register_user_handlers(
             f"`{DIVIDER}`\n"
             "• Envía un **video** → Panel de compresión (H.265 / AV1 / H.264 / 2-Pass / Sample)\n"
             "• Envía un **enlace o magnet** → Elegir resolución, idioma de audio, comprimir o Leech\n"
-            "• `/buscar <nombre>` → Buscar película, serie o anime en **CompucaliTV** y descargar\n"
-            "• Envía el **enlace de una serie/donghua** → Temporadas y episodios completos\n"
+            "• `/buscar <nombre>` → Buscador unificado **CompucaliTV + AnimeYT**\n"
+            "• `/anime <nombre>` → Buscar directo en **AnimeYT**\n"
+            "• Envía el **enlace de una serie/donghua** → Temporadas, capítulos y botón 🔔 Seguir estrenos\n"
             "• `/leech <url>` → Descargar enlace directo sin recomprimir\n"
             "• `/unzip <ruta|url> [clave]` o `/extract` → Descomprimir `.zip/.rar/.7z` (multiparte y contraseña)\n"
             "• `/ls` → Explorar workspace del servidor y gestionar archivos\n"
             "• `/auto` → Modo Lotes automático con tu preset guardado\n"
             "• `/canal <id|@canal|aqui>` → Enviar resultados directo a un grupo o canal\n"
-            "• `/canales [url]` → Seguir canales en vivo con DVR automático\n"
+            "• `/canales [url]` y `/seguir <url>` → Seguir canales en vivo o series en emisión\n"
             "• `/mediainfo` y `/ss [hd]` → Ficha técnica y capturas (responde a un video)\n"
             "• `/setthumb` / `/delthumb` · `/setwatermark` / `/delwatermark`\n"
             "• `/queue` · `/stats` · `/id`"
@@ -451,34 +456,101 @@ def register_user_handlers(
                 clean = p.lower().rstrip("p")
                 if clean.isdigit() and int(clean) in {360, 480, 720, 1080, 1440, 2160}:
                     max_h = int(clean)
+            watch_kind = "series" if is_series_watch_url(url) else "live"
             rec = await db.add_watched_channel(
                 user_id=message.from_user.id,
                 chat_id=message.chat.id,
                 channel_url=url,
                 post_action=post_action,
                 max_height=max_h,
+                watch_kind=watch_kind,
             )
+            init_note = ""
+            if watch_kind == "series" and live_monitor is not None:
+                with contextlib.suppress(Exception):
+                    _, init_msg = await live_monitor.check_channel_now(rec.id)
+                    init_note = f"\n{init_msg}"
+            kind_lbl = "📺 **Serie añadida a vigilancia de estrenos:**" if watch_kind == "series" else "📡 **Canal añadido a vigilancia en vivo:**"
             await safe_reply_text(
                 message,
-                f"📡 **Canal añadido a vigilancia en vivo:** `{safe_code(rec.channel_url, 120)}`\n"
-                f"• **Acción al terminar:** `{'Comprimir' if rec.post_action == 'compress' else 'Subir tal cual'}`",
+                f"{kind_lbl} `{safe_code(rec.channel_url, 120)}`\n"
+                f"• **Acción al detectar:** `{'Comprimir' if rec.post_action == 'compress' else 'Leech (tal cual)'}`{init_note}",
+                disable_web_page_preview=True,
             )
 
         channels = await db.list_watched_channels(user_id=message.from_user.id)
         if not channels:
             await message.reply_text(
-                "📡 **Canales en Vivo (/canales)**\n"
+                "📡 **Canales y Series Seguidos (/canales · /seguir)**\n"
                 f"`{DIVIDER}`\n"
-                "No sigues ningún canal todavía.\n"
-                "Uso: `/canales https://twitch.tv/usuario [compress] [720p]`"
+                "No sigues ningún canal o serie todavía.\n"
+                "• En vivo: `/canales https://twitch.tv/usuario [compress] [720p]`\n"
+                "• Series/Anime: `/seguir https://... [compress] [720p]`"
             )
             return
 
         await safe_reply_text(
             message,
-            f"📡 **Canales Seguidos ({len(channels)})**\n`{DIVIDER}`\n"
-            "Toca un canal para pausar/activar, cambiar acción o comprobar ahora:",
+            f"📡 **Canales y Series Seguidos ({len(channels)})**\n`{DIVIDER}`\n"
+            "🔴 En vivo · 📺 Serie/Anime — Toca para pausar/activar, cambiar acción o comprobar ahora:",
             reply_markup=build_channels_keyboard(channels),
+            disable_web_page_preview=True,
+        )
+
+    @app.on_message(filters.command("seguir"))
+    async def cmd_seguir(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        assert message.from_user is not None
+        parts = (message.text or "").split()[1:]
+        if not parts or not parts[0].startswith(("http://", "https://")):
+            channels = await db.list_watched_channels(user_id=message.from_user.id, watch_kind="series")
+            if not channels:
+                await message.reply_text(
+                    "📺 **Seguimiento Automático de Series y Anime (/seguir)**\n"
+                    f"`{DIVIDER}`\n"
+                    "Envía el enlace de la página de capítulos y te enviaré automáticamente cada estreno nuevo.\n\n"
+                    "Uso: `/seguir <url_serie> [compress] [720p]`"
+                )
+                return
+            await safe_reply_text(
+                message,
+                f"📺 **Series y Animes Seguidos ({len(channels)})**\n`{DIVIDER}`\n"
+                "Usa `/seguir <url> [compress] [720p]` para añadir otra o toca abajo para gestionar:",
+                reply_markup=build_channels_keyboard(channels),
+                disable_web_page_preview=True,
+            )
+            return
+
+        url = parts[0].strip()
+        post_action = "compress" if any(p.lower() in {"comp", "compress", "comprimir"} for p in parts[1:]) else "raw"
+        max_h = None
+        for p in parts[1:]:
+            clean = p.lower().rstrip("p")
+            if clean.isdigit() and int(clean) in {360, 480, 720, 1080, 1440, 2160}:
+                max_h = int(clean)
+
+        rec = await db.add_watched_channel(
+            user_id=message.from_user.id,
+            chat_id=message.chat.id,
+            channel_url=url,
+            post_action=post_action,
+            max_height=max_h,
+            watch_kind="series",
+        )
+        init_note = ""
+        if live_monitor is not None:
+            with contextlib.suppress(Exception):
+                _, init_msg = await live_monitor.check_channel_now(rec.id)
+                init_note = f"\n{init_msg}"
+        await safe_reply_text(
+            message,
+            f"🔔 **Serie añadida a estrenos automáticos**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **URL:** `{safe_code(rec.channel_url, 110)}`\n"
+            f"└ **Acción:** `{'🎬 Comprimir' if rec.post_action == 'compress' else '⚡ Leech'}`"
+            + (f" · `{rec.max_height}p`" if rec.max_height else "")
+            + init_note,
             disable_web_page_preview=True,
         )
 
@@ -883,9 +955,23 @@ def register_user_handlers(
             )
 
         queued_positions: list[int] = []
+        poster_url = str(ctx.get("poster_url") or "")
+        overview = str(ctx.get("overview") or "")
+        year = str(ctx.get("year") or "")
+        rating = str(ctx.get("rating") or "")
+        source_site = str(ctx.get("source_site") or "")
         for idx, ep in enumerate(episodes):
             sub_id = secrets.token_hex(4)
             target_name = ep.formatted_filename("mp4")
+            ep_meta = {
+                "title": catalog.series_title,
+                "season": int(ep.season or 1),
+                "episode": int(ep.episode or 0),
+                "year": year,
+                "rating": rating,
+                "overview": overview,
+                "source_site": source_site,
+            }
             pos = await queue_mgr.enqueue(
                 CompressionJob(
                     job_id=sub_id,
@@ -904,6 +990,8 @@ def register_user_handlers(
                     dedup_key=make_canonical_item_key(ep.url),
                     batch_id=batch_id,
                     batch_index=idx,
+                    poster_url=poster_url,
+                    media_meta=ep_meta,
                 )
             )
             queued_positions.append(pos)
@@ -944,6 +1032,12 @@ def register_user_handlers(
         opts: CompressionOptions,
         catalog: SeriesCatalog,
         source_url: str = "",
+        *,
+        poster_url: str = "",
+        overview: str = "",
+        year: str = "",
+        rating: str = "",
+        source_site: str = "",
     ) -> None:
         s_job_id = secrets.token_hex(4)
         pending_series[s_job_id] = {
@@ -959,6 +1053,11 @@ def register_user_handlers(
             "select_mode": False,
             "selected_by_season": {},
             "defer_upload": False,
+            "poster_url": poster_url,
+            "overview": overview,
+            "year": year,
+            "rating": rating,
+            "source_site": source_site,
         }
         txt, kb = _series_home_payload(s_job_id, pending_series[s_job_id])
         await safe_edit_text(
@@ -1153,7 +1252,9 @@ def register_user_handlers(
         chat_id: int,
         opts: CompressionOptions,
         wait_msg: Message | None = None,
+        hint_meta: dict[str, Any] | None = None,
     ) -> None:
+        meta_hint = dict(hint_meta or {})
         likely_series = (
             is_likely_series_url(url)
             and not is_torrent_url(url)
@@ -1181,13 +1282,32 @@ def register_user_handlers(
                 catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
                 if catalog and catalog.seasons:
                     await _present_series_catalog(
-                        wait, user_id, user_label, chat_id, opts, catalog, source_url=url
+                        wait,
+                        user_id,
+                        user_label,
+                        chat_id,
+                        opts,
+                        catalog,
+                        source_url=url,
+                        poster_url=str(meta_hint.get("poster_url") or ""),
+                        overview=str(meta_hint.get("overview") or ""),
+                        year=str(meta_hint.get("year") or ""),
+                        rating=str(meta_hint.get("rating") or ""),
+                        source_site=str(meta_hint.get("source_site") or ""),
                     )
                     return
 
         if is_animeyt_url(url) and fetch_animeyt_post is not None:
             with contextlib.suppress(Exception):
                 ayt_post = await fetch_animeyt_post(url, follow_single_movie=True)
+                if ayt_post is not None:
+                    if not meta_hint.get("poster_url") and getattr(ayt_post, "poster_url", ""):
+                        meta_hint["poster_url"] = ayt_post.poster_url
+                    if not meta_hint.get("overview") and getattr(ayt_post, "overview", ""):
+                        meta_hint["overview"] = ayt_post.overview
+                    if not meta_hint.get("year") and getattr(ayt_post, "year", ""):
+                        meta_hint["year"] = ayt_post.year
+                    meta_hint.setdefault("source_site", "animeyt")
                 if (
                     ayt_post is not None
                     and ayt_post.episodes
@@ -1198,7 +1318,18 @@ def register_user_handlers(
                     ayt_catalog = build_animeyt_series_catalog(ayt_post)
                     if ayt_catalog and ayt_catalog.seasons:
                         await _present_series_catalog(
-                            wait, user_id, user_label, chat_id, opts, ayt_catalog, source_url=url
+                            wait,
+                            user_id,
+                            user_label,
+                            chat_id,
+                            opts,
+                            ayt_catalog,
+                            source_url=url,
+                            poster_url=str(meta_hint.get("poster_url") or ""),
+                            overview=str(meta_hint.get("overview") or ""),
+                            year=str(meta_hint.get("year") or ""),
+                            rating=str(meta_hint.get("rating") or ""),
+                            source_site="animeyt",
                         )
                         return
 
@@ -1291,6 +1422,11 @@ def register_user_handlers(
             "audio_lang": default_audio_lang,
             "options": opts,
             "dedup_key": make_canonical_item_key(url, probe.media_id, probe.extractor_key),
+            "poster_url": str(getattr(probe, "poster_url", "") or meta_hint.get("poster_url") or ""),
+            "overview": str(getattr(probe, "overview", "") or meta_hint.get("overview") or ""),
+            "year": str(getattr(probe, "year", "") or meta_hint.get("year") or ""),
+            "rating": str(meta_hint.get("rating") or ""),
+            "source_site": str(meta_hint.get("source_site") or probe.extractor_key or ""),
         }
 
         if is_non_video:
@@ -1403,6 +1539,74 @@ def register_user_handlers(
             disable_web_page_preview=True,
         )
 
+    def _format_unified_search_summary(
+        query_text: str,
+        items: list[UnifiedSearchItem],
+        active_source: str = "all",
+        page: int = 0,
+        per_page: int = 6,
+    ) -> str:
+        filtered = items if active_source == "all" else [it for it in items if it.source_site == active_source]
+        total = len(filtered)
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        safe_page = max(0, min(page, total_pages - 1))
+        start = safe_page * per_page
+        page_items = filtered[start : start + per_page]
+        src_lbl = {"all": "Todo (Cine y Anime)", "compucalitv": "CompucaliTV", "animeyt": "AnimeYT"}.get(active_source, "Todo")
+        lines = [
+            "🔎 **Buscador Unificado**",
+            f"`{DIVIDER}`",
+            f"├ **Consulta:** `{safe_code(query_text, 48)}`",
+            f"├ **Fuente:** `{src_lbl}` · **Resultados:** `{total}`",
+            "└ **Selecciona un título para ver calidades o capítulos:**",
+        ]
+        for idx, item in enumerate(page_items, start=start + 1):
+            meta_parts: list[str] = [item.site_label]
+            if item.year:
+                meta_parts.append(item.year)
+            if item.rating and item.rating != "0":
+                meta_parts.append(f"⭐ {item.rating}")
+            lines.append(f"`{idx}.` {item.site_badge} `{safe_code(item.title, 48)}` ({' · '.join(meta_parts)})")
+        return "\n".join(lines)
+
+    async def _run_unified_search(message: Message, query_text: str) -> None:
+        assert message.from_user is not None
+        clean_q = " ".join(query_text.split()).strip()
+        if len(clean_q) < 2:
+            await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar.")
+            return
+        wait = await safe_reply_text(
+            message,
+            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV y AnimeYT...**",
+        )
+        items = await search_unified(clean_q, source="all", limit=24)
+        if not items:
+            await safe_edit_text(
+                wait,
+                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV ni AnimeYT.\n"
+                "Prueba con una palabra clave más corta o el título original.",
+            )
+            return
+        if len(pending_unified_searches) > 80:
+            for old_k in list(pending_unified_searches.keys())[:20]:
+                pending_unified_searches.pop(old_k, None)
+        search_id = secrets.token_hex(4)
+        pending_unified_searches[search_id] = {
+            "user_id": message.from_user.id,
+            "user_label": _user_label(message),
+            "chat_id": message.chat.id,
+            "query": clean_q,
+            "items": items,
+            "source": "all",
+            "page": 0,
+        }
+        await safe_edit_text(
+            wait,
+            _format_unified_search_summary(clean_q, items, "all", page=0),
+            reply_markup=build_unified_search_keyboard(search_id, items, active_source="all", page=0),
+            disable_web_page_preview=True,
+        )
+
     @app.on_message(filters.command(["buscar", "search", "compucali", "pelicula"]))
     async def cmd_buscar(_client: Client, message: Message) -> None:
         if not await _authorized(message):
@@ -1413,14 +1617,14 @@ def register_user_handlers(
             awaiting_search_users.add(message.from_user.id)
             await safe_reply_text(
                 message,
-                "🔎 **Buscador CompucaliTV**\n"
+                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT)**\n"
                 f"`{DIVIDER}`\n"
                 "Envíame ahora el **nombre de la película, serie o anime** que quieres buscar "
                 "(o usa `/buscar nombre`, `/cancel` para cancelar).",
             )
             return
         awaiting_search_users.discard(message.from_user.id)
-        await _run_compucali_search(message, parts[1].strip())
+        await _run_unified_search(message, parts[1].strip())
 
     def _format_anime_search_summary(
         query_text: str,
@@ -1509,7 +1713,7 @@ def register_user_handlers(
         filters.text
         & ~filters.command(
             [
-                "start", "help", "id", "stats", "queue", "auto", "canal", "canales",
+                "start", "help", "id", "stats", "queue", "auto", "canal", "canales", "seguir",
                 "buscar", "search", "compucali", "pelicula", "anime", "animet", "animeyt",
                 "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
@@ -1614,7 +1818,7 @@ def register_user_handlers(
                 return
             if uid in awaiting_search_users:
                 awaiting_search_users.discard(uid)
-                await _run_compucali_search(message, text)
+                await _run_unified_search(message, text)
                 return
             if (
                 getattr(message.chat, "type", None) == ChatType.PRIVATE
@@ -1622,7 +1826,7 @@ def register_user_handlers(
                 and not text.startswith("/")
                 and text.lower() not in {"hola", "ok", "vale", "si", "sí", "no", "gracias", "buenas"}
             ):
-                await _run_compucali_search(message, text)
+                await _run_unified_search(message, text)
             return
 
         awaiting_search_users.discard(message.from_user.id)
@@ -1705,6 +1909,87 @@ def register_user_handlers(
                 ctx["chat_id"],
                 opts,
                 wait_msg=query.message,
+                hint_meta={
+                    "poster_url": getattr(chosen, "poster_url", ""),
+                    "overview": getattr(chosen, "overview", ""),
+                    "year": getattr(chosen, "year", ""),
+                    "rating": getattr(chosen, "rating", ""),
+                    "source_site": "compucalitv",
+                },
+            )
+            return
+
+    @app.on_callback_query(filters.regex(r"^uni:"))
+    async def cb_unified_search(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            return
+        action, search_id = parts[1], parts[2]
+        ctx = pending_unified_searches.get(search_id)
+        if not ctx:
+            await query.answer("Búsqueda expirada. Usa /buscar de nuevo.", show_alert=True)
+            return
+        if action == "noop":
+            await query.answer()
+            return
+        if action == "cancel":
+            pending_unified_searches.pop(search_id, None)
+            await safe_edit_text(query.message, "❌ Búsqueda cerrada.")
+            await query.answer()
+            return
+        items: list[UnifiedSearchItem] = ctx["items"]
+        if action == "flt" and len(parts) > 3:
+            ctx["source"] = parts[3]
+            ctx["page"] = 0
+            await safe_edit_text(
+                query.message,
+                _format_unified_search_summary(ctx["query"], items, ctx["source"], page=0),
+                reply_markup=build_unified_search_keyboard(
+                    search_id, items, active_source=ctx["source"], page=0
+                ),
+                disable_web_page_preview=True,
+            )
+            await query.answer()
+            return
+        if action == "pg" and len(parts) > 3 and parts[3].isdigit():
+            ctx["page"] = int(parts[3])
+            await safe_edit_text(
+                query.message,
+                _format_unified_search_summary(ctx["query"], items, ctx["source"], page=ctx["page"]),
+                reply_markup=build_unified_search_keyboard(
+                    search_id, items, active_source=ctx["source"], page=ctx["page"]
+                ),
+                disable_web_page_preview=True,
+            )
+            await query.answer()
+            return
+        if action == "pick" and len(parts) > 3:
+            item_id = parts[3]
+            chosen = next((it for it in items if it.item_id == item_id), None)
+            if chosen is None:
+                await query.answer("Resultado no encontrado.", show_alert=True)
+                return
+            pending_unified_searches.pop(search_id, None)
+            await query.answer(f"Abriendo {chosen.title[:32]}...")
+            opts = await _load_user_opts(ctx["user_id"])
+            await _analyze_and_present_url(
+                query.message,
+                chosen.url,
+                ctx["user_id"],
+                ctx["user_label"],
+                ctx["chat_id"],
+                opts,
+                wait_msg=query.message,
+                hint_meta={
+                    "poster_url": chosen.poster_url,
+                    "overview": chosen.overview,
+                    "year": chosen.year,
+                    "rating": chosen.rating,
+                    "source_site": chosen.source_site,
+                },
             )
             return
 
@@ -1772,7 +2057,7 @@ def register_user_handlers(
             awaiting_search_users.add(query.from_user.id)
             await safe_reply_text(
                 query.message,
-                "🔎 **Buscador CompucaliTV**\n"
+                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT)**\n"
                 f"`{DIVIDER}`\n"
                 "Envíame ahora el **nombre de la película, serie o anime** que quieres buscar "
                 "(o usa `/buscar nombre`, `/cancel` para cancelar).",
@@ -2049,6 +2334,15 @@ def register_user_handlers(
             action_kind=akind,
             try_dvr=is_live,
             dedup_key=ctx["dedup_key"],
+            poster_url=str(ctx.get("poster_url") or ""),
+            media_meta={
+                "title": str(ctx.get("title") or safe_title),
+                "year": str(ctx.get("year") or ""),
+                "rating": str(ctx.get("rating") or ""),
+                "overview": str(ctx.get("overview") or ""),
+                "audio_lang": selected_alang,
+                "source_site": str(ctx.get("source_site") or ctx.get("extractor_key") or ""),
+            },
         )
         pos = await queue_mgr.enqueue(job)
         clean_title_lbl = safe_code(job_filename if is_non_video else safe_title, 44, fallback="archivo")
@@ -2183,6 +2477,44 @@ def register_user_handlers(
             awaiting_series_selection.pop(query.from_user.id, None)
             await _render_series_home()
             await query.answer()
+            return
+
+        if action == "watch":
+            watch_url = str(ctx.get("source_url") or catalog.series_url or "").strip()
+            if not watch_url.startswith(("http://", "https://")):
+                await query.answer("URL no válida para seguimiento.", show_alert=True)
+                return
+            all_eps = sorted(
+                [ep for sea in catalog.seasons for ep in sea.episodes],
+                key=lambda e: (int(e.season or 1) * 10000 + int(e.episode or 0), e.url),
+            )
+            latest_ord = 0
+            latest_tag = ""
+            if all_eps:
+                top_ep = all_eps[-1]
+                latest_ord = max(0, int(top_ep.season or 1)) * 10000 + max(0, int(top_ep.episode or 0))
+                latest_tag = f"T{top_ep.season:02d}E{top_ep.episode:02d}"
+            rec = await db.add_watched_channel(
+                user_id=ctx["user_id"],
+                chat_id=ctx["chat_id"],
+                channel_url=watch_url,
+                channel_name=catalog.series_title,
+                post_action=cur_action,
+                max_height=cur_height if cur_height > 0 else None,
+                watch_kind="series",
+                last_episode_num=latest_ord,
+                last_live_id=latest_tag,
+            )
+            await safe_reply_text(
+                query.message,
+                f"🔔 **Siguiendo estrenos de `{safe_code(rec.channel_name or catalog.series_title, 48)}`**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Último capítulo registrado:** `{latest_tag or 'Pendiente'}`\n"
+                f"├ **Acción automática:** `{'🎬 Comprimir' if rec.post_action == 'compress' else '⚡ Leech'}`\n"
+                f"└ Te avisaré y encolaré cada nuevo capítulo apenas salga (gestiona con `/seguir` o `/canales`).",
+                disable_web_page_preview=True,
+            )
+            await query.answer("🔔 Serie añadida a estrenos automáticos.")
             return
 
         if action == "rescan":
@@ -2426,6 +2758,16 @@ def register_user_handlers(
                     download_cookies=list(catalog.cookies),
                     action_kind=cur_action,
                     dedup_key=make_canonical_item_key(ep.url),
+                    poster_url=str(ctx.get("poster_url") or ""),
+                    media_meta={
+                        "title": catalog.series_title,
+                        "season": int(ep.season or 1),
+                        "episode": int(ep.episode or 0),
+                        "year": str(ctx.get("year") or ""),
+                        "rating": str(ctx.get("rating") or ""),
+                        "overview": str(ctx.get("overview") or ""),
+                        "source_site": str(ctx.get("source_site") or ""),
+                    },
                 )
             )
             await safe_edit_text(
@@ -2461,6 +2803,16 @@ def register_user_handlers(
                     download_cookies=list(catalog.cookies),
                     action_kind=akind,
                     dedup_key=make_canonical_item_key(cur_ep.url),
+                    poster_url=str(ctx.get("poster_url") or ""),
+                    media_meta={
+                        "title": catalog.series_title,
+                        "season": int(cur_ep.season or 1),
+                        "episode": int(cur_ep.episode or 0),
+                        "year": str(ctx.get("year") or ""),
+                        "rating": str(ctx.get("rating") or ""),
+                        "overview": str(ctx.get("overview") or ""),
+                        "source_site": str(ctx.get("source_site") or ""),
+                    },
                 )
             )
             mode_lbl = "Comprimir" if akind == "compress" else "Leech"

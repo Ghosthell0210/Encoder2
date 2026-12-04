@@ -134,6 +134,9 @@ class WatchedChannelRecord:
     last_live_id: str
     last_checked_at: int
     created_at: int
+    watch_kind: str = "live"  # "live" | "series"
+    last_episode_num: int = 0
+    audio_lang: str = ""
 
 
 @dataclass(slots=True)
@@ -229,8 +232,13 @@ class Database:
                 last_live_id TEXT NOT NULL DEFAULT '',
                 last_checked_at INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
-                UNIQUE(user_id, channel_url)
+                watch_kind TEXT NOT NULL DEFAULT 'live',
+                last_episode_num INTEGER NOT NULL DEFAULT 0,
+                audio_lang TEXT NOT NULL DEFAULT ''
             );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_watched_channels_user_url
+                ON watched_channels(user_id, channel_url);
 
             CREATE TABLE IF NOT EXISTS processed_history (
                 item_key TEXT PRIMARY KEY,
@@ -240,10 +248,19 @@ class Database:
                 action_kind TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS queue_jobs (
+                job_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             """
         )
 
         await self._migrate_users_table()
+        await self._migrate_watched_channels_table()
 
         await self._conn.execute(
             """
@@ -294,6 +311,19 @@ class Database:
             "watermark_pos": "ALTER TABLE users ADD COLUMN watermark_pos TEXT NOT NULL DEFAULT 'br';",
             "output_channel_id": "ALTER TABLE users ADD COLUMN output_channel_id INTEGER;",
             "output_channel_title": "ALTER TABLE users ADD COLUMN output_channel_title TEXT NOT NULL DEFAULT '';",
+        }
+        for col, sql in migrations.items():
+            if col not in existing:
+                await self._conn.execute(sql)
+
+    async def _migrate_watched_channels_table(self) -> None:
+        async with self.conn.execute("PRAGMA table_info(watched_channels);") as cursor:
+            existing = {str(r["name"]) for r in await cursor.fetchall()}
+
+        migrations = {
+            "watch_kind": "ALTER TABLE watched_channels ADD COLUMN watch_kind TEXT NOT NULL DEFAULT 'live';",
+            "last_episode_num": "ALTER TABLE watched_channels ADD COLUMN last_episode_num INTEGER NOT NULL DEFAULT 0;",
+            "audio_lang": "ALTER TABLE watched_channels ADD COLUMN audio_lang TEXT NOT NULL DEFAULT '';",
         }
         for col, sql in migrations.items():
             if col not in existing:
@@ -725,6 +755,7 @@ class Database:
 
     @staticmethod
     def _row_to_channel(r: aiosqlite.Row) -> WatchedChannelRecord:
+        keys = set(r.keys()) if hasattr(r, "keys") else set()
         return WatchedChannelRecord(
             id=int(r["id"]),
             user_id=int(r["user_id"]),
@@ -737,6 +768,9 @@ class Database:
             last_live_id=str(r["last_live_id"] or ""),
             last_checked_at=int(r["last_checked_at"] or 0),
             created_at=int(r["created_at"]),
+            watch_kind=str(r["watch_kind"] or "live") if "watch_kind" in keys else "live",
+            last_episode_num=int(r["last_episode_num"] or 0) if "last_episode_num" in keys else 0,
+            audio_lang=str(r["audio_lang"] or "") if "audio_lang" in keys else "",
         )
 
     async def add_watched_channel(
@@ -747,24 +781,47 @@ class Database:
         channel_name: str = "",
         post_action: str = "raw",
         max_height: int | None = None,
+        *,
+        watch_kind: str = "live",
+        last_episode_num: int = 0,
+        last_live_id: str = "",
+        audio_lang: str = "",
     ) -> WatchedChannelRecord:
         clean_url = channel_url.strip()
         clean_action = "compress" if post_action == "compress" else "raw"
+        clean_kind = "series" if watch_kind == "series" else "live"
         now = int(time.time())
         await self.conn.execute(
             """
             INSERT INTO watched_channels (
                 user_id, chat_id, channel_url, channel_name,
-                post_action, max_height, enabled, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                post_action, max_height, enabled, last_live_id, created_at,
+                watch_kind, last_episode_num, audio_lang
+            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, channel_url) DO UPDATE SET
                 chat_id = excluded.chat_id,
                 channel_name = CASE WHEN excluded.channel_name != '' THEN excluded.channel_name ELSE watched_channels.channel_name END,
                 post_action = excluded.post_action,
                 max_height = excluded.max_height,
+                watch_kind = excluded.watch_kind,
+                last_live_id = CASE WHEN excluded.last_live_id != '' THEN excluded.last_live_id ELSE watched_channels.last_live_id END,
+                last_episode_num = CASE WHEN excluded.last_episode_num > watched_channels.last_episode_num THEN excluded.last_episode_num ELSE watched_channels.last_episode_num END,
+                audio_lang = CASE WHEN excluded.audio_lang != '' THEN excluded.audio_lang ELSE watched_channels.audio_lang END,
                 enabled = 1;
             """,
-            (user_id, chat_id, clean_url, channel_name.strip()[:80], clean_action, max_height, now),
+            (
+                user_id,
+                chat_id,
+                clean_url,
+                channel_name.strip()[:80],
+                clean_action,
+                max_height,
+                last_live_id.strip()[:120],
+                now,
+                clean_kind,
+                max(0, int(last_episode_num)),
+                audio_lang.strip()[:16],
+            ),
         )
         await self._conn.commit()
         async with self.conn.execute(
@@ -779,6 +836,7 @@ class Database:
         self,
         user_id: int | None = None,
         only_enabled: bool = False,
+        watch_kind: str | None = None,
     ) -> list[WatchedChannelRecord]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -787,6 +845,9 @@ class Database:
             params.append(user_id)
         if only_enabled:
             clauses.append("enabled = 1")
+        if watch_kind in {"live", "series"}:
+            clauses.append("watch_kind = ?")
+            params.append(watch_kind)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         async with self.conn.execute(
             f"SELECT * FROM watched_channels {where} ORDER BY id ASC;",
@@ -838,6 +899,7 @@ class Database:
         channel_id: int,
         last_live_id: str | None = None,
         channel_name: str | None = None,
+        last_episode_num: int | None = None,
     ) -> None:
         now = int(time.time())
         sets = ["last_checked_at = ?"]
@@ -848,6 +910,9 @@ class Database:
         if channel_name:
             sets.append("channel_name = ?")
             params.append(channel_name.strip()[:80])
+        if last_episode_num is not None:
+            sets.append("last_episode_num = ?")
+            params.append(max(0, int(last_episode_num)))
         params.append(channel_id)
         await self.conn.execute(
             f"UPDATE watched_channels SET {', '.join(sets)} WHERE id = ?;",
@@ -921,3 +986,59 @@ class Database:
         cursor = await self.conn.execute("DELETE FROM processed_history;")
         await self._conn.commit()
         return cursor.rowcount
+
+    async def upsert_queued_job(
+        self,
+        job_id: str,
+        payload: dict[str, Any],
+        *,
+        status: str = "pending",
+    ) -> None:
+        now = int(time.time())
+        raw_json = json.dumps(payload, ensure_ascii=False)
+        await self.conn.execute(
+            """
+            INSERT INTO queue_jobs (job_id, payload_json, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                status = excluded.status,
+                updated_at = excluded.updated_at;
+            """,
+            (job_id, raw_json, status, now, now),
+        )
+        await self._conn.commit()
+
+    async def mark_queued_job_status(self, job_id: str, status: str) -> None:
+        await self.conn.execute(
+            "UPDATE queue_jobs SET status = ?, updated_at = ? WHERE job_id = ?;",
+            (status, int(time.time()), job_id),
+        )
+        await self._conn.commit()
+
+    async def delete_queued_job(self, job_id: str) -> None:
+        await self.conn.execute("DELETE FROM queue_jobs WHERE job_id = ?;", (job_id,))
+        await self._conn.commit()
+
+    async def list_queued_jobs(self) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT job_id, payload_json, status, created_at FROM queue_jobs ORDER BY created_at ASC;"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                data = json.loads(str(r["payload_json"]))
+                if isinstance(data, dict):
+                    data.setdefault("job_id", str(r["job_id"]))
+                    data["_db_status"] = str(r["status"] or "pending")
+                    out.append(data)
+            except json.JSONDecodeError:
+                continue
+        return out
+
+    async def clear_queued_jobs(self) -> int:
+        cursor = await self.conn.execute("DELETE FROM queue_jobs;")
+        await self._conn.commit()
+        return cursor.rowcount
+

@@ -68,6 +68,7 @@ from core.uploader import (
     upload_to_gofile,
 )
 from core.user_session import UserSessionManager
+from core.web_sniffer import _validate_external_url
 
 logger = logging.getLogger("hydrocompress.queue")
 
@@ -165,6 +166,134 @@ class CompressionJob:
     ffmpeg_pid: int | None = None
     batch_id: str = ""
     batch_index: int = 0
+    poster_url: str = ""
+    media_meta: dict[str, Any] = field(default_factory=dict)
+    source_chat_id: int = 0
+    source_message_id: int = 0
+
+
+_AUDIO_LABELS = {
+    "sub": "Sub Español",
+    "lat": "Latino",
+    "cast": "Castellano",
+}
+
+
+async def _download_poster_thumb(poster_url: str, dest_path: Path) -> Path | None:
+    """Descarga una carátula remota y la normaliza a JPEG <=320px compatible con Telegram."""
+    clean_u = (poster_url or "").strip()
+    if not clean_u.startswith(("http://", "https://")):
+        return None
+    try:
+        import aiohttp
+
+        safe_u = _validate_external_url(clean_u)
+        raw_path = dest_path.with_suffix(".raw_img")
+        timeout = aiohttp.ClientTimeout(total=12)
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            async with sess.get(
+                safe_u,
+                headers={"User-Agent": "Mozilla/5.0 Chrome/131.0.0.0"},
+                allow_redirects=True,
+            ) as resp:
+                if resp.status >= 400:
+                    return None
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype and not ctype.startswith("image/"):
+                    return None
+                data = await resp.content.read(5 * 1024 * 1024)
+                if not data or len(data) < 256:
+                    return None
+                raw_path.write_bytes(data)
+
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(raw_path),
+            "-vf",
+            "scale='min(320,iw)':-2",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "4",
+            str(dest_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=15)
+        raw_path.unlink(missing_ok=True)
+        if proc.returncode == 0 and dest_path.is_file() and dest_path.stat().st_size > 0:
+            return dest_path
+        dest_path.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.debug("No se pudo descargar/normalizar carátula %s: %s", clean_u[:80], exc)
+    return None
+
+
+def _build_delivery_caption(
+    job: CompressionJob,
+    *,
+    action_label: str,
+    res_lbl: str,
+    in_size: int,
+    out_size: int,
+    elapsed: float,
+    output_path: Path,
+) -> str:
+    """Construye caption enriquecido para canales/usuarios usando metadatos curados si existen."""
+    saved_pct = ((in_size - out_size) / in_size * 100.0) if in_size > 0 and out_size <= in_size else 0.0
+    is_doc = is_non_video_file(job.filename, str(output_path))
+    meta = job.media_meta or {}
+
+    title_raw = str(meta.get("title") or "").strip()
+    season = int(meta.get("season") or 0) if str(meta.get("season") or "").isdigit() else 0
+    episode = int(meta.get("episode") or 0) if str(meta.get("episode") or "").isdigit() else 0
+    year = str(meta.get("year") or "").strip()
+    rating = str(meta.get("rating") or "").strip()
+    audio_code = str(meta.get("audio_lang") or job.download_audio_lang or "").strip().lower()
+    audio_lbl = _AUDIO_LABELS.get(audio_code, audio_code.upper() if audio_code else "")
+    overview = " ".join(str(meta.get("overview") or "").split()).strip()
+
+    if title_raw:
+        ep_tag = f" · S{season or 1:02d}E{episode:02d}" if episode > 0 else ""
+        yr_tag = f" ({year})" if (year and year not in title_raw) else ""
+        header = f"🎬 **{safe_code(title_raw, 56)}{yr_tag}{ep_tag}**"
+    else:
+        header = f"✅ **{safe_code(job.filename, 64)}**"
+
+    lines: list[str] = [header]
+    if title_raw and job.filename:
+        lines.append(f"• **Archivo:** `{safe_code(job.filename, 58)}`")
+
+    extra_tags: list[str] = []
+    if audio_lbl:
+        extra_tags.append(f"🔊 {audio_lbl}")
+    if rating and rating != "0":
+        extra_tags.append(f"⭐ {rating}")
+    if extra_tags:
+        lines.append(f"• **Ficha:** `{' · '.join(extra_tags)}`")
+
+    lines.append(f"• **Acción:** `{safe_code(action_label, 80)}`")
+    if is_doc:
+        lines.append("• **Tipo:** `Documento / Archivo`")
+    else:
+        lines.append(f"• **Resolución:** `{safe_code(res_lbl, 28)}`")
+
+    lines.append(
+        f"• **Peso:** `{human_size(in_size)}` → `{human_size(out_size)}` (`-{saved_pct:.1f}%`)"
+    )
+    lines.append(f"• **Tiempo total:** `{human_duration(elapsed)}`")
+
+    if overview:
+        cand_cap = "\n".join(lines)
+        rem = 980 - len(cand_cap)
+        if rem > 48:
+            lines.append(f"• **Sinopsis:** {safe_code(overview, min(220, rem - 16))}")
+
+    return "\n".join(lines)[:1020]
 
 
 @dataclass(slots=True)
@@ -233,6 +362,7 @@ class QueueManager:
         self._workers: list[asyncio.Task[None]] = []
         self._maint_task: asyncio.Task[None] = None  # type: ignore[assignment]
         self._running = False
+        self._shutting_down = False
         self._domain_last_job_end: dict[str, float] = {}
         self._batches: dict[str, BatchState] = {}
 
@@ -292,6 +422,7 @@ class QueueManager:
         logger.debug("QueueManager iniciado con %d worker(s).", len(self._workers))
 
     async def stop(self) -> None:
+        self._shutting_down = True
         self._running = False
         await self.cancel_all()
         for t in self._workers:
@@ -309,6 +440,134 @@ class QueueManager:
                 if item.job_dir is not None:
                     shutil.rmtree(item.job_dir, ignore_errors=True)
         self._batches.clear()
+
+    @staticmethod
+    def _serialize_job(job: CompressionJob) -> dict[str, Any]:
+        src_chat_id = job.source_chat_id
+        src_msg_id = job.source_message_id
+        if job.source_message is not None:
+            if not src_chat_id and getattr(job.source_message, "chat", None) is not None:
+                src_chat_id = int(getattr(job.source_message.chat, "id", 0) or 0)
+            if not src_msg_id:
+                src_msg_id = int(getattr(job.source_message, "id", 0) or 0)
+        return {
+            "job_id": job.job_id,
+            "user_id": job.user_id,
+            "user_label": job.user_label,
+            "chat_id": job.chat_id,
+            "filename": job.filename,
+            "options": job.options.to_dict(),
+            "source_url": job.source_url,
+            "local_input_path": str(job.local_input_path) if job.local_input_path is not None else "",
+            "download_max_height": job.download_max_height,
+            "download_headers": dict(job.download_headers or {}),
+            "download_audio_lang": job.download_audio_lang,
+            "preserve_filename": bool(job.preserve_filename),
+            "expected_size": int(job.expected_size or 0),
+            "action_kind": job.action_kind,
+            "expect_video": bool(job.expect_video),
+            "try_dvr": bool(job.try_dvr),
+            "dedup_key": job.dedup_key,
+            "poster_url": job.poster_url,
+            "media_meta": dict(job.media_meta or {}),
+            "source_chat_id": int(src_chat_id or 0),
+            "source_message_id": int(src_msg_id or 0),
+            "created_at": float(job.created_at),
+        }
+
+    async def _persist_job(self, job: CompressionJob, status: str = "pending") -> None:
+        if not hasattr(self.db, "upsert_queued_job"):
+            return
+        try:
+            await self.db.upsert_queued_job(job.job_id, self._serialize_job(job), status=status)
+        except Exception as exc:
+            logger.debug("No se pudo persistir trabajo %s en SQLite: %s", job.job_id, exc)
+
+    async def _delete_persisted_job(self, job_id: str) -> None:
+        if not hasattr(self.db, "delete_queued_job"):
+            return
+        with contextlib.suppress(Exception):
+            await self.db.delete_queued_job(job_id)
+
+    async def restore_pending_jobs(self, *, notify_owner: bool = True) -> int:
+        """Restaura trabajos pendientes o interrumpidos tras un reinicio del bot."""
+        if not hasattr(self.db, "list_queued_jobs"):
+            return 0
+        saved = await self.db.list_queued_jobs()
+        if not saved:
+            return 0
+
+        restored = 0
+        for row in saved:
+            jid = str(row.get("job_id") or "").strip()
+            if not jid or jid in self._pending or jid in self._active:
+                continue
+            src_url = str(row.get("source_url") or "").strip()
+            raw_local = str(row.get("local_input_path") or "").strip()
+            local_p = Path(raw_local) if raw_local else None
+            src_chat_id = int(row.get("source_chat_id") or 0)
+            src_msg_id = int(row.get("source_message_id") or 0)
+
+            if local_p is not None and not local_p.is_file():
+                if not src_url and not (src_chat_id and src_msg_id):
+                    await self._delete_persisted_job(jid)
+                    continue
+                local_p = None
+
+            src_msg_obj = None
+            if not src_url and local_p is None:
+                if src_chat_id and src_msg_id and hasattr(self.client, "get_messages"):
+                    try:
+                        fetched = await self.client.get_messages(src_chat_id, src_msg_id)
+                        if fetched and (fetched.video or fetched.document or fetched.animation):
+                            src_msg_obj = fetched
+                    except Exception:
+                        src_msg_obj = None
+                if src_msg_obj is None:
+                    await self._delete_persisted_job(jid)
+                    continue
+
+            opts = CompressionOptions.from_saved_dict(
+                row.get("options") if isinstance(row.get("options"), dict) else None
+            )
+            job = CompressionJob(
+                job_id=jid,
+                user_id=int(row.get("user_id") or self.config.owner_id),
+                user_label=str(row.get("user_label") or "Usuario"),
+                chat_id=int(row.get("chat_id") or self.config.owner_id),
+                status_message=None,
+                filename=str(row.get("filename") or "video.mp4"),
+                options=opts,
+                source_message=src_msg_obj,
+                source_url=src_url,
+                local_input_path=local_p,
+                download_max_height=row.get("download_max_height"),
+                download_headers=dict(row.get("download_headers") or {}),
+                download_audio_lang=str(row.get("download_audio_lang") or ""),
+                preserve_filename=bool(row.get("preserve_filename", False)),
+                expected_size=int(row.get("expected_size") or 0),
+                action_kind=row.get("action_kind") or "compress",
+                expect_video=bool(row.get("expect_video", True)),
+                try_dvr=bool(row.get("try_dvr", False)),
+                dedup_key=str(row.get("dedup_key") or ""),
+                poster_url=str(row.get("poster_url") or ""),
+                media_meta=dict(row.get("media_meta") or {}),
+                source_chat_id=src_chat_id,
+                source_message_id=src_msg_id,
+            )
+            await self.enqueue(job)
+            restored += 1
+
+        if restored > 0 and notify_owner and self.config.owner_id:
+            with contextlib.suppress(Exception):
+                await safe_send_message(
+                    self.client,
+                    self.config.owner_id,
+                    f"♻️ **Cola Restaurada Tras Reinicio**\n`{DIVIDER}`\n"
+                    f"• Se reencolaron automáticamente `{restored}` trabajo(s) pendiente(s).",
+                    disable_web_page_preview=True,
+                )
+        return restored
 
     async def check_and_heal_workers(self) -> list[str]:
         if not self._running:
@@ -331,7 +590,13 @@ class QueueManager:
         return events
 
     async def enqueue(self, job: CompressionJob) -> int:
+        if job.source_message is not None:
+            if not job.source_chat_id and getattr(job.source_message, "chat", None) is not None:
+                job.source_chat_id = int(getattr(job.source_message.chat, "id", 0) or 0)
+            if not job.source_message_id:
+                job.source_message_id = int(getattr(job.source_message, "id", 0) or 0)
         self._pending[job.job_id] = job
+        await self._persist_job(job, status="pending")
         await self._queue.put(job)
         return len(self._pending) + len(self._active)
 
@@ -339,6 +604,8 @@ class QueueManager:
         job = self._active.get(job_id) or self._pending.get(job_id)
         if job is not None:
             job.cancel_event.set()
+            if not self._shutting_down:
+                asyncio.create_task(self._delete_persisted_job(job_id))
             return True
         for batch in self._batches.values():
             for item in batch.items.values():
@@ -367,6 +634,9 @@ class QueueManager:
                     item.job.cancel_event.set()
                     seen_ids.add(item.job.job_id)
                     count += 1
+        if not self._shutting_down:
+            for jid in seen_ids:
+                await self._delete_persisted_job(jid)
         return count
 
     async def cancel_user_jobs(self, user_id: int) -> int:
@@ -385,6 +655,8 @@ class QueueManager:
                     item.job.cancel_event.set()
                     seen_ids.add(item.job.job_id)
                     count += 1
+        for jid in seen_ids:
+            await self._delete_persisted_job(jid)
         return count
 
     def purge_temps(self) -> int:
@@ -420,6 +692,8 @@ class QueueManager:
 
             self._pending.pop(job.job_id, None)
             if job.cancel_event.is_set():
+                if not self._shutting_down:
+                    await self._delete_persisted_job(job.job_id)
                 if job.batch_id:
                     with contextlib.suppress(Exception):
                         await self._mark_batch_item_terminal(
@@ -431,6 +705,9 @@ class QueueManager:
                 continue
 
             self._active[job.job_id] = job
+            if hasattr(self.db, "mark_queued_job_status"):
+                with contextlib.suppress(Exception):
+                    await self.db.mark_queued_job_status(job.job_id, "active")
             try:
                 await self._execute_job(job)
             except asyncio.CancelledError:
@@ -439,6 +716,12 @@ class QueueManager:
                 logger.error("Fallo crítico en worker #%d (job %s): %s", worker_idx, job.job_id, exc, exc_info=True)
             finally:
                 self._active.pop(job.job_id, None)
+                if self._shutting_down:
+                    if hasattr(self.db, "mark_queued_job_status"):
+                        with contextlib.suppress(Exception):
+                            await self.db.mark_queued_job_status(job.job_id, "pending")
+                else:
+                    await self._delete_persisted_job(job.job_id)
                 self._queue.task_done()
 
     def _free_disk_bytes(self) -> int:
@@ -1152,6 +1435,8 @@ class QueueManager:
                             )
                             if dl_thumb:
                                 thumb_path = Path(dl_thumb)
+                    if thumb_path is None and job.poster_url:
+                        thumb_path = await _download_poster_thumb(job.poster_url, job_dir / "poster_thumb.jpg")
                     if thumb_path is None:
                         thumb_path = await generate_thumbnail_frame(
                             input_path, job_dir / "auto_thumb.jpg", info.duration
@@ -1329,7 +1614,7 @@ class QueueManager:
                 assert output_path is not None and output_path.is_file()
                 out_size = output_path.stat().st_size
 
-                # 4) MINIATURA PERSONALIZADA O EXTRAÍDA
+                # 4) MINIATURA PERSONALIZADA, CARÁTULA O EXTRAÍDA
                 custom_thumb_id = await self.db.get_custom_thumb(job.user_id)
                 if custom_thumb_id:
                     with contextlib.suppress(Exception):
@@ -1338,6 +1623,8 @@ class QueueManager:
                         )
                         if dl_thumb:
                             thumb_path = Path(dl_thumb)
+                if thumb_path is None and job.poster_url:
+                    thumb_path = await _download_poster_thumb(job.poster_url, job_dir / "poster_thumb.jpg")
                 if thumb_path is None and output_path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}:
                     thumb_path = await generate_thumbnail_frame(
                         output_path, job_dir / "auto_thumb.jpg", info.duration
@@ -1353,18 +1640,14 @@ class QueueManager:
 
                 # 6) ENTREGA FINAL
                 elapsed = time.monotonic() - t_start
-                saved_pct = ((in_size - out_size) / in_size * 100.0) if in_size > 0 and out_size <= in_size else 0.0
-                if is_non_video_file(job.filename, str(output_path)):
-                    meta_line = "• **Tipo:** `Documento / Archivo`"
-                else:
-                    meta_line = f"• **Resolución:** `{safe_code(res_lbl, 28)}`"
-                caption = (
-                    f"✅ **{safe_code(job.filename, 64)}**\n"
-                    f"• **Acción:** `{safe_code(action_label, 80)}`\n"
-                    f"{meta_line}\n"
-                    f"• **Peso:** `{human_size(in_size)}` → `{human_size(out_size)}` "
-                    f"(`-{saved_pct:.1f}%`)\n"
-                    f"• **Tiempo total:** `{human_duration(elapsed)}`"
+                caption = _build_delivery_caption(
+                    job,
+                    action_label=action_label,
+                    res_lbl=res_lbl,
+                    in_size=in_size,
+                    out_size=out_size,
+                    elapsed=elapsed,
+                    output_path=output_path,
                 )
 
                 active_batch = self._batches.get(job.batch_id) if job.batch_id else None

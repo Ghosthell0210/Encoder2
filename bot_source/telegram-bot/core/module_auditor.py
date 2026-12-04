@@ -15,7 +15,7 @@ from core.archive_tools import resolve_workspace_path
 from core.database import Database
 from core.ffmpeg_bootstrap import _detect_7zz, _detect_ytdlp, has_curl_cffi, has_libtorrent, verify_playwright_readiness
 from core.ffmpeg_engine import is_encoder_available
-from core.host_extractors import identify_file_host
+from core.host_extractors import get_host_health_snapshot, identify_file_host
 from core.series_extractor import SeriesEpisode, parse_series_season_episode
 from core.torrent_downloader import is_magnet_link
 from core.ui_helpers import DIVIDER, safe_code
@@ -80,10 +80,10 @@ def discover_bot_python_files(base_dir: Path) -> list[Path]:
         candidate = base_dir / root_name
         if candidate.is_file():
             files.append(candidate)
-    for sub in ("core", "handlers"):
+    for sub in ("core", "handlers", "sites"):
         sub_dir = base_dir / sub
         if sub_dir.is_dir():
-            for item in sorted(sub_dir.glob("*.py")):
+            for item in sorted(sub_dir.rglob("*.py")):
                 if item.is_file():
                     files.append(item)
     return files
@@ -118,6 +118,7 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
         "  'config', 'core.database', 'core.ffmpeg_bootstrap', 'core.ffmpeg_engine',\n"
         "  'core.media_probe', 'core.media_tools', 'core.archive_tools',\n"
         "  'core.host_extractors', 'core.torrent_downloader', 'core.web_sniffer',\n"
+        "  'core.unified_search', 'sites.registry', 'sites.compucalitv', 'sites.animeyt',\n"
         "  'core.uploader', 'core.queue_manager', 'core.live_monitor',\n"
         "  'core.ui_helpers', 'core.user_session', 'core.module_auditor',\n"
         "  'core.self_healer', 'handlers.user_handlers', 'handlers.admin_handlers',\n"
@@ -223,7 +224,7 @@ class ModuleAuditor:
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ) as cur:
                 tables = {row[0] for row in await cur.fetchall()}
-            required = {"users", "settings", "stats", "watched_channels", "processed_history"}
+            required = {"users", "settings", "stats", "watched_channels", "processed_history", "queue_jobs"}
             missing = sorted(required - tables)
             if missing:
                 return "fail", f"Faltan tablas: {', '.join(missing)}"
@@ -253,6 +254,14 @@ class ModuleAuditor:
                 got = identify_file_host(url)
                 if got != expected:
                     return "fail", f"Router host falló en {expected}: devolvió {got}"
+            health = get_host_health_snapshot()
+            cooling = [
+                f"{h} ({int(v['cooldown_remaining_sec'])}s)"
+                for h, v in health.items()
+                if float(v.get("cooldown_remaining_sec", 0.0)) > 0
+            ]
+            if cooling:
+                return "warn", f"Hosts en enfriamiento temporal: {', '.join(cooling)}"
             return "ok", "GoFile, Pixeldrain, MediaFire, Drive y mirrors OK"
 
         async def chk_downloaders() -> tuple[CheckStatus, str]:

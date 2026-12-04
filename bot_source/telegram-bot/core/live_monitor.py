@@ -1,4 +1,4 @@
-"""Monitor en segundo plano de canales en vivo (/canales) con anti-duplicados."""
+"""Monitor en segundo plano de canales en vivo y series/animes en emisión (/canales, /seguir)."""
 
 from __future__ import annotations
 
@@ -7,21 +7,52 @@ import contextlib
 import logging
 import secrets
 from pathlib import Path
+from typing import Any
 
 from hydrogram import Client
 
 from config import BotConfig
+from core.animeyt import (
+    build_animeyt_series_catalog,
+    fetch_animeyt_post,
+    is_animeyt_url,
+)
+from core.compucalitv import is_compucalitv_series_url
 from core.database import Database, WatchedChannelRecord, make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.queue_manager import ActionKind, CompressionJob, QueueManager
-from core.ui_helpers import DIVIDER, build_live_recording_keyboard, safe_code, safe_send_message
+from core.series_extractor import (
+    SeriesCatalog,
+    SeriesEpisode,
+    extract_series_catalog,
+    is_likely_series_url,
+)
+from core.ui_helpers import (
+    DIVIDER,
+    build_job_cancel_keyboard,
+    build_live_recording_keyboard,
+    safe_code,
+    safe_send_message,
+)
 from core.uploader import probe_channel_live_status
 
 logger = logging.getLogger(__name__)
 
 
+def is_series_watch_url(url: str) -> bool:
+    """Detecta si una URL seguida corresponde a una serie o anime (no a un canal en vivo)."""
+    clean = (url or "").strip()
+    if not clean:
+        return False
+    return bool(
+        is_animeyt_url(clean)
+        or is_compucalitv_series_url(clean)
+        or is_likely_series_url(clean)
+    )
+
+
 class LiveChannelMonitor:
-    """Sondea canales seguidos periódicamente e inicia grabación DVR sin intervención."""
+    """Sondea canales en vivo y series en emisión periódicamente sin intervención."""
 
     def __init__(
         self,
@@ -44,7 +75,7 @@ class LiveChannelMonitor:
         self._running = True
         self._task = asyncio.create_task(self._poll_loop())
         logger.debug(
-            "Monitor de canales en vivo iniciado (intervalo=%ss).",
+            "Monitor de canales y series iniciado (intervalo=%ss).",
             self.config.live_monitor_interval_sec,
         )
 
@@ -79,7 +110,7 @@ class LiveChannelMonitor:
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    logger.warning("Error durante sondeo de canales en vivo", exc_info=True)
+                    logger.warning("Error durante sondeo de canales y series", exc_info=True)
                 await asyncio.sleep(self.config.live_monitor_interval_sec)
         except asyncio.CancelledError:
             return
@@ -96,14 +127,14 @@ class LiveChannelMonitor:
                     if ok:
                         started += 1
                 except Exception as exc:
-                    logger.warning("Fallo comprobando canal %s (%s): %s", ch.id, ch.channel_url, exc)
+                    logger.warning("Fallo comprobando vigilancia %s (%s): %s", ch.id, ch.channel_url, exc)
                 await asyncio.sleep(1.5)
             return started
 
     async def check_channel_now(self, channel_id: int) -> tuple[bool, str]:
         ch = await self.db.get_watched_channel(channel_id)
         if ch is None:
-            return False, "Ese canal seguido no existe."
+            return False, "Ese canal o serie seguido no existe."
         async with self._check_lock:
             return await self._check_single_channel(ch)
 
@@ -126,7 +157,159 @@ class LiveChannelMonitor:
             return f"{stem}.mp4"
         return stem
 
+    @staticmethod
+    def _episode_ordinal(ep: SeriesEpisode) -> int:
+        return max(0, int(ep.season or 1)) * 10000 + max(0, int(ep.episode or 0))
+
+    async def _fetch_series_catalog_for_watch(
+        self, url: str
+    ) -> tuple[SeriesCatalog | None, str, str]:
+        """Devuelve (SeriesCatalog, poster_url, overview) para cualquier URL de serie."""
+        poster_url = ""
+        overview = ""
+        if is_animeyt_url(url):
+            ayt_post = await fetch_animeyt_post(url, follow_single_movie=False)
+            if ayt_post is not None:
+                poster_url = getattr(ayt_post, "poster_url", "") or ""
+                overview = getattr(ayt_post, "overview", "") or ""
+                cat = build_animeyt_series_catalog(ayt_post)
+                return cat, poster_url, overview
+        cat = await extract_series_catalog(url, bin_dir=self.config.bin_dir)
+        return cat, poster_url, overview
+
+    async def _check_single_series(self, ch: WatchedChannelRecord) -> tuple[bool, str]:
+        catalog, poster_url, overview = await self._fetch_series_catalog_for_watch(ch.channel_url)
+        if catalog is None or not catalog.seasons:
+            await self.db.update_channel_check_state(ch.id)
+            return False, "No se encontraron capítulos disponibles todavía en esa serie."
+
+        all_eps: list[SeriesEpisode] = [
+            ep for sea in catalog.seasons for ep in sea.episodes
+        ]
+        if not all_eps:
+            await self.db.update_channel_check_state(ch.id, channel_name=catalog.series_title)
+            return False, "La serie no tiene episodios listados aún."
+
+        all_eps.sort(key=lambda e: (self._episode_ordinal(e), e.url))
+        series_name = (catalog.series_title or ch.channel_name or "Serie").strip()
+        latest_ep = all_eps[-1]
+        latest_ord = self._episode_ordinal(latest_ep)
+        latest_tag = f"T{latest_ep.season:02d}E{latest_ep.episode:02d}"
+
+        if ch.last_episode_num == 0 and not ch.last_live_id:
+            await self.db.update_channel_check_state(
+                ch.id,
+                last_live_id=latest_tag,
+                channel_name=series_name,
+                last_episode_num=latest_ord,
+            )
+            return (
+                False,
+                f"📺 Seguimiento inicializado para `{safe_code(series_name, 48)}` en `{latest_tag}`. "
+                "Te avisaré y descargaré automáticamente desde el próximo capítulo.",
+            )
+
+        candidates: list[tuple[SeriesEpisode, str]] = []
+        for ep in all_eps:
+            if self._episode_ordinal(ep) <= ch.last_episode_num:
+                continue
+            dkey = make_canonical_item_key(ep.url)
+            if await self.db.is_item_processed(dkey) is not None:
+                continue
+            if self.queue_mgr.has_active_dedup_key(dkey):
+                continue
+            candidates.append((ep, dkey))
+
+        if not candidates:
+            await self.db.update_channel_check_state(
+                ch.id,
+                last_live_id=latest_tag,
+                channel_name=series_name,
+                last_episode_num=max(ch.last_episode_num, latest_ord),
+            )
+            return False, f"📺 `{safe_code(series_name, 44)}` sigue al día (`{latest_tag}`)."
+
+        # Limitar ráfaga por sondeo a 3 capítulos nuevos en orden cronológico
+        to_enqueue = candidates[:3]
+        opts = await self._load_user_opts(ch.user_id)
+        if ch.audio_lang:
+            opts.preferred_audio_lang = ch.audio_lang
+        action_kind: ActionKind = "compress" if ch.post_action == "compress" else "leech"
+        post_label = "🎬 Comprimir" if action_kind == "compress" else "⚡ Leech"
+        res_label = f"{ch.max_height}p" if ch.max_height else "Máxima"
+
+        queued_tags: list[str] = []
+        highest_ord = ch.last_episode_num
+        highest_tag = ch.last_live_id
+
+        for ep, dkey in to_enqueue:
+            ep_ord = self._episode_ordinal(ep)
+            ep_tag = f"T{ep.season:02d}E{ep.episode:02d}"
+            job_id = secrets.token_hex(4)
+            target_name = ep.formatted_filename("mp4")
+
+            status_msg = await safe_send_message(
+                self.client,
+                ch.chat_id,
+                f"📺 **Nuevo Estreno Detectado**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Serie:** `{safe_code(series_name, 48)}`\n"
+                f"├ **Capítulo:** `{ep_tag}`\n"
+                f"├ **Calidad:** `{res_label}` · **Acción:** `{post_label}`\n"
+                f"└ **Trabajo:** `{job_id}` · Añadido a la cola...",
+                reply_markup=build_job_cancel_keyboard(job_id),
+                disable_web_page_preview=True,
+            )
+
+            media_meta: dict[str, Any] = {
+                "title": series_name,
+                "season": int(ep.season or 1),
+                "episode": int(ep.episode or 0),
+                "audio_lang": ch.audio_lang or "",
+                "overview": overview,
+                "source_site": "animeyt" if is_animeyt_url(ch.channel_url) else "series",
+            }
+            job = CompressionJob(
+                job_id=job_id,
+                user_id=ch.user_id,
+                user_label=series_name[:28],
+                chat_id=ch.chat_id,
+                status_message=status_msg,
+                filename=target_name,
+                preserve_filename=True,
+                options=opts,
+                source_url=ep.url,
+                download_max_height=ch.max_height,
+                download_headers=dict(catalog.headers),
+                download_cookies=list(catalog.cookies),
+                download_audio_lang=ch.audio_lang or "",
+                action_kind=action_kind,
+                expect_video=True,
+                dedup_key=dkey,
+                poster_url=poster_url,
+                media_meta=media_meta,
+            )
+            await self.queue_mgr.enqueue(job)
+            queued_tags.append(ep_tag)
+            if ep_ord > highest_ord:
+                highest_ord = ep_ord
+                highest_tag = ep_tag
+
+        await self.db.update_channel_check_state(
+            ch.id,
+            last_live_id=highest_tag,
+            channel_name=series_name,
+            last_episode_num=highest_ord,
+        )
+        return True, (
+            f"📺 Estreno(s) detectado(s) en `{safe_code(series_name, 40)}`: "
+            f"`{', '.join(queued_tags)}` encolado(s)."
+        )
+
     async def _check_single_channel(self, ch: WatchedChannelRecord) -> tuple[bool, str]:
+        if ch.watch_kind == "series":
+            return await self._check_single_series(ch)
+
         info = await probe_channel_live_status(ch.channel_url)
         detected_name = str(info.get("channel_name") or "").strip()
 

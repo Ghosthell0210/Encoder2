@@ -27,6 +27,8 @@ class SiteHandler(ABC):
     """Contrato común que cada sitio implementa en sites/<sitio>/."""
 
     name: str = ""
+    supports_search: bool = False
+    handles_download: bool = True
 
     @abstractmethod
     def matches(self, url: str) -> bool:
@@ -39,3 +41,4 @@ class SiteHandler(ABC):
         bin_dir: Path | None = None,
     ) -> list[SiteOption]:
         """Obtiene las opciones disponibles (resolución, URL, cabeceras, tamaño estimado)."""
+

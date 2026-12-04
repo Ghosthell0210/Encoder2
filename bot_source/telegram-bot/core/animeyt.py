@@ -151,6 +151,7 @@ class AnimeYTPost:
     post_type: str = ""
     audio_options: list[tuple[str, str]] = field(default_factory=list)
     resolved_from_url: str = ""
+    poster_url: str = ""
 
 
 def clear_animeyt_cache() -> None:
@@ -490,6 +491,7 @@ class _AnimeYTPostHTMLParser(HTMLParser):
         self.h1_title = ""
         self.doc_title = ""
         self.overview = ""
+        self.poster_url = ""
         self.player_sources: list[AnimeYTPlayerSource] = []
         self.downloads: list[AnimeYTDownloadSource] = []
         self.episodes: list[AnimeYTEpisodeInfo] = []
@@ -535,6 +537,16 @@ class _AnimeYTPostHTMLParser(HTMLParser):
         elif t == "title" and not self.doc_title:
             self._in_title = True
             self._title_parts.clear()
+        elif t == "meta":
+            m_prop = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
+            m_content = (attr_map.get("content") or "").strip()
+            if m_content:
+                if m_prop in {"og:image", "twitter:image"} and not self.poster_url:
+                    img_u = _clean_url_attr(m_content, self.page_url)
+                    if img_u.startswith(("http://", "https://")):
+                        self.poster_url = img_u
+                elif m_prop in {"og:description", "description"} and not self.overview:
+                    self.overview = " ".join(m_content.split()).strip()[:320]
         elif t == "button":
             lbl = (attr_map.get("data-source-label") or "").strip()
             if lbl:
@@ -913,6 +925,10 @@ async def fetch_animeyt_post(
             if title and (not watch_post.title or len(title) >= len(watch_post.title) * 0.7):
                 watch_post.title = title
             watch_post.resolved_from_url = val_url
+            if parser.poster_url and not watch_post.poster_url:
+                watch_post.poster_url = parser.poster_url
+            if parser.overview and not watch_post.overview:
+                watch_post.overview = parser.overview
             if len(_POST_CACHE) >= _MAX_CACHE_ENTRIES:
                 _POST_CACHE.pop(next(iter(_POST_CACHE)))
             _POST_CACHE[cache_key] = (time.monotonic(), watch_post)
@@ -958,11 +974,13 @@ async def fetch_animeyt_post(
         title=title,
         slug=slug,
         url=val_url,
+        overview=parser.overview,
         player_sources=final_players,
         downloads=final_downloads,
         episodes=episodes,
         post_type=url_kind or ("episode" if final_players or final_downloads else ""),
         audio_options=audio_options,
+        poster_url=parser.poster_url,
     )
 
     if len(_POST_CACHE) >= _MAX_CACHE_ENTRIES:

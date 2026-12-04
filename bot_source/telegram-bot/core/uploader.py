@@ -63,6 +63,7 @@ from core.host_extractors import (
     identify_file_host,
     invalidate_gofile_cache,
     resolve_host_link,
+    sort_urls_by_host_health,
 )
 from core.mega_dl import download_mega_url, is_mega_url
 from core.torrent_downloader import download_torrent_or_magnet
@@ -196,6 +197,9 @@ class UrlProbeResult:
     rescued_by_playwright: bool = False
     # Carpeta remota (GoFile /d/..., Mega /folder/...) con varios archivos: se encolan por separado.
     folder: HostFolder | None = None
+    poster_url: str = ""
+    overview: str = ""
+    year: str = ""
 
 
 def _estimate_stream_bytes(fmt: dict[str, Any], duration_sec: float, height: int) -> int:
@@ -1208,7 +1212,7 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
     """Inspecciona enlace vía extractores, HTTP HEAD, yt-dlp (+curl-cffi) y rescate Playwright Chromium."""
     url = _validate_external_url(url)
     site_handler = get_site_handler(url)
-    if site_handler is not None:
+    if site_handler is not None and getattr(site_handler, "handles_download", True):
         try:
             site_opts = await site_handler.get_options(url, bin_dir=bin_dir)
         except Exception as exc:
@@ -1255,6 +1259,9 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     media_id=str(ccv_post.post_id),
                     qualities=qualities,
                     rescued_by_playwright=True,
+                    poster_url=getattr(ccv_post, "poster_url", "") or "",
+                    overview=getattr(ccv_post, "overview", "") or "",
+                    year=getattr(ccv_post, "year", "") or "",
                 )
         except ValueError:
             raise
@@ -1298,6 +1305,8 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     qualities=qualities,
                     audio_tracks=audio_opts,
                     rescued_by_playwright=bool(qualities),
+                    poster_url=getattr(ayt_post, "poster_url", "") or "",
+                    overview=getattr(ayt_post, "overview", "") or "",
                 )
         except ValueError:
             raise
@@ -1930,7 +1939,7 @@ async def download_from_url(
         return await download_mega_url(url, dest_dir, cancel_event, on_progress, bin_dir)
 
     site_handler = get_site_handler(url)
-    if site_handler is not None:
+    if site_handler is not None and getattr(site_handler, "handles_download", True):
         try:
             site_opts = await site_handler.get_options(url, bin_dir=bin_dir)
         except Exception as exc:
@@ -1979,6 +1988,7 @@ async def download_from_url(
         if ccv_post is not None:
             filename_hint = filename_hint or f"{ccv_post.title}.mp4"
             embeds, host_urls, magnet_urls = rank_compucalitv_sources(ccv_post, max_height=max_height)
+            host_urls = sort_urls_by_host_health(host_urls)
             ytdlp_ccv = await asyncio.to_thread(ensure_ytdlp, bin_dir)
             ccv_errs: list[str] = []
 
@@ -2119,6 +2129,7 @@ async def download_from_url(
                 max_height=max_height,
                 audio_lang=audio_lang,
             )
+            host_urls = sort_urls_by_host_health(host_urls)
             ytdlp_ayt = await asyncio.to_thread(ensure_ytdlp, bin_dir)
             ayt_errs: list[str] = []
 

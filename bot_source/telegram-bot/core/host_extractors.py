@@ -740,29 +740,103 @@ async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolde
     return None
 
 
+_HOST_COOLDOWN_SEC: float = 90.0
+_HOST_FAIL_THRESHOLD: int = 3
+_HOST_HEALTH: dict[str, dict[str, Any]] = {}
+
+
+def record_host_result(host: str, ok: bool, reason: str = "") -> None:
+    """Registra éxito o fallo consecutivo de un servidor para enfriamiento adaptativo."""
+    key = (host or "").strip().lower()
+    if not key:
+        return
+    now = time.monotonic()
+    entry = _HOST_HEALTH.setdefault(
+        key,
+        {"failures": 0, "cooldown_until": 0.0, "last_error": "", "successes": 0},
+    )
+    if ok:
+        entry["failures"] = 0
+        entry["cooldown_until"] = 0.0
+        entry["last_error"] = ""
+        entry["successes"] = int(entry.get("successes", 0)) + 1
+    else:
+        fails = int(entry.get("failures", 0)) + 1
+        entry["failures"] = fails
+        entry["last_error"] = (reason or "")[:120]
+        if fails >= _HOST_FAIL_THRESHOLD:
+            entry["cooldown_until"] = now + _HOST_COOLDOWN_SEC
+
+
+def is_host_cooling_down(host: str) -> tuple[bool, float]:
+    key = (host or "").strip().lower()
+    entry = _HOST_HEALTH.get(key)
+    if not entry:
+        return False, 0.0
+    rem = float(entry.get("cooldown_until", 0.0)) - time.monotonic()
+    if rem <= 0.0:
+        return False, 0.0
+    return True, rem
+
+
+def sort_urls_by_host_health(urls: list[str]) -> list[str]:
+    """Mueve URLs de hosts en cooldown temporal al final manteniendo el orden de prioridad."""
+    healthy: list[str] = []
+    cooling: list[str] = []
+    for u in urls:
+        fhost = identify_file_host(u) or ""
+        if fhost and is_host_cooling_down(fhost)[0]:
+            cooling.append(u)
+        else:
+            healthy.append(u)
+    return healthy + cooling
+
+
+def get_host_health_snapshot() -> dict[str, dict[str, Any]]:
+    now = time.monotonic()
+    snap: dict[str, dict[str, Any]] = {}
+    for host, info in sorted(_HOST_HEALTH.items()):
+        rem = max(0.0, float(info.get("cooldown_until", 0.0)) - now)
+        snap[host] = {
+            "failures": int(info.get("failures", 0)),
+            "successes": int(info.get("successes", 0)),
+            "cooldown_remaining_sec": round(rem, 1),
+            "last_error": str(info.get("last_error", "")),
+        }
+    return snap
+
+
 async def resolve_host_link(url: str) -> ExtractedHostLink | None:
     """Resuelve un enlace de host soportado a su URL directa de descarga."""
     host = identify_file_host(url)
     if not host:
         return None
-    if host == "mediafire":
-        return await _extract_mediafire(url)
-    if host == "pixeldrain":
-        return await _extract_pixeldrain(url)
-    if host == "gofile":
-        return await _extract_gofile(url)
-    if host == "buzzheavier":
-        return await _extract_buzzheavier(url)
-    if host == "gdrive":
-        return await _extract_gdrive(url)
-    if host == "dropbox":
-        return await _extract_dropbox(url)
-    if host == "krakenfiles":
-        return await _extract_krakenfiles(url)
-    if host == "1fichier":
-        return await _extract_1fichier(url)
-    if host == "bunkr":
-        return await _extract_bunkr(url)
-    if host == "mega":
-        return await _extract_mega(url)
-    return await _extract_generic_host(url, host)
+    try:
+        if host == "mediafire":
+            res = await _extract_mediafire(url)
+        elif host == "pixeldrain":
+            res = await _extract_pixeldrain(url)
+        elif host == "gofile":
+            res = await _extract_gofile(url)
+        elif host == "buzzheavier":
+            res = await _extract_buzzheavier(url)
+        elif host == "gdrive":
+            res = await _extract_gdrive(url)
+        elif host == "dropbox":
+            res = await _extract_dropbox(url)
+        elif host == "krakenfiles":
+            res = await _extract_krakenfiles(url)
+        elif host == "1fichier":
+            res = await _extract_1fichier(url)
+        elif host == "bunkr":
+            res = await _extract_bunkr(url)
+        elif host == "mega":
+            res = await _extract_mega(url)
+        else:
+            res = await _extract_generic_host(url, host)
+        record_host_result(host, True)
+        return res
+    except Exception as exc:
+        record_host_result(host, False, str(exc))
+        raise
+
