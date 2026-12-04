@@ -1267,6 +1267,8 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             if ayt_post is not None:
                 by_height: dict[int, UrlQualityOption] = {}
                 for dl in ayt_post.downloads:
+                    if not identify_file_host(dl.url):
+                        continue
                     h = dl.height or 720
                     if h not in by_height:
                         by_height[h] = UrlQualityOption(
@@ -1284,15 +1286,18 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                             label=f"{h}p",
                         )
                 qualities = sorted(by_height.values(), key=lambda q: q.height, reverse=True)[:6]
-                if not qualities:
-                    qualities = [UrlQualityOption(format_id=url, height=720, label="720p")]
+                audio_opts = [
+                    AudioTrackOption(lang_code=code, label=lbl)
+                    for code, lbl in (getattr(ayt_post, "audio_options", None) or [])
+                ]
                 return UrlProbeResult(
                     url=ayt_post.url,
                     title=ayt_post.title or "AnimeYT",
                     extractor_key="animeyt",
                     media_id=str(ayt_post.post_id),
                     qualities=qualities,
-                    rescued_by_playwright=True,
+                    audio_tracks=audio_opts,
+                    rescued_by_playwright=bool(qualities),
                 )
         except ValueError:
             raise
@@ -1950,6 +1955,25 @@ async def download_from_url(
                 audio_lang=audio_lang,
             )
 
+    def _apply_curated_filename(downloaded: Path, post_title: str, hint: str = "") -> Path:
+        raw_pref = hint if (hint and hint != LEECH_PLACEHOLDER_NAME) else post_title
+        if not raw_pref:
+            return downloaded
+        pref_stem = Path(raw_pref).stem if Path(raw_pref).suffix.lower() in (_VIDEO_OR_AUDIO_EXTS | _NON_VIDEO_EXTS) else raw_pref
+        norm_stem = pref_stem.replace(": ", " - ").replace(":", " -")
+        clean_stem = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in norm_stem).strip(" .")[:110].strip(" .")
+        if not clean_stem:
+            return downloaded
+        real_ext = downloaded.suffix.lower() or ".mp4"
+        target_p = dest_dir / f"{clean_stem}{real_ext}"
+        if downloaded == target_p:
+            return downloaded
+        try:
+            downloaded.replace(target_p)
+            return target_p
+        except OSError:
+            return downloaded
+
     if is_compucalitv_url(url):
         ccv_post = await fetch_compucalitv_post(url)
         if ccv_post is not None:
@@ -2063,25 +2087,25 @@ async def download_from_url(
                 for h_u in host_urls[:4]:
                     res = await _try_ccv_host(h_u)
                     if res is not None:
-                        return res
+                        return _apply_curated_filename(res, ccv_post.title, filename_hint)
                 for e_u in embeds[:4]:
                     res = await _try_ccv_embed(e_u)
                     if res is not None:
-                        return res
+                        return _apply_curated_filename(res, ccv_post.title, filename_hint)
             else:
                 for e_u in embeds[:4]:
                     res = await _try_ccv_embed(e_u)
                     if res is not None:
-                        return res
+                        return _apply_curated_filename(res, ccv_post.title, filename_hint)
                 for h_u in host_urls[:4]:
                     res = await _try_ccv_host(h_u)
                     if res is not None:
-                        return res
+                        return _apply_curated_filename(res, ccv_post.title, filename_hint)
 
             for mag_u in magnet_urls[:2]:
                 res = await _try_ccv_magnet(mag_u)
                 if res is not None:
-                    return res
+                    return _apply_curated_filename(res, ccv_post.title, filename_hint)
 
             tail_ccv = ccv_errs[-1] if ccv_errs else "sin fuentes disponibles"
             raise RuntimeError(f"No se pudo descargar '{ccv_post.title}' desde CompucaliTV ({tail_ccv}).")
@@ -2090,11 +2114,69 @@ async def download_from_url(
         ayt_post = await fetch_animeyt_post(url)
         if ayt_post is not None:
             filename_hint = filename_hint or f"{ayt_post.title}.mp4"
-            embeds, host_urls, _ = rank_animeyt_sources(ayt_post, max_height=max_height)
+            embeds, host_urls, _ = rank_animeyt_sources(
+                ayt_post,
+                max_height=max_height,
+                audio_lang=audio_lang,
+            )
             ytdlp_ayt = await asyncio.to_thread(ensure_ytdlp, bin_dir)
             ayt_errs: list[str] = []
 
+            async def _try_ayt_sniff_target(target_u: str, referer_u: str) -> Path | None:
+                try:
+                    inner = await sniff_web_media(target_u, bin_dir=bin_dir, timeout_sec=28.0)
+                    inner_hdrs = {**extra_headers, **inner.headers, "Referer": referer_u}
+                    inner_ck = write_netscape_cookies(inner.cookies, dest_dir / "cookies_ayt.txt") if inner.cookies else None
+                    sorted_inner = await _sort_candidates_by_resolution_and_size(
+                        inner.media_urls, max_height=max_height, headers=inner_hdrs
+                    )
+                    for m_u in sorted_inner[:4]:
+                        m_u = _validate_external_url(m_u)
+                        if ytdlp_ayt:
+                            rc_m, f_m, err_m = await _run_ytdlp_download(
+                                ytdlp_ayt,
+                                m_u,
+                                dest_dir,
+                                cancel_event,
+                                max_height,
+                                inner_hdrs,
+                                cookies_file=inner_ck,
+                                on_progress=on_progress,
+                                audio_lang=audio_lang,
+                            )
+                            if rc_m == 0 and f_m is not None:
+                                return f_m
+                            if err_m:
+                                ayt_errs.append(err_m.splitlines()[-1][:120])
+                        resolved_m = _validate_external_url(
+                            await _resolve_hls_variant_for_height(m_u, inner_hdrs, max_height)
+                        )
+                        ff_m = await _ffmpeg_stream_copy_download(
+                            resolved_m,
+                            dest_dir / f"{Path(filename_hint).stem or 'anime'}.mp4",
+                            inner_hdrs,
+                            cancel_event,
+                        )
+                        if ff_m is not None:
+                            return ff_m
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception as exc:
+                    ayt_errs.append(str(exc)[:120])
+                return None
+
             async def _try_ayt_embed(embed_u: str) -> Path | None:
+                if is_mega_url(embed_u):
+                    mega_u = re.sub(r"/embed/", "/file/", embed_u, count=1)
+                    try:
+                        return await download_mega_url(
+                            _validate_external_url(mega_u), dest_dir, cancel_event, on_progress, bin_dir
+                        )
+                    except (JobCancelledError, ValueError):
+                        raise
+                    except Exception as exc:
+                        ayt_errs.append(str(exc)[:120])
+                        return None
                 emb_hdrs = {**extra_headers, "Referer": ayt_post.url}
                 if ytdlp_ayt:
                     for imp in (False, True) if has_curl_cffi() else (False,):
@@ -2113,40 +2195,7 @@ async def download_from_url(
                             return f_e
                         if err_e:
                             ayt_errs.append(err_e.splitlines()[-1][:120])
-                try:
-                    inner = await sniff_web_media(embed_u, bin_dir=bin_dir, timeout_sec=26.0)
-                    inner_hdrs = {**emb_hdrs, **inner.headers, "Referer": embed_u}
-                    for m_u in inner.media_urls[:4]:
-                        m_u = _validate_external_url(m_u)
-                        if ytdlp_ayt:
-                            rc_m, f_m, _ = await _run_ytdlp_download(
-                                ytdlp_ayt,
-                                m_u,
-                                dest_dir,
-                                cancel_event,
-                                max_height,
-                                inner_hdrs,
-                                on_progress=on_progress,
-                                audio_lang=audio_lang,
-                            )
-                            if rc_m == 0 and f_m is not None:
-                                return f_m
-                        resolved_m = _validate_external_url(
-                            await _resolve_hls_variant_for_height(m_u, inner_hdrs, max_height)
-                        )
-                        ff_m = await _ffmpeg_stream_copy_download(
-                            resolved_m,
-                            dest_dir / f"{Path(filename_hint).stem or 'anime'}.mp4",
-                            inner_hdrs,
-                            cancel_event,
-                        )
-                        if ff_m is not None:
-                            return ff_m
-                except (JobCancelledError, ValueError):
-                    raise
-                except Exception as exc:
-                    ayt_errs.append(str(exc)[:120])
-                return None
+                return await _try_ayt_sniff_target(embed_u, embed_u)
 
             async def _try_ayt_host(host_u: str) -> Path | None:
                 try:
@@ -2170,14 +2219,19 @@ async def download_from_url(
                     ayt_errs.append(str(exc)[:120])
                     return None
 
-            for h_u in host_urls[:4]:
+            for h_u in host_urls[:6]:
                 res = await _try_ayt_host(h_u)
                 if res is not None:
-                    return res
-            for e_u in embeds[:4]:
+                    return _apply_curated_filename(res, ayt_post.title, filename_hint)
+            for e_u in embeds[:6]:
                 res = await _try_ayt_embed(e_u)
                 if res is not None:
-                    return res
+                    return _apply_curated_filename(res, ayt_post.title, filename_hint)
+
+            # Rescate con Chromium directo sobre la página de AnimeYT si no hubo fuentes previas o todas fallaron
+            page_sniff_res = await _try_ayt_sniff_target(ayt_post.url, ayt_post.url)
+            if page_sniff_res is not None:
+                return _apply_curated_filename(page_sniff_res, ayt_post.title, filename_hint)
 
             tail_ayt = ayt_errs[-1] if ayt_errs else "sin fuentes disponibles"
             raise RuntimeError(f"No se pudo descargar '{ayt_post.title}' desde AnimeYT ({tail_ayt}).")

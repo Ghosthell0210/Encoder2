@@ -34,9 +34,17 @@ except ImportError:
         return False
 
 try:
-    from core.animeyt import AnimeYTSearchResult, search_animeyt, is_animeyt_url
+    from core.animeyt import (
+        AnimeYTSearchResult,
+        build_animeyt_series_catalog,
+        fetch_animeyt_post,
+        is_animeyt_url,
+        search_animeyt,
+    )
 except ImportError:
     AnimeYTSearchResult = Any  # type: ignore
+    build_animeyt_series_catalog = None  # type: ignore
+    fetch_animeyt_post = None  # type: ignore
     search_animeyt = None  # type: ignore
     def is_animeyt_url(url: str) -> bool:  # type: ignore
         return False
@@ -1177,6 +1185,23 @@ def register_user_handlers(
                     )
                     return
 
+        if is_animeyt_url(url) and fetch_animeyt_post is not None:
+            with contextlib.suppress(Exception):
+                ayt_post = await fetch_animeyt_post(url, follow_single_movie=True)
+                if (
+                    ayt_post is not None
+                    and ayt_post.episodes
+                    and not ayt_post.player_sources
+                    and not ayt_post.downloads
+                    and build_animeyt_series_catalog is not None
+                ):
+                    ayt_catalog = build_animeyt_series_catalog(ayt_post)
+                    if ayt_catalog and ayt_catalog.seasons:
+                        await _present_series_catalog(
+                            wait, user_id, user_label, chat_id, opts, ayt_catalog, source_url=url
+                        )
+                        return
+
         try:
             probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
         except HostLinkError as exc:
@@ -1416,7 +1441,15 @@ def register_user_handlers(
             "└ **Selecciona un anime para ver episodios y descargar:**",
         ]
         for idx, item in enumerate(page_items, start=start + 1):
-            lines.append(f"`{idx}.` `{safe_code(item.title, 52)}`")
+            meta_parts: list[str] = []
+            if getattr(item, "post_type", "") == "pelicula":
+                meta_parts.append("Película")
+            elif getattr(item, "post_type", "") == "tv":
+                meta_parts.append("Serie")
+            if getattr(item, "year", ""):
+                meta_parts.append(str(item.year))
+            meta_s = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+            lines.append(f"`{idx}.` `{safe_code(item.title, 52)}`{meta_s}")
         return "\n".join(lines)
 
     async def _run_anime_search(message: Message, query_text: str) -> None:
@@ -1968,7 +2001,8 @@ def register_user_handlers(
             )
         )
         raw_name = str(ctx.get("filename") or ctx.get("title") or ("archivo" if is_non_video else "video"))
-        safe_title = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in raw_name).strip(" .") or (
+        norm_raw_name = raw_name.replace(": ", " - ").replace(":", " -")
+        safe_title = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in norm_raw_name).strip(" .") or (
             "archivo" if is_non_video else "video"
         )
         base_opts: CompressionOptions = ctx["options"]
@@ -1983,7 +2017,8 @@ def register_user_handlers(
             job_opts.preferred_audio_lang = selected_alang
         direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
         safe_ext = Path(safe_title).suffix.lower()
-        preserve_name = is_non_video
+        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "animeyt"}
+        preserve_name = is_non_video or is_curated_site
         if is_non_video:
             max_h = None
             job_filename = safe_title[:120]
@@ -1992,7 +2027,8 @@ def register_user_handlers(
             preserve_name = True
         else:
             base_stem = Path(safe_title).stem if safe_ext in direct_vid_exts else safe_title
-            job_filename = f"{(base_stem or safe_title)[:64]}.mp4"
+            max_stem_len = 110 if is_curated_site else 64
+            job_filename = f"{(base_stem or safe_title)[:max_stem_len]}.mp4"
         job_source_url = ctx["url"]
         if ctx.get("extractor_key") == "gofile" and "/d/" in str(ctx.get("page_url") or "").lower():
             job_source_url = str(ctx["page_url"])
