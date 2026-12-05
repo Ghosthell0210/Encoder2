@@ -393,6 +393,107 @@ class TestSiteHandlerChromiumRescue(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_active_progress_exceeding_3_minutes_does_not_timeout(self) -> None:
+        embed_1 = "https://rumble.com/embed/v6tbg0x/"
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                out_mp4 = td_path / "SlowActive.mp4"
+                out_mp4.write_bytes(b"slow_active_video")
+                fake_now = [1000.0]
+                progress_events: list[tuple[int, int]] = []
+
+                async def _user_progress(done: int, total: int, _speed: float) -> None:
+                    progress_events.append((done, total))
+
+                async def _slow_but_active_ytdlp(
+                    _ytdlp,
+                    _url,
+                    _dest_dir,
+                    _cancel,
+                    _max_h,
+                    _hdrs,
+                    cookies_file=None,
+                    impersonate=False,
+                    on_progress=None,
+                    audio_lang=None,
+                ):
+                    total = 500 * 1024 * 1024
+                    # Simula 250s (> 3 min) de descarga con progreso continuo cada 50s
+                    for step in range(1, 6):
+                        fake_now[0] += 50.0
+                        if on_progress is not None:
+                            await on_progress(step * 100 * 1024 * 1024, total, 2 * 1024 * 1024)
+                    return 0, out_mp4, ""
+
+                opts = [
+                    sites_base.SiteOption(url=embed_1, height=1080, is_direct_file=False),
+                ]
+
+                with (
+                    mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                    mock.patch.object(uploader, "ensure_ytdlp", return_value="yt-dlp"),
+                    mock.patch.object(uploader, "_run_ytdlp_download", side_effect=_slow_but_active_ytdlp),
+                    mock.patch.object(uploader.time, "monotonic", side_effect=lambda: fake_now[0]),
+                ):
+                    res = await uploader._download_with_site_handler(
+                        _DummyHandler(),
+                        opts,
+                        td_path,
+                        td_path,
+                        asyncio.Event(),
+                        1080,
+                        "SlowActive.mp4",
+                        {},
+                        _user_progress,
+                        None,
+                    )
+
+                self.assertEqual(res, out_mp4)
+                self.assertGreater(fake_now[0] - 1000.0, 240.0)
+                self.assertEqual(len(progress_events), 5)
+
+        asyncio.run(_run())
+
+    def test_ytdlp_uses_concurrent_fragments_and_chunk_size(self) -> None:
+        captured_cmd: list[str] = []
+
+        class _FakeStdout:
+            async def readline(self) -> bytes:
+                return b""
+
+        class _FakeProc:
+            stdout = _FakeStdout()
+
+            async def wait(self) -> int:
+                return 1
+
+        async def _fake_exec(*cmd, **_kwargs):
+            captured_cmd.extend(str(c) for c in cmd)
+            return _FakeProc()
+
+        async def _run() -> None:
+            with (
+                mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                mock.patch.object(uploader.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                await uploader._run_ytdlp_download(
+                    "yt-dlp",
+                    "https://cdn.example/video.m3u8",
+                    Path(td),
+                    asyncio.Event(),
+                    1080,
+                    {},
+                )
+
+        asyncio.run(_run())
+        self.assertIn("--concurrent-fragments", captured_cmd)
+        self.assertEqual(captured_cmd[captured_cmd.index("--concurrent-fragments") + 1], "8")
+        self.assertIn("--http-chunk-size", captured_cmd)
+        self.assertEqual(captured_cmd[captured_cmd.index("--http-chunk-size") + 1], "10M")
+
 
 if __name__ == "__main__":
     unittest.main()

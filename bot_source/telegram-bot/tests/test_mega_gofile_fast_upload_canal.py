@@ -728,6 +728,171 @@ class TestMegaGofileFastUploadAndCanal(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_multirange_direct_download_assembles_file_above_threshold(self) -> None:
+        from core import uploader
+
+        payload = bytes((i % 251 for i in range(900_000)))
+        seen_ranges: list[str] = []
+
+        class _HeadResp:
+            status = 200
+            headers = {
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(len(payload)),
+                "Content-Type": "video/mp4",
+            }
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+        class _FakeContent:
+            def __init__(self, chunk: bytes) -> None:
+                self._chunk = chunk
+
+            async def iter_chunked(self, _n: int):
+                mid = len(self._chunk) // 2
+                if mid > 0:
+                    yield self._chunk[:mid]
+                yield self._chunk[mid:]
+
+        class _RangeResp:
+            def __init__(self, rng: str) -> None:
+                spec = rng.removeprefix("bytes=")
+                s_str, e_str = spec.split("-", 1)
+                s_i, e_i = int(s_str), int(e_str)
+                piece = payload[s_i : e_i + 1]
+                self.status = 206
+                self.headers = {
+                    "Content-Range": f"bytes {s_i}-{e_i}/{len(payload)}",
+                    "Content-Length": str(len(piece)),
+                }
+                self.content = _FakeContent(piece)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+        class _MultiRangeSession:
+            def __init__(self, *_a, **_kw) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+            def head(self, _url: str, **_kw):
+                return _HeadResp()
+
+            def get(self, _url: str, headers: dict | None = None, **_kw):
+                rng = (headers or {}).get("Range", "")
+                seen_ranges.append(rng)
+                return _RangeResp(rng)
+
+        async def _run() -> None:
+            with (
+                mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                mock.patch.object(uploader, "_MULTIRANGE_MIN_BYTES", 512_000),
+                mock.patch.object(uploader, "_MULTIRANGE_CHUNK_BYTES", 256_000),
+                mock.patch.object(uploader, "has_curl_cffi", return_value=False),
+                mock.patch.object(uploader.aiohttp, "ClientSession", _MultiRangeSession),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                out_file = Path(td) / "ep_fast.mp4"
+                got = await uploader._stream_direct_http_or_curl(
+                    "https://cdn.example/ep_fast.mp4",
+                    out_file,
+                    {},
+                    asyncio.Event(),
+                    expected_size=len(payload),
+                )
+                self.assertEqual(got.read_bytes(), payload)
+
+        asyncio.run(_run())
+        self.assertEqual(len(seen_ranges), 4)
+        self.assertEqual(seen_ranges[0], "bytes=0-255999")
+        self.assertEqual(seen_ranges[-1], f"bytes=768000-{len(payload) - 1}")
+
+    def test_fast_transfer_multi_session_distributes_parts_and_keeps_active_client_free(self) -> None:
+        used_sessions: list[str] = []
+        prog_updates: list[tuple[int, int]] = []
+
+        class _FakeSession:
+            def __init__(self, client, dc_id: int, auth_key: bytes, test_mode: bool, is_media: bool = True) -> None:
+                self.client = client
+                self.dc_id = dc_id
+                self.auth_key = auth_key
+                self.test_mode = test_mode
+                self.is_media = is_media
+                self.tag = f"extra_{len(client.spawned)}"
+                client.spawned.append(self)
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+            async def invoke(self, _req, sleep_threshold: int = 30):
+                used_sessions.append(self.tag)
+                return None
+
+        class _BaseSess(_FakeSession):
+            def __init__(self, client, dc_id: int) -> None:
+                self.client = client
+                self.dc_id = dc_id
+                self.auth_key = b"k" * 32
+                self.test_mode = False
+                self.is_media = True
+                self.tag = "base"
+
+        class _MultiDCClient:
+            def __init__(self) -> None:
+                self.spawned: list[_FakeSession] = []
+                self.base = _BaseSess(self, 2)
+                self.session = types.SimpleNamespace(dc_id=2)
+                self.main_invokes = 0
+
+            async def get_media_session(self, _dc_id: int):
+                return self.base
+
+            async def invoke(self, _req, sleep_threshold: int = 30):
+                self.main_invokes += 1
+                return None
+
+        async def _on_prog(done: int, total: int) -> None:
+            prog_updates.append((done, total))
+
+        async def _run() -> None:
+            cli = _MultiDCClient()
+            with (
+                mock.patch.object(fast_transfer, "Session", _FakeSession),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                # Force `type(base_session) is Session` check with _FakeSession subclassing/matching
+                cli.base = _FakeSession(cli, 2, b"k" * 32, False, is_media=True)
+                cli.spawned.clear()
+                cli.base.tag = "base"
+
+                pool = fast_transfer.FastTransferPool(cli, workers=10)
+                f_path = Path(td) / "multi_sess.mp4"
+                f_path.write_bytes(b"\x01" * (3 * 1024 * 1024))
+                await pool.upload_file_fast(f_path, on_progress=_on_prog)
+                await pool.close()
+
+                # Con workers=10 -> 5 sockets MTProto (1 base + 4 extras) y main client libre
+                self.assertEqual(cli.main_invokes, 0)
+                self.assertGreaterEqual(len(set(used_sessions)), 4)
+                self.assertTrue(any(d == 3 * 1024 * 1024 for d, _ in prog_updates))
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -656,6 +656,10 @@ def _site_options_to_probe_result(
 
 
 _SITE_HANDLER_TOTAL_TIMEOUT_SEC = 180.0
+_SITE_HANDLER_ACTIVE_MAX_TIMEOUT_SEC = 1800.0
+_MULTIRANGE_MIN_BYTES = 16 * 1024 * 1024
+_MULTIRANGE_WORKERS = 6
+_MULTIRANGE_CHUNK_BYTES = 4 * 1024 * 1024
 _REAL_SNIFF_WEB_MEDIA = sniff_web_media
 _REAL_IS_PLAYWRIGHT_AVAILABLE = is_playwright_available
 _REAL_FIND_CHROMIUM_EXE = find_playwright_chromium_executable
@@ -744,26 +748,94 @@ async def _download_with_site_handler(
         seen_keys.add(dkey)
         deduped_opts.append((opt, cand_url))
 
-    timeout_cap = float(total_timeout_sec) if total_timeout_sec is not None and total_timeout_sec > 0 else _SITE_HANDLER_TOTAL_TIMEOUT_SEC
-    deadline = time.monotonic() + timeout_cap
+    stall_cap = float(total_timeout_sec) if total_timeout_sec is not None and total_timeout_sec > 0 else _SITE_HANDLER_TOTAL_TIMEOUT_SEC
+    explicit_cap = total_timeout_sec is not None and total_timeout_sec > 0
+    started_at = time.monotonic()
+    hard_max_deadline = started_at + (stall_cap if explicit_cap else max(stall_cap, _SITE_HANDLER_ACTIVE_MAX_TIMEOUT_SEC))
+    stall_deadline = started_at + stall_cap
+    last_disk_bytes = sum(
+        p.stat().st_size for p in dest_dir.iterdir() if p.is_file()
+    ) if dest_dir.exists() else 0
+    last_prog_bytes = -1
 
     def _remaining() -> float:
-        return deadline - time.monotonic()
+        return min(stall_deadline, hard_max_deadline) - time.monotonic()
+
+    def _touch_activity() -> None:
+        nonlocal stall_deadline
+        if explicit_cap:
+            return
+        stall_deadline = min(hard_max_deadline, time.monotonic() + stall_cap)
+
+    async def _tracked_progress(done: int, total: int, speed: float) -> None:
+        nonlocal last_prog_bytes
+        if done > last_prog_bytes:
+            last_prog_bytes = done
+            _touch_activity()
+        elif done > 0 and speed > 0:
+            _touch_activity()
+        if on_progress is not None:
+            await on_progress(done, total, speed)
+
+    def _refresh_disk_activity() -> None:
+        nonlocal last_disk_bytes
+        if not dest_dir.exists():
+            return
+        cur_bytes = 0
+        with contextlib.suppress(OSError):
+            for p in dest_dir.iterdir():
+                if p.is_file():
+                    cur_bytes += p.stat().st_size
+        if cur_bytes > last_disk_bytes:
+            last_disk_bytes = cur_bytes
+            _touch_activity()
+
+    async def _await_with_watchdog(coro: Any) -> Any:
+        task = asyncio.ensure_future(coro)
+        try:
+            while not task.done():
+                if cancel_event.is_set():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                    raise JobCancelledError("Descarga cancelada por el usuario.")
+                _refresh_disk_activity()
+                rem_now = _remaining()
+                if rem_now <= 0:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                    reason_msg = (
+                        "límite máximo de 30 minutos alcanzado"
+                        if time.monotonic() >= hard_max_deadline and not explicit_cap
+                        else "inactividad de 3 minutos sin progreso"
+                    )
+                    raise asyncio.TimeoutError(reason_msg)
+                step = min(4.0, max(0.05, rem_now))
+                await asyncio.wait({task}, timeout=step)
+            return await task
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            raise
 
     ytdlp_site = await asyncio.to_thread(ensure_ytdlp, bin_dir)
     cand_failures: list[tuple[str, str, bool, str]] = []
     for opt, cand_url in deduped_opts:
         if cancel_event.is_set():
             raise JobCancelledError("Descarga cancelada por el usuario.")
+        _refresh_disk_activity()
         rem = _remaining()
         if rem <= 0:
             logger.warning(
-                "SiteHandler (%s) alcanzó el tope total de %.0fs; deteniendo candidatos restantes.",
+                "SiteHandler (%s) alcanzó el tope total de %.0fs sin progreso; deteniendo candidatos restantes.",
                 site_handler.name or "sitio",
-                _SITE_HANDLER_TOTAL_TIMEOUT_SEC,
+                stall_cap,
             )
             if not cand_failures:
-                cand_failures.append((site_handler.name or "sitio", "timeout", True, "tope total de 3 minutos alcanzado"))
+                cand_failures.append((site_handler.name or "sitio", "timeout", True, "inactividad de 3 minutos sin progreso"))
             break
 
         cand_url_log = cand_url.split("?", 1)[0].split("#", 1)[0]
@@ -794,23 +866,23 @@ async def _download_with_site_handler(
                 timed_out = True
             else:
                 try:
-                    return await asyncio.wait_for(
+                    return await _await_with_watchdog(
                         _stream_direct_http_or_curl(
                             cand_url,
                             dest_dir / cand_name,
                             cand_hdrs,
                             cancel_event,
                             opt.estimated_bytes,
-                            on_progress,
-                        ),
-                        timeout=rem,
+                            _tracked_progress,
+                        )
                     )
                 except (JobCancelledError, ValueError):
                     raise
-                except asyncio.TimeoutError:
-                    cand_cat, cand_transient, cand_reason = "timeout", True, "tope total de 3 minutos alcanzado"
+                except asyncio.TimeoutError as to_exc:
+                    reason_txt = str(to_exc) or "inactividad de 3 minutos sin progreso"
+                    cand_cat, cand_transient, cand_reason = "timeout", True, reason_txt
                     timed_out = True
-                    logger.warning("SiteHandler descarga directa agotó el tope de 3 minutos (%s).", cand_url_log)
+                    logger.warning("SiteHandler descarga directa agotó espera (%s: %s).", reason_txt, cand_url_log)
                 except Exception as exc:
                     cand_cat, cand_transient = classify_download_error(exc)
                     cand_reason = str(exc) or type(exc).__name__
@@ -822,7 +894,7 @@ async def _download_with_site_handler(
                 timed_out = True
             else:
                 try:
-                    rc_s, f_s, err_s = await asyncio.wait_for(
+                    rc_s, f_s, err_s = await _await_with_watchdog(
                         _run_ytdlp_download(
                             ytdlp_site,
                             cand_url,
@@ -830,10 +902,9 @@ async def _download_with_site_handler(
                             cancel_event,
                             max_height,
                             cand_hdrs,
-                            on_progress=on_progress,
+                            on_progress=_tracked_progress,
                             audio_lang=audio_lang,
-                        ),
-                        timeout=rem,
+                        )
                     )
                     if rc_s == 0 and f_s is not None:
                         return f_s
@@ -852,7 +923,7 @@ async def _download_with_site_handler(
                         if rem_imp <= 0:
                             timed_out = True
                         else:
-                            rc_imp, f_imp, err_imp = await asyncio.wait_for(
+                            rc_imp, f_imp, err_imp = await _await_with_watchdog(
                                 _run_ytdlp_download(
                                     ytdlp_site,
                                     cand_url,
@@ -861,10 +932,9 @@ async def _download_with_site_handler(
                                     max_height,
                                     cand_hdrs,
                                     impersonate=True,
-                                    on_progress=on_progress,
+                                    on_progress=_tracked_progress,
                                     audio_lang=audio_lang,
-                                ),
-                                timeout=rem_imp,
+                                )
                             )
                             if rc_imp == 0 and f_imp is not None:
                                 return f_imp
@@ -882,10 +952,11 @@ async def _download_with_site_handler(
                             )
                 except (JobCancelledError, ValueError):
                     raise
-                except asyncio.TimeoutError:
-                    cand_cat, cand_transient, cand_reason = "timeout", True, "tope total de 3 minutos alcanzado"
+                except asyncio.TimeoutError as to_exc:
+                    reason_txt = str(to_exc) or "inactividad de 3 minutos sin progreso"
+                    cand_cat, cand_transient, cand_reason = "timeout", True, reason_txt
                     timed_out = True
-                    logger.warning("SiteHandler yt-dlp agotó el tope de 3 minutos (%s).", cand_url_log)
+                    logger.warning("SiteHandler yt-dlp agotó espera (%s: %s).", reason_txt, cand_url_log)
                 except Exception as exc:
                     cand_cat, cand_transient = classify_download_error(exc)
                     cand_reason = str(exc) or type(exc).__name__
@@ -959,7 +1030,7 @@ async def _download_with_site_handler(
                                     raise JobCancelledError("Descarga cancelada por el usuario.")
                                 rem_m = _remaining()
                                 if rem_m <= 0:
-                                    raise asyncio.TimeoutError("tope total de 3 minutos alcanzado")
+                                    raise asyncio.TimeoutError("inactividad de 3 minutos sin progreso")
                                 m_u = _validate_external_url(m_u)
                                 low_m = m_u.lower()
                                 if any(ext in low_m for ext in (".mp4", ".webm")) and ".m3u8" not in low_m:
@@ -969,16 +1040,15 @@ async def _download_with_site_handler(
                                             if cand_name.endswith((".mp4", ".webm"))
                                             else f"{Path(cand_name).stem or 'video'}.mp4"
                                         )
-                                        res_dir = await asyncio.wait_for(
+                                        res_dir = await _await_with_watchdog(
                                             _stream_direct_http_or_curl(
                                                 m_u,
                                                 dest_dir / m_name,
                                                 inner_hdrs,
                                                 cancel_event,
                                                 0,
-                                                on_progress,
-                                            ),
-                                            timeout=rem_m,
+                                                _tracked_progress,
+                                            )
                                         )
                                         if res_dir is not None:
                                             return res_dir
@@ -992,9 +1062,9 @@ async def _download_with_site_handler(
                                         )
                                 rem_m = _remaining()
                                 if rem_m <= 0:
-                                    raise asyncio.TimeoutError("tope total de 3 minutos alcanzado")
+                                    raise asyncio.TimeoutError("inactividad de 3 minutos sin progreso")
                                 if ytdlp_site:
-                                    rc_m, f_m, err_m = await asyncio.wait_for(
+                                    rc_m, f_m, err_m = await _await_with_watchdog(
                                         _run_ytdlp_download(
                                             ytdlp_site,
                                             m_u,
@@ -1004,17 +1074,16 @@ async def _download_with_site_handler(
                                             inner_hdrs,
                                             cookies_file=inner_cookies,
                                             impersonate=False,
-                                            on_progress=on_progress,
+                                            on_progress=_tracked_progress,
                                             audio_lang=audio_lang,
-                                        ),
-                                        timeout=rem_m,
+                                        )
                                     )
                                     if rc_m == 0 and f_m is not None:
                                         return f_m
                                     if err_m:
                                         m_cat, _ = classify_download_error(err_m)
                                         if m_cat == "antibot" and _remaining() > 0:
-                                            rc_m2, f_m2, _ = await asyncio.wait_for(
+                                            rc_m2, f_m2, _ = await _await_with_watchdog(
                                                 _run_ytdlp_download(
                                                     ytdlp_site,
                                                     m_u,
@@ -1024,16 +1093,15 @@ async def _download_with_site_handler(
                                                     inner_hdrs,
                                                     cookies_file=inner_cookies,
                                                     impersonate=True,
-                                                    on_progress=on_progress,
+                                                    on_progress=_tracked_progress,
                                                     audio_lang=audio_lang,
-                                                ),
-                                                timeout=max(0.1, _remaining()),
+                                                )
                                             )
                                             if rc_m2 == 0 and f_m2 is not None:
                                                 return f_m2
                                 rem_m = _remaining()
                                 if rem_m <= 0:
-                                    raise asyncio.TimeoutError("tope total de 3 minutos alcanzado")
+                                    raise asyncio.TimeoutError("inactividad de 3 minutos sin progreso")
                                 m_path = (urlparse(m_u).path or "").lower()
                                 if any(
                                     ext in m_path or ext in low_m
@@ -1047,15 +1115,14 @@ async def _download_with_site_handler(
                                     )
                                     rem_ff = _remaining()
                                     if rem_ff <= 0:
-                                        raise asyncio.TimeoutError("tope total de 3 minutos alcanzado")
-                                    ff_m = await asyncio.wait_for(
+                                        raise asyncio.TimeoutError("inactividad de 3 minutos sin progreso")
+                                    ff_m = await _await_with_watchdog(
                                         _ffmpeg_stream_copy_download(
                                             resolved_m,
                                             dest_dir / f"{Path(cand_name).stem or 'video'}.mp4",
                                             inner_hdrs,
                                             cancel_event,
-                                        ),
-                                        timeout=rem_ff,
+                                        )
                                     )
                                     if ff_m is not None:
                                         return ff_m
@@ -1066,10 +1133,11 @@ async def _download_with_site_handler(
                             )
                     except (JobCancelledError, ValueError):
                         raise
-                    except asyncio.TimeoutError:
-                        cand_cat, cand_transient, cand_reason = "timeout", True, "tope total de 3 minutos alcanzado"
+                    except asyncio.TimeoutError as to_exc:
+                        reason_txt = str(to_exc) or "inactividad de 3 minutos sin progreso"
+                        cand_cat, cand_transient, cand_reason = "timeout", True, reason_txt
                         timed_out = True
-                        logger.warning("SiteHandler rescate Chromium agotó el tope de 3 minutos (%s).", cand_url_log)
+                        logger.warning("SiteHandler rescate Chromium agotó espera (%s: %s).", reason_txt, cand_url_log)
                     except Exception as sniff_exc:
                         low_sniff = str(sniff_exc).lower()
                         if any(tok in low_sniff for tok in ("chromium", "playwright", "no disponible", "not available")):
@@ -1093,14 +1161,13 @@ async def _download_with_site_handler(
                     if rem_ff <= 0:
                         timed_out = True
                     else:
-                        ff_s = await asyncio.wait_for(
+                        ff_s = await _await_with_watchdog(
                             _ffmpeg_stream_copy_download(
                                 resolved_s,
                                 dest_dir / f"{Path(cand_name).stem or 'video'}.mp4",
                                 cand_hdrs,
                                 cancel_event,
-                            ),
-                            timeout=rem_ff,
+                            )
                         )
                         if ff_s is not None:
                             return ff_s
@@ -1109,21 +1176,23 @@ async def _download_with_site_handler(
                         logger.warning("SiteHandler ffmpeg falló (%s)", cand_url_log)
                 except (JobCancelledError, ValueError):
                     raise
-                except asyncio.TimeoutError:
-                    cand_cat, cand_transient, cand_reason = "timeout", True, "tope total de 3 minutos alcanzado"
+                except asyncio.TimeoutError as to_exc:
+                    reason_txt = str(to_exc) or "inactividad de 3 minutos sin progreso"
+                    cand_cat, cand_transient, cand_reason = "timeout", True, reason_txt
                     timed_out = True
-                    logger.warning("SiteHandler ffmpeg agotó el tope de 3 minutos (%s).", cand_url_log)
+                    logger.warning("SiteHandler ffmpeg agotó espera (%s: %s).", reason_txt, cand_url_log)
                 except Exception as exc:
                     cand_cat, cand_transient = classify_download_error(exc)
                     cand_reason = str(exc) or type(exc).__name__
                     logger.warning("SiteHandler ffmpeg lanzó excepción (%s): %s", cand_url_log, exc)
 
         cand_failures.append((cand_host, cand_cat, cand_transient, cand_reason))
+        _refresh_disk_activity()
         if timed_out or _remaining() <= 0:
             logger.warning(
-                "SiteHandler (%s) alcanzó el tope total de %.0fs; deteniendo candidatos restantes.",
+                "SiteHandler (%s) alcanzó el tope total de %.0fs sin progreso; deteniendo candidatos restantes.",
                 site_handler.name or "sitio",
-                _SITE_HANDLER_TOTAL_TIMEOUT_SEC,
+                stall_cap,
             )
             break
 
@@ -1499,6 +1568,170 @@ async def probe_channel_live_status(channel_url: str, bin_dir: Path | None = Non
         return {"is_live": False}
 
 
+async def _try_multirange_aiohttp(
+    url: str,
+    out_path: Path,
+    headers: dict[str, str],
+    cancel_event: asyncio.Event,
+    expected_size: int = 0,
+    on_progress: DownloadProgressCb | None = None,
+    workers: int = _MULTIRANGE_WORKERS,
+) -> Path | None:
+    """Descarga HTTP en múltiples conexiones Range paralelas para acelerar CDN con tope por socket."""
+    if out_path.suffix.lower() in {".html", ".htm", ".txt", ".json", ".xml", ".svg"}:
+        return None
+    if out_path.is_file() and out_path.stat().st_size > 0:
+        return None
+
+    active_proxy = net_guard.get_active_proxy(url)
+    aiohttp_proxy = (
+        active_proxy
+        if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+        else None
+    )
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=90)
+    connector_kw: dict[str, Any] = {}
+    if hasattr(aiohttp, "TCPConnector"):
+        with contextlib.suppress(Exception):
+            connector_kw["connector"] = aiohttp.TCPConnector(limit=max(8, workers + 2))
+
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers, **connector_kw) as sess:
+        if not callable(getattr(sess, "head", None)):
+            return None
+        cur_url = _validate_external_url(url)
+        total = int(expected_size or 0)
+        accepts_ranges = False
+        for _hop in range(8):
+            head_kw: dict[str, Any] = {"headers": headers, "allow_redirects": False}
+            if aiohttp_proxy:
+                head_kw["proxy"] = aiohttp_proxy
+            try:
+                async with sess.head(cur_url, **head_kw) as hresp:
+                    if hresp.status in (301, 302, 303, 307, 308):
+                        loc = hresp.headers.get("Location") or hresp.headers.get("location")
+                        if not loc:
+                            return None
+                        cur_url = _validate_external_url(urljoin(cur_url, str(loc)))
+                        continue
+                    if hresp.status >= 400:
+                        return None
+                    ctype = (
+                        hresp.headers.get("Content-Type") or hresp.headers.get("content-type") or ""
+                    ).split(";", 1)[0].strip().lower()
+                    if ctype in _HTML_CONTENT_TYPES:
+                        return None
+                    ar = str(hresp.headers.get("Accept-Ranges") or hresp.headers.get("accept-ranges") or "").lower()
+                    clen_raw = hresp.headers.get("Content-Length") or hresp.headers.get("content-length") or 0
+                    clen = int(clen_raw) if str(clen_raw).isdigit() else 0
+                    total = clen or total
+                    accepts_ranges = "bytes" in ar
+                    break
+            except (JobCancelledError, ValueError):
+                raise
+            except Exception:
+                return None
+
+        if not accepts_ranges or total < _MULTIRANGE_MIN_BYTES:
+            return None
+
+        ranges: list[tuple[int, int]] = []
+        offset = 0
+        while offset < total:
+            end = min(total - 1, offset + _MULTIRANGE_CHUNK_BYTES - 1)
+            ranges.append((offset, end))
+            offset = end + 1
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("wb") as fp_init:
+            fp_init.truncate(total)
+
+        queue: asyncio.Queue[tuple[int, int] | None] = asyncio.Queue()
+        for rng in ranges:
+            queue.put_nowait(rng)
+        worker_cnt = max(2, min(workers, len(ranges)))
+        for _ in range(worker_cnt):
+            queue.put_nowait(None)
+
+        done_bytes = 0
+        t0 = time.monotonic()
+        last_cb = 0.0
+        abort_reason: list[Exception] = []
+
+        fp = out_path.open("r+b")
+        try:
+            async def _range_worker() -> None:
+                nonlocal done_bytes, last_cb
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        return
+                    start_b, end_b = item
+                    if cancel_event.is_set():
+                        raise JobCancelledError("Descarga cancelada por el usuario.")
+                    for attempt in range(3):
+                        if abort_reason:
+                            return
+                        cur_pos = start_b
+                        try:
+                            req_hdrs = {**headers, "Range": f"bytes={start_b}-{end_b}"}
+                            get_kw: dict[str, Any] = {"headers": req_hdrs, "allow_redirects": False}
+                            if aiohttp_proxy:
+                                get_kw["proxy"] = aiohttp_proxy
+                            async with sess.get(cur_url, **get_kw) as resp:
+                                if resp.status != 206:
+                                    raise RuntimeError(f"HTTP {resp.status} sin Range 206")
+                                first_piece = start_b == 0
+                                async for chunk in resp.content.iter_chunked(256 * 1024):
+                                    if cancel_event.is_set():
+                                        raise JobCancelledError("Descarga cancelada por el usuario.")
+                                    if not chunk:
+                                        continue
+                                    if first_piece:
+                                        first_piece = False
+                                        if _looks_like_html_bytes(chunk):
+                                            raise HtmlInsteadOfFileError(_html_error_message(cur_url))
+                                    fp.seek(cur_pos)
+                                    fp.write(chunk)
+                                    cur_pos += len(chunk)
+                                    done_bytes += len(chunk)
+                                    now = time.monotonic()
+                                    if on_progress and (now - last_cb >= 1.2 or done_bytes >= total):
+                                        last_cb = now
+                                        await on_progress(min(done_bytes, total), total, done_bytes / max(0.2, now - t0))
+                            if cur_pos <= end_b:
+                                raise RuntimeError(f"rango incompleto {cur_pos}/{end_b + 1}")
+                            break
+                        except (JobCancelledError, HtmlInsteadOfFileError) as fatal_exc:
+                            abort_reason.append(fatal_exc)
+                            raise
+                        except Exception as exc:
+                            if cur_pos > start_b:
+                                done_bytes -= (cur_pos - start_b)
+                                start_b = cur_pos
+                            if attempt == 2:
+                                abort_reason.append(exc)
+                                return
+                            await asyncio.sleep(0.5 * (attempt + 1))
+
+            await asyncio.gather(*(_range_worker() for _ in range(worker_cnt)))
+        finally:
+            with contextlib.suppress(OSError):
+                fp.close()
+
+        if abort_reason:
+            out_path.unlink(missing_ok=True)
+            for exc in abort_reason:
+                if isinstance(exc, (JobCancelledError, HtmlInsteadOfFileError)):
+                    raise exc
+            return None
+        if out_path.is_file() and out_path.stat().st_size == total:
+            if on_progress:
+                await on_progress(total, total, total / max(0.2, time.monotonic() - t0))
+            return out_path
+        out_path.unlink(missing_ok=True)
+        return None
+
+
 async def _stream_direct_http_or_curl(
     url: str,
     out_path: Path,
@@ -1508,6 +1741,17 @@ async def _stream_direct_http_or_curl(
     on_progress: DownloadProgressCb | None = None,
 ) -> Path:
     url = _validate_external_url(url)
+
+    try:
+        mr_path = await _try_multirange_aiohttp(
+            url, out_path, headers, cancel_event, expected_size, on_progress
+        )
+        if mr_path is not None:
+            return mr_path
+    except (JobCancelledError, ValueError, HtmlInsteadOfFileError):
+        raise
+    except Exception as mr_exc:
+        logger.debug("Descarga multirango cayó a flujo continuo (%s)", mr_exc)
 
     def _parse_total(hdrs: Any, status_code: int, resume_offset: int) -> int:
         cr = str(hdrs.get("Content-Range") or hdrs.get("content-range") or "")
@@ -1525,7 +1769,18 @@ async def _stream_direct_http_or_curl(
         try:
             from curl_cffi.requests import AsyncSession
 
-            async with AsyncSession(impersonate="chrome", timeout=180) as sess:
+            sess_kw: dict[str, Any] = {"impersonate": "chrome", "timeout": 0}
+            try:
+                from curl_cffi.curl import CurlOpt
+
+                sess_kw["curl_options"] = {
+                    CurlOpt.CONNECTTIMEOUT: 20,
+                    CurlOpt.LOW_SPEED_LIMIT: 1024,
+                    CurlOpt.LOW_SPEED_TIME: 120,
+                }
+            except Exception:
+                pass
+            async with AsyncSession(**sess_kw) as sess:
                 for attempt in range(4):
                     resume_from = out_path.stat().st_size if out_path.is_file() else 0
                     req_headers = dict(headers)
@@ -1614,7 +1869,7 @@ async def _stream_direct_http_or_curl(
         if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
         else None
     )
-    timeout = aiohttp.ClientTimeout(total=None, sock_read=120)
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=120)
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as sess:
         for attempt in range(4):
             resume_from = out_path.stat().st_size if out_path.is_file() else 0
@@ -1731,6 +1986,12 @@ async def _run_ytdlp_download(
         "-f", fmt_arg,
         "-S", "res,fps,vcodec:vp9",
         "--merge-output-format", "webm/mp4",
+        "--concurrent-fragments", "8",
+        "--http-chunk-size", "10M",
+        "--retries", "5",
+        "--fragment-retries", "8",
+        "--socket-timeout", "25",
+        "--buffer-size", "64K",
         "--newline",
         "--no-playlist",
         "-o", out_tpl,

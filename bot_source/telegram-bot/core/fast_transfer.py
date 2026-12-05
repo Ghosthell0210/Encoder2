@@ -54,9 +54,20 @@ class FastTransferPool:
 
     def __init__(self, client: Client, workers: int = 10) -> None:
         self.client = client
-        self.workers = max(2, min(16, int(workers)))
+        self.workers = max(2, min(24, int(workers)))
         self._media_sessions: dict[tuple[int, int], list[Session]] = {}
+        self._extra_sessions: list[Session] = []
         self._lock = asyncio.Lock()
+
+    async def close(self) -> None:
+        """Cierra las sesiones MTProto auxiliares creadas por el pool."""
+        async with self._lock:
+            for sess in self._extra_sessions:
+                if hasattr(sess, "stop"):
+                    with contextlib.suppress(Exception):
+                        await sess.stop()
+            self._extra_sessions.clear()
+            self._media_sessions.clear()
 
     async def _acquire_sessions(self, dc_id: int, client: Client | None = None) -> list[Session]:
         target_client = client or self.client
@@ -77,6 +88,37 @@ class FastTransferPool:
 
             if base_session is not None:
                 sessions.append(base_session)
+                # Abre múltiples sockets TCP MTProto independientes hacia el DC de medios
+                # para multiplicar la velocidad frente a un único socket compartido.
+                auth_key = getattr(base_session, "auth_key", None)
+                desired_sockets = min(6, max(4, self.workers // 2))
+                if (
+                    isinstance(auth_key, (bytes, bytearray))
+                    and len(auth_key) > 0
+                    and callable(getattr(Session, "start", None))
+                    and callable(getattr(Session, "invoke", None))
+                    and type(base_session) is Session
+                ):
+                    test_mode = getattr(base_session, "test_mode", None)
+                    if test_mode is None and hasattr(target_client, "storage"):
+                        with contextlib.suppress(Exception):
+                            test_mode = await target_client.storage.test_mode()
+                    test_mode_b = bool(test_mode)
+                    for _ in range(desired_sockets - 1):
+                        try:
+                            extra_sess = Session(
+                                target_client,
+                                int(dc_id),
+                                bytes(auth_key),
+                                test_mode_b,
+                                is_media=True,
+                            )
+                            await asyncio.wait_for(extra_sess.start(), timeout=15)
+                            sessions.append(extra_sess)
+                            self._extra_sessions.append(extra_sess)
+                        except Exception as exc:
+                            logger.debug("No se pudo abrir socket MTProto auxiliar en DC %s: %s", dc_id, exc)
+                            break
             self._media_sessions[key] = sessions
             return sessions
 
@@ -120,8 +162,8 @@ class FastTransferPool:
         dc_id = int(file_id_obj.dc_id)
         try:
             sessions = await self._acquire_sessions(dc_id, self.client)
-            session = sessions[0] if sessions else self.client.session
-            if session is None:
+            pool_sessions = sessions or ([self.client.session] if getattr(self.client, "session", None) else [])
+            if not pool_sessions:
                 raise RuntimeError("Sesión MTProto no disponible.")
 
             part_count = math.ceil(total_size / DOWNLOAD_PART_SIZE)
@@ -143,8 +185,9 @@ class FastTransferPool:
                     if cancel_event and cancel_event.is_set():
                         raise asyncio.CancelledError()
                     for attempt in range(4):
+                        sess = pool_sessions[(idx + attempt) % len(pool_sessions)]
                         try:
-                            res = await session.invoke(
+                            res = await sess.invoke(
                                 GetFile(location=location, offset=offset, limit=limit),
                                 sleep_threshold=30,
                             )
@@ -198,20 +241,21 @@ class FastTransferPool:
         part_count = max(1, math.ceil(total_size / part_size))
         file_id = int.from_bytes(secrets.token_bytes(8), "big", signed=True)
 
-        worker_count = 1 if part_count == 1 else max(2, min(16, int(self.workers), part_count))
-        sem = asyncio.Semaphore(worker_count)
+        worker_count = 1 if part_count == 1 else max(2, min(24, int(self.workers), part_count))
         uploaded = 0
         last_prog_ts = 0.0
-        prog_lock = asyncio.Lock()
+        last_reported_bytes = -1
+        prog_task: asyncio.Task[None] | None = None
         io_lock = threading.Lock()
         has_pread = hasattr(os, "pread")
 
-        # Intentar usar sesión de medios del DC actual si está disponible, con fallback a active_client
+        # Sesiones dedicadas al DC de medios para no bloquear mensajes/progreso en la sesión principal
         media_sessions: list[Any] = []
         sess_dc = getattr(getattr(active_client, "session", None), "dc_id", None)
         if isinstance(sess_dc, int) and sess_dc > 0:
             media_sessions = await self._acquire_sessions(sess_dc, active_client)
-        invokers: list[Any] = [*media_sessions, active_client]
+        primary_invokers: list[Any] = list(media_sessions) if media_sessions else [active_client]
+        fallback_invokers: list[Any] = [*media_sessions, active_client]
 
         fp = file_path.open("rb")
         fd = fp.fileno()
@@ -223,71 +267,102 @@ class FastTransferPool:
                 fp.seek(offset)
                 return fp.read(part_size)
 
+        def _schedule_progress(force: bool = False) -> None:
+            nonlocal last_prog_ts, last_reported_bytes, prog_task
+            if not on_progress:
+                return
+            now = time.monotonic()
+            if not force and (now - last_prog_ts) < _PROGRESS_MIN_INTERVAL_SEC and uploaded < total_size:
+                return
+            if uploaded <= last_reported_bytes and not force:
+                return
+            if prog_task is not None and not prog_task.done():
+                if not force:
+                    return
+            last_prog_ts = now
+            last_reported_bytes = uploaded
+            cur_up = min(uploaded, total_size)
+            prog_task = asyncio.create_task(on_progress(cur_up, total_size))
+
         async def _send_part(part_idx: int) -> None:
-            nonlocal uploaded, last_prog_ts
+            nonlocal uploaded
             offset = part_idx * part_size
-            async with sem:
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError()
+            chunk = os.pread(fd, part_size, offset) if has_pread else await asyncio.to_thread(_read_chunk, offset)
+            if not chunk:
+                return
+            if is_big:
+                req: Any = SaveBigFilePart(
+                    file_id=file_id,
+                    file_part=part_idx,
+                    file_total_parts=part_count,
+                    bytes=chunk,
+                )
+            else:
+                req = SaveFilePart(
+                    file_id=file_id,
+                    file_part=part_idx,
+                    bytes=chunk,
+                )
+            for attempt in range(4):
+                pool = primary_invokers if attempt < 2 else fallback_invokers
+                invoker = pool[(part_idx + attempt) % len(pool)]
+                try:
+                    await asyncio.wait_for(invoker.invoke(req, sleep_threshold=30), timeout=60)
+                    uploaded += len(chunk)
+                    _schedule_progress()
+                    return
+                except FloodWait as fw:
+                    logger.warning(
+                        "FloodWait subiendo parte %d (intento %d/4) [%s]: %s",
+                        part_idx,
+                        attempt + 1,
+                        type(fw).__name__,
+                        fw,
+                    )
+                    await asyncio.sleep(min(float(getattr(fw, "value", 5) or 5) + 1.0, 35.0))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Error subiendo parte %d (intento %d/4) [%s]: %s",
+                        part_idx,
+                        attempt + 1,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    if attempt == 3:
+                        raise
+                    await asyncio.sleep(0.6 * (attempt + 1))
+
+        next_part = 0
+
+        async def _worker_loop() -> None:
+            nonlocal next_part
+            while True:
                 if cancel_event and cancel_event.is_set():
                     raise asyncio.CancelledError()
-                chunk = await asyncio.to_thread(_read_chunk, offset)
-                if not chunk:
+                if next_part >= part_count:
                     return
-                if is_big:
-                    req: Any = SaveBigFilePart(
-                        file_id=file_id,
-                        file_part=part_idx,
-                        file_total_parts=part_count,
-                        bytes=chunk,
-                    )
-                else:
-                    req = SaveFilePart(
-                        file_id=file_id,
-                        file_part=part_idx,
-                        bytes=chunk,
-                    )
-                for attempt in range(4):
-                    invoker = invokers[(part_idx + attempt) % len(invokers)]
-                    try:
-                        await asyncio.wait_for(invoker.invoke(req, sleep_threshold=30), timeout=60)
-                        async with prog_lock:
-                            uploaded += len(chunk)
-                            now = time.monotonic()
-                            if on_progress and (
-                                (now - last_prog_ts) >= _PROGRESS_MIN_INTERVAL_SEC
-                                or uploaded >= total_size
-                            ):
-                                last_prog_ts = now
-                                await on_progress(uploaded, total_size)
-                        return
-                    except FloodWait as fw:
-                        logger.warning(
-                            "FloodWait subiendo parte %d (intento %d/4) [%s]: %s",
-                            part_idx,
-                            attempt + 1,
-                            type(fw).__name__,
-                            fw,
-                        )
-                        await asyncio.sleep(min(float(getattr(fw, "value", 5) or 5) + 1.0, 35.0))
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.warning(
-                            "Error subiendo parte %d (intento %d/4) [%s]: %s",
-                            part_idx,
-                            attempt + 1,
-                            type(exc).__name__,
-                            exc,
-                        )
-                        if attempt == 3:
-                            raise
-                        await asyncio.sleep(0.6 * (attempt + 1))
+                idx = next_part
+                next_part += 1
+                await _send_part(idx)
 
         try:
-            await asyncio.gather(*(_send_part(i) for i in range(part_count)))
+            await asyncio.gather(*(_worker_loop() for _ in range(worker_count)))
+            if prog_task is not None and not prog_task.done():
+                with contextlib.suppress(Exception):
+                    await prog_task
+            if on_progress and last_reported_bytes < total_size:
+                with contextlib.suppress(Exception):
+                    await on_progress(total_size, total_size)
             if is_big:
                 return InputFileBig(id=file_id, parts=part_count, name=file_path.name)
             return InputFile(id=file_id, parts=part_count, name=file_path.name, md5_checksum="")
         except asyncio.CancelledError:
+            if prog_task is not None and not prog_task.done():
+                prog_task.cancel()
             raise
         except Exception as exc:
             logger.warning(
@@ -296,6 +371,8 @@ class FastTransferPool:
                 exc,
                 exc_info=True,
             )
+            if prog_task is not None and not prog_task.done():
+                prog_task.cancel()
             if hasattr(active_client, "save_file"):
                 return await active_client.save_file(
                     str(file_path),
