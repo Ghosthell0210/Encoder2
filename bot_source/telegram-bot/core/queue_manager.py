@@ -931,8 +931,8 @@ class QueueManager:
                                     fast_br,
                                 )
                             except Exception as fast_exc:
-                                logger.debug(
-                                    "Subida paralela MTProto usará respaldo estándar (%s): %s",
+                                logger.warning(
+                                    "Subida paralela MTProto falló (%s): %s; usando respaldo estándar.",
                                     type(fast_exc).__name__,
                                     fast_exc,
                                 )

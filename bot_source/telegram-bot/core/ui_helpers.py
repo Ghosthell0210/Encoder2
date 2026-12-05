@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextlib
 import time
 from typing import TYPE_CHECKING, Any
@@ -163,13 +164,13 @@ class ProgressUpdater:
 
 
 class TransferProgressTracker:
-    """Calcula velocidad suavizada (EMA) en B/s y tiempo restante estimado (ETA)."""
+    """Calcula velocidad sostenida sobre ventana deslizante y tiempo restante estimado (ETA)."""
 
-    def __init__(self) -> None:
+    def __init__(self, window_sec: float = 6.0) -> None:
         now = time.monotonic()
         self._start_ts = now
-        self._last_ts = now
-        self._last_bytes = 0
+        self._window_sec = max(2.0, float(window_sec))
+        self._samples: deque[tuple[float, int]] = deque([(now, 0)])
         self._ema_bps = 0.0
 
     def update(
@@ -180,20 +181,33 @@ class TransferProgressTracker:
     ) -> tuple[float, float]:
         now = time.monotonic()
         done_i = max(0, int(done))
-        dt = now - self._last_ts
-        inst_bps = 0.0
+
+        if self._samples and (now - self._samples[-1][0]) < 0.25:
+            self._samples[-1] = (now, done_i)
+        else:
+            self._samples.append((now, done_i))
+
+        cutoff = now - self._window_sec
+        while len(self._samples) > 2 and self._samples[1][0] <= cutoff:
+            self._samples.popleft()
+
+        anchor_ts, anchor_bytes = self._samples[0]
+        elapsed = now - self._start_ts
+
         if reported_speed > 0:
             inst_bps = float(reported_speed)
-        elif dt >= 0.35 and done_i > self._last_bytes:
-            inst_bps = (done_i - self._last_bytes) / dt
-        elif now - self._start_ts >= 0.5 and done_i > 0:
-            inst_bps = done_i / (now - self._start_ts)
-
-        if inst_bps > 0:
             self._ema_bps = inst_bps if self._ema_bps <= 0 else (0.35 * inst_bps + 0.65 * self._ema_bps)
-        if dt >= 0.35:
-            self._last_ts = now
-            self._last_bytes = done_i
+        elif total > 0 and done_i >= total and elapsed > 0.05:
+            avg_bps = done_i / max(0.2, elapsed)
+            self._ema_bps = avg_bps if self._ema_bps <= 0 else (0.5 * avg_bps + 0.5 * self._ema_bps)
+        elif elapsed < 1.2:
+            # Evita inflar la velocidad con ráfagas iniciales del buffer TCP en el primer segundo.
+            if elapsed >= 0.8 and done_i > 0:
+                self._ema_bps = done_i / max(1.0, elapsed)
+        else:
+            span = max(0.5, now - anchor_ts)
+            win_bps = max(0.0, (done_i - anchor_bytes) / span)
+            self._ema_bps = win_bps if self._ema_bps <= 0 else (0.45 * win_bps + 0.55 * self._ema_bps)
 
         speed = self._ema_bps
         eta = 0.0

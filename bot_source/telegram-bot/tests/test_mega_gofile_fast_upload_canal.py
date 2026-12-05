@@ -893,6 +893,106 @@ class TestMegaGofileFastUploadAndCanal(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_fast_transfer_evicts_dead_and_steers_away_from_failing_sockets(self) -> None:
+        calls_by_tag: dict[str, int] = {}
+
+        class _MockSession:
+            def __init__(self, client, dc_id: int, auth_key: bytes, test_mode: bool, is_media: bool = True) -> None:
+                self.client = client
+                self.dc_id = dc_id
+                self.auth_key = auth_key
+                self.test_mode = test_mode
+                self.is_media = is_media
+                self.is_connected = True
+                self.stopped = False
+                self.fail_always = False
+                self.tag = f"s_{len(client.spawned)}"
+                client.spawned.append(self)
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                self.stopped = True
+
+            async def invoke(self, _req, sleep_threshold: int = 30):
+                calls_by_tag[self.tag] = calls_by_tag.get(self.tag, 0) + 1
+                if self.fail_always:
+                    raise RuntimeError("socket roto simulado")
+                await asyncio.sleep(0.005)
+                return None
+
+        class _ClientDC:
+            def __init__(self) -> None:
+                self.spawned: list[_MockSession] = []
+                self.base = _MockSession(self, 2, b"k" * 32, False, is_media=True)
+                self.base.tag = "base"
+                self.spawned.clear()
+                self.session = types.SimpleNamespace(dc_id=2)
+
+            async def get_media_session(self, _dc_id: int):
+                return self.base
+
+            async def invoke(self, _req, sleep_threshold: int = 30):
+                calls_by_tag["main"] = calls_by_tag.get("main", 0) + 1
+                return None
+
+        async def _run() -> None:
+            cli = _ClientDC()
+            with (
+                mock.patch.object(fast_transfer, "Session", _MockSession),
+                mock.patch.object(fast_transfer.asyncio, "sleep", return_value=None),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                pool = fast_transfer.FastTransferPool(cli, workers=8)
+                # Fuerza fallo constante en el primer socket auxiliar tras adquirirse
+                sessions = await pool._acquire_sessions(2, cli)
+                self.assertEqual(len(sessions), 4)
+                bad_extra = sessions[1]
+                bad_extra.fail_always = True
+
+                # Archivo de 8 MiB (16 partes): una vez bad_extra acumula fallos queda marcado dead y deja de recibir partes
+                f_path = Path(td) / "steer_test.mp4"
+                f_path.write_bytes(b"\x02" * (8 * 1024 * 1024))
+                res = await pool.upload_file_fast(f_path)
+                self.assertEqual(res.parts, 16)
+                # bad_extra no debe recibir la mayoría de los intentos (se retira tras fallos consecutivos)
+                self.assertLessEqual(calls_by_tag.get(bad_extra.tag, 0), 5)
+
+                # Si un socket cached se desconecta (is_connected=False), _acquire_sessions lo limpia y abre reemplazo
+                bad_extra.is_connected = False
+                refreshed = await pool._acquire_sessions(2, cli)
+                self.assertTrue(bad_extra.stopped)
+                self.assertEqual(len(refreshed), 4)
+                self.assertNotIn(bad_extra, refreshed)
+                await pool.close()
+
+        asyncio.run(_run())
+
+    def test_transfer_progress_tracker_sliding_window_dampens_initial_burst(self) -> None:
+        fake_now = [100.0]
+        with mock.patch.object(ui_helpers.time, "monotonic", side_effect=lambda: fake_now[0]):
+            tracker = ui_helpers.TransferProgressTracker(window_sec=6.0)
+            total = 200 * 1024 * 1024
+
+            # Ráfaga inicial de 10 MiB en 0.3s por buffer TCP: aún no debe inflar a 33 MB/s
+            fake_now[0] = 100.3
+            spd0, _ = tracker.update(10 * 1024 * 1024, total)
+            self.assertEqual(spd0, 0.0)
+
+            # A los 2.0s con 20 MiB reales acumulados -> ~10 MB/s estables
+            fake_now[0] = 102.0
+            spd1, eta1 = tracker.update(20 * 1024 * 1024, total)
+            self.assertAlmostEqual(spd1, 10 * 1024 * 1024, delta=1.5 * 1024 * 1024)
+            self.assertGreater(eta1, 10.0)
+
+            # Si cae a 2 MB/s sostenidos durante varios segundos, el tracker desciende suavemente sin congelarse
+            for sec, mb in ((104.0, 24), (106.0, 28), (108.0, 32), (110.0, 36)):
+                fake_now[0] = sec
+                spd_cur, _ = tracker.update(mb * 1024 * 1024, total)
+            self.assertLess(spd_cur, 4 * 1024 * 1024)
+            self.assertGreater(spd_cur, 1.5 * 1024 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

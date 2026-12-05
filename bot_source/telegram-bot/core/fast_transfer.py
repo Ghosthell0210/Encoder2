@@ -46,7 +46,38 @@ TransferProgressCb = Callable[[int, int], Awaitable[None]]
 DOWNLOAD_PART_SIZE = 1024 * 1024        # 1 MiB por bloque GetFile
 UPLOAD_PART_SIZE = 512 * 1024           # 512 KiB por bloque SaveBigFilePart
 _BIG_FILE_THRESHOLD = 50 * 1024 * 1024  # Umbral SaveFilePart vs SaveBigFilePart (50 MiB)
-_PROGRESS_MIN_INTERVAL_SEC = 0.45
+_PROGRESS_MIN_INTERVAL_SEC = 0.5
+_UPLOAD_PART_TIMEOUT_SEC = 25.0
+
+
+class _SocketSlot:
+    """Estado de salud y latencia por socket MTProto dentro del pool."""
+
+    __slots__ = ("invoker", "is_primary", "in_flight", "ewma_rtt", "cooldown_until", "consecutive_errors", "dead")
+
+    def __init__(self, invoker: Any, is_primary: bool = True) -> None:
+        self.invoker = invoker
+        self.is_primary = is_primary
+        self.in_flight = 0
+        self.ewma_rtt = 0.25
+        self.cooldown_until = 0.0
+        self.consecutive_errors = 0
+        self.dead = False
+
+
+def _is_session_alive(sess: Any) -> bool:
+    if sess is None:
+        return False
+    if getattr(sess, "is_connected", True) is False:
+        return False
+    if getattr(sess, "is_started", True) is False:
+        return False
+    return True
+
+
+def _format_mbps(byte_count: int, elapsed_sec: float) -> str:
+    mbps = (max(0, byte_count) / (1024 * 1024)) / max(0.1, elapsed_sec)
+    return f"{mbps:.2f} MB/s"
 
 
 class FastTransferPool:
@@ -72,26 +103,39 @@ class FastTransferPool:
     async def _acquire_sessions(self, dc_id: int, client: Client | None = None) -> list[Session]:
         target_client = client or self.client
         key = (id(target_client), int(dc_id))
+        desired_sockets = min(6, max(4, self.workers // 2))
         async with self._lock:
-            existing = self._media_sessions.get(key)
-            if existing:
-                return existing
+            existing = list(self._media_sessions.get(key) or [])
+            live_existing = [s for s in existing if _is_session_alive(s)]
+            dead_existing = [s for s in existing if not _is_session_alive(s)]
+            if dead_existing:
+                for ds in dead_existing:
+                    if ds in self._extra_sessions:
+                        self._extra_sessions.remove(ds)
+                    if hasattr(ds, "stop"):
+                        with contextlib.suppress(Exception):
+                            await ds.stop()
 
-            sessions: list[Session] = []
-            try:
-                if hasattr(target_client, "get_media_session"):
-                    base_session = await target_client.get_media_session(dc_id)
-                else:
+            if len(live_existing) >= desired_sockets:
+                self._media_sessions[key] = live_existing
+                return live_existing
+
+            sessions: list[Session] = list(live_existing)
+            base_session: Any = live_existing[0] if live_existing else None
+            if base_session is None:
+                try:
+                    if hasattr(target_client, "get_media_session"):
+                        base_session = await target_client.get_media_session(dc_id)
+                except Exception as exc:
+                    logger.warning("No se pudo obtener media_session en DC %s: %s", dc_id, exc)
                     base_session = None
-            except Exception:
-                base_session = None
+                if _is_session_alive(base_session):
+                    sessions.append(base_session)
 
             if base_session is not None:
-                sessions.append(base_session)
                 # Abre múltiples sockets TCP MTProto independientes hacia el DC de medios
                 # para multiplicar la velocidad frente a un único socket compartido.
                 auth_key = getattr(base_session, "auth_key", None)
-                desired_sockets = min(6, max(4, self.workers // 2))
                 if (
                     isinstance(auth_key, (bytes, bytearray))
                     and len(auth_key) > 0
@@ -104,7 +148,8 @@ class FastTransferPool:
                         with contextlib.suppress(Exception):
                             test_mode = await target_client.storage.test_mode()
                     test_mode_b = bool(test_mode)
-                    for _ in range(desired_sockets - 1):
+                    missing = max(0, desired_sockets - len(sessions))
+                    for _ in range(missing):
                         try:
                             extra_sess = Session(
                                 target_client,
@@ -117,9 +162,19 @@ class FastTransferPool:
                             sessions.append(extra_sess)
                             self._extra_sessions.append(extra_sess)
                         except Exception as exc:
-                            logger.debug("No se pudo abrir socket MTProto auxiliar en DC %s: %s", dc_id, exc)
+                            logger.warning("No se pudo abrir socket MTProto auxiliar en DC %s: %s", dc_id, exc)
                             break
-            self._media_sessions[key] = sessions
+            if sessions:
+                self._media_sessions[key] = sessions
+                if len(sessions) != len(existing):
+                    logger.info(
+                        "Pool MTProto en DC %s listo: %d/%d socket(s) dedicados.",
+                        dc_id,
+                        len(sessions),
+                        desired_sockets,
+                    )
+            else:
+                self._media_sessions.pop(key, None)
             return sessions
 
     async def download_media_fast(
@@ -254,11 +309,40 @@ class FastTransferPool:
         sess_dc = getattr(getattr(active_client, "session", None), "dc_id", None)
         if isinstance(sess_dc, int) and sess_dc > 0:
             media_sessions = await self._acquire_sessions(sess_dc, active_client)
-        primary_invokers: list[Any] = list(media_sessions) if media_sessions else [active_client]
-        fallback_invokers: list[Any] = [*media_sessions, active_client]
+
+        slots: list[_SocketSlot] = [
+            _SocketSlot(sess, is_primary=True) for sess in media_sessions if _is_session_alive(sess)
+        ]
+        if not slots:
+            slots = [_SocketSlot(active_client, is_primary=True)]
+        elif active_client not in media_sessions:
+            slots.append(_SocketSlot(active_client, is_primary=False))
+
+        primary_count = sum(1 for s in slots if s.is_primary)
+        max_window = worker_count if primary_count > 1 else min(worker_count, 4)
+        min_window = min(max_window, max(2, primary_count))
+        cur_window = max_window
+        active_in_flight = 0
+        clean_streak = 0
+        flood_hits = 0
+        retry_hits = 0
+        window_cond = asyncio.Condition()
+        rr_cursor = 0
+
+        if total_size >= 4 * 1024 * 1024:
+            logger.info(
+                "Iniciando subida MTProto '%s' (%.1f MiB, %d partes) | %d socket(s) DC, ventana %d-%d",
+                file_path.name[:48],
+                total_size / (1024 * 1024),
+                part_count,
+                primary_count,
+                min_window,
+                max_window,
+            )
 
         fp = file_path.open("rb")
         fd = fp.fileno()
+        t_start = time.monotonic()
 
         def _read_chunk(offset: int) -> bytes:
             if has_pread:
@@ -284,8 +368,41 @@ class FastTransferPool:
             cur_up = min(uploaded, total_size)
             prog_task = asyncio.create_task(on_progress(cur_up, total_size))
 
+        def _pick_slot(allow_fallback: bool, tried_ids: set[int]) -> _SocketSlot:
+            nonlocal rr_cursor
+            now = time.monotonic()
+            candidates = [
+                s for s in slots
+                if (not s.dead or allow_fallback) and (s.is_primary or allow_fallback)
+            ]
+            if not candidates:
+                candidates = list(slots)
+            fresh = [s for s in candidates if id(s) not in tried_ids]
+            pool = fresh or candidates
+            # Prioriza sockets fuera de cooldown, libres (in_flight más bajo), menor latencia y reparto rotativo
+            start_idx = rr_cursor % len(pool)
+            rr_cursor += 1
+            best_idx = 0
+            best_key: tuple[int, int, float, int, int] | None = None
+            for offset_i in range(len(pool)):
+                idx = (start_idx + offset_i) % len(pool)
+                slot = pool[idx]
+                in_cooldown = 1 if slot.cooldown_until > now else 0
+                rtt_tier = int(slot.ewma_rtt / 0.25)
+                key = (
+                    in_cooldown,
+                    slot.in_flight,
+                    rtt_tier,
+                    slot.consecutive_errors,
+                    offset_i,
+                )
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_idx = idx
+            return pool[best_idx]
+
         async def _send_part(part_idx: int) -> None:
-            nonlocal uploaded
+            nonlocal uploaded, cur_window, clean_streak, flood_hits, retry_hits, active_in_flight
             offset = part_idx * part_size
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError()
@@ -305,36 +422,94 @@ class FastTransferPool:
                     file_part=part_idx,
                     bytes=chunk,
                 )
+
+            tried_ids: set[int] = set()
             for attempt in range(4):
-                pool = primary_invokers if attempt < 2 else fallback_invokers
-                invoker = pool[(part_idx + attempt) % len(pool)]
+                allow_fb = attempt >= 2
+                async with window_cond:
+                    while active_in_flight >= cur_window:
+                        if cancel_event and cancel_event.is_set():
+                            raise asyncio.CancelledError()
+                        await window_cond.wait()
+                    slot = _pick_slot(allow_fb, tried_ids)
+                    tried_ids.add(id(slot))
+                    slot.in_flight += 1
+                    active_in_flight += 1
+
+                req_t0 = time.monotonic()
                 try:
-                    await asyncio.wait_for(invoker.invoke(req, sleep_threshold=30), timeout=60)
+                    await asyncio.wait_for(
+                        slot.invoker.invoke(req, sleep_threshold=30),
+                        timeout=_UPLOAD_PART_TIMEOUT_SEC,
+                    )
+                    rtt = max(0.02, time.monotonic() - req_t0)
+                    async with window_cond:
+                        slot.in_flight = max(0, slot.in_flight - 1)
+                        active_in_flight = max(0, active_in_flight - 1)
+                        slot.consecutive_errors = 0
+                        slot.ewma_rtt = 0.35 * rtt + 0.65 * slot.ewma_rtt
+                        if rtt < 3.0:
+                            clean_streak += 1
+                            if cur_window < max_window and clean_streak >= max(4, cur_window * 2):
+                                cur_window += 1
+                                clean_streak = 0
+                        else:
+                            clean_streak = 0
+                        window_cond.notify_all()
                     uploaded += len(chunk)
                     _schedule_progress()
                     return
                 except FloodWait as fw:
+                    wait_s = min(float(getattr(fw, "value", 5) or 5) + 1.0, 35.0)
+                    async with window_cond:
+                        slot.in_flight = max(0, slot.in_flight - 1)
+                        active_in_flight = max(0, active_in_flight - 1)
+                        slot.cooldown_until = time.monotonic() + wait_s
+                        clean_streak = 0
+                        cur_window = max(min_window, cur_window // 2)
+                        flood_hits += 1
+                        window_cond.notify_all()
                     logger.warning(
-                        "FloodWait subiendo parte %d (intento %d/4) [%s]: %s",
+                        "FloodWait subiendo parte %d (intento %d/4, ventana->%d) [%s]: %s",
                         part_idx,
                         attempt + 1,
+                        cur_window,
                         type(fw).__name__,
                         fw,
                     )
-                    await asyncio.sleep(min(float(getattr(fw, "value", 5) or 5) + 1.0, 35.0))
+                    if attempt == 3:
+                        raise
+                    await asyncio.sleep(min(wait_s, 8.0))
                 except asyncio.CancelledError:
+                    async with window_cond:
+                        slot.in_flight = max(0, slot.in_flight - 1)
+                        active_in_flight = max(0, active_in_flight - 1)
+                        window_cond.notify_all()
                     raise
                 except Exception as exc:
+                    is_last = attempt == 3
+                    async with window_cond:
+                        slot.in_flight = max(0, slot.in_flight - 1)
+                        active_in_flight = max(0, active_in_flight - 1)
+                        slot.consecutive_errors += 1
+                        slot.cooldown_until = time.monotonic() + 2.0 * (attempt + 1)
+                        if slot.is_primary and slot.consecutive_errors >= 4 and sum(1 for s in slots if s.is_primary and not s.dead) > 1:
+                            slot.dead = True
+                        clean_streak = 0
+                        cur_window = max(min_window, cur_window - 1)
+                        retry_hits += 1
+                        window_cond.notify_all()
                     logger.warning(
-                        "Error subiendo parte %d (intento %d/4) [%s]: %s",
+                        "Error subiendo parte %d (intento %d/4, ventana->%d) [%s]: %s",
                         part_idx,
                         attempt + 1,
+                        cur_window,
                         type(exc).__name__,
                         exc,
                     )
-                    if attempt == 3:
+                    if is_last:
                         raise
-                    await asyncio.sleep(0.6 * (attempt + 1))
+                    await asyncio.sleep(0.5 * (attempt + 1))
 
         next_part = 0
 
@@ -357,6 +532,16 @@ class FastTransferPool:
             if on_progress and last_reported_bytes < total_size:
                 with contextlib.suppress(Exception):
                     await on_progress(total_size, total_size)
+            if total_size >= 4 * 1024 * 1024:
+                elapsed = time.monotonic() - t_start
+                logger.info(
+                    "Subida MTProto completada '%s' en %.1fs (%s) | reintentos=%d, flood=%d",
+                    file_path.name[:48],
+                    elapsed,
+                    _format_mbps(total_size, elapsed),
+                    retry_hits,
+                    flood_hits,
+                )
             if is_big:
                 return InputFileBig(id=file_id, parts=part_count, name=file_path.name)
             return InputFile(id=file_id, parts=part_count, name=file_path.name, md5_checksum="")
