@@ -318,6 +318,8 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
         else None
     )
     redirect_codes = {301, 302, 303, 307, 308}
+    saw_non_media_200 = False
+    last_err_res: tuple[bool, int, str] | None = None
     try:
         cur_url = url
         async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
@@ -336,8 +338,14 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
                         next_url = urljoin(cur_url, loc)
                     elif resp.status in _HEAD_UNSUPPORTED_STATUSES:
                         head_unsupported = True
+                    elif resp.status < 400:
+                        res = _classify_direct_response(resp.status, resp.headers, cur_url)
+                        if not res[0]:
+                            saw_non_media_200 = True
+                        return res
                     else:
-                        return _classify_direct_response(resp.status, resp.headers, cur_url)
+                        last_err_res = _classify_direct_response(resp.status, resp.headers, cur_url)
+                        break
                 if next_url:
                     cur_url = _validate_external_url(next_url)
                     continue
@@ -349,8 +357,14 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
                             if not loc:
                                 break
                             next_url = urljoin(cur_url, loc)
+                        elif resp.status < 400:
+                            res = _classify_direct_response(resp.status, resp.headers, cur_url)
+                            if not res[0]:
+                                saw_non_media_200 = True
+                            return res
                         else:
-                            return _classify_direct_response(resp.status, resp.headers, cur_url)
+                            last_err_res = _classify_direct_response(resp.status, resp.headers, cur_url)
+                            break
                     if next_url:
                         cur_url = _validate_external_url(next_url)
                         continue
@@ -358,8 +372,53 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
     except ValueError:
         raise
     except Exception:
-        return False, 0, ""
-    return False, 0, ""
+        pass
+
+    if not saw_non_media_200 and has_curl_cffi():
+        try:
+            from curl_cffi.requests import AsyncSession
+
+            cur_url = url
+            async with AsyncSession(impersonate="chrome", timeout=12) as sess:
+                for _hop in range(8):
+                    cur_url = _validate_external_url(cur_url)
+                    req_kw_c: dict[str, Any] = {"headers": hdrs, "allow_redirects": False}
+                    if active_proxy:
+                        req_kw_c["proxy"] = active_proxy
+                    next_url = ""
+                    head_unsupported = False
+                    resp_c = await sess.head(cur_url, **req_kw_c)
+                    if resp_c.status_code in redirect_codes:
+                        loc = resp_c.headers.get("Location") or resp_c.headers.get("location")
+                        if not loc:
+                            break
+                        next_url = urljoin(cur_url, str(loc))
+                    elif resp_c.status_code in _HEAD_UNSUPPORTED_STATUSES:
+                        head_unsupported = True
+                    else:
+                        return _classify_direct_response(resp_c.status_code, resp_c.headers, cur_url)
+                    if next_url:
+                        cur_url = _validate_external_url(next_url)
+                        continue
+                    if head_unsupported:
+                        get_kw_c = {**req_kw_c, "headers": {**hdrs, "Range": "bytes=0-0"}}
+                        resp_g = await sess.get(cur_url, **get_kw_c)
+                        if resp_g.status_code in redirect_codes:
+                            loc = resp_g.headers.get("Location") or resp_g.headers.get("location")
+                            if not loc:
+                                break
+                            next_url = urljoin(cur_url, str(loc))
+                        else:
+                            return _classify_direct_response(resp_g.status_code, resp_g.headers, cur_url)
+                        if next_url:
+                            cur_url = _validate_external_url(next_url)
+                            continue
+                    break
+        except ValueError:
+            raise
+        except Exception:
+            return last_err_res or (False, 0, "")
+    return last_err_res or (False, 0, "")
 
 
 def _split_ytdlp_cmd(ytdlp_cmd: str) -> list[str]:
@@ -1081,9 +1140,17 @@ async def _download_with_site_handler(
                                     if rc_m == 0 and f_m is not None:
                                         return f_m
                                     if err_m:
+                                        m_lines = [ln.strip() for ln in err_m.splitlines() if ln.strip()]
+                                        m_tail = " | ".join(m_lines[-2:]) if m_lines else f"rc={rc_m}"
                                         m_cat, _ = classify_download_error(err_m)
+                                        logger.warning(
+                                            "SiteHandler yt-dlp rescate falló (%s) [%s]: %s",
+                                            m_u.split("?", 1)[0],
+                                            m_cat,
+                                            m_tail,
+                                        )
                                         if m_cat == "antibot" and _remaining() > 0:
-                                            rc_m2, f_m2, _ = await _await_with_watchdog(
+                                            rc_m2, f_m2, err_m2 = await _await_with_watchdog(
                                                 _run_ytdlp_download(
                                                     ytdlp_site,
                                                     m_u,
@@ -1099,13 +1166,20 @@ async def _download_with_site_handler(
                                             )
                                             if rc_m2 == 0 and f_m2 is not None:
                                                 return f_m2
+                                            if err_m2:
+                                                m2_lines = [ln.strip() for ln in err_m2.splitlines() if ln.strip()]
+                                                logger.warning(
+                                                    "SiteHandler yt-dlp rescate impersonate falló (%s): %s",
+                                                    m_u.split("?", 1)[0],
+                                                    " | ".join(m2_lines[-2:]) if m2_lines else f"rc={rc_m2}",
+                                                )
                                 rem_m = _remaining()
                                 if rem_m <= 0:
                                     raise asyncio.TimeoutError("inactividad de 3 minutos sin progreso")
                                 m_path = (urlparse(m_u).path or "").lower()
                                 if any(
                                     ext in m_path or ext in low_m
-                                    for ext in (".m3u8", ".mpd", ".mp4", ".webm", "master.txt", "playlist")
+                                    for ext in (".m3u8", ".mpd", ".mp4", ".webm", ".tar", "r_file=", "master.txt", "playlist")
                                 ):
                                     resolved_m = _validate_external_url(
                                         await asyncio.wait_for(
@@ -1981,75 +2055,123 @@ async def _run_ytdlp_download(
             "best[format_id!^=?timeline][format_note!=?Timeline]"
         )
     out_tpl = str(dest_dir / "%(title).80s.%(ext)s")
-    cmd = [
-        *_split_ytdlp_cmd(ytdlp),
-        "-f", fmt_arg,
-        "-S", "res,fps,vcodec:vp9",
-        "--merge-output-format", "webm/mp4",
-        "--concurrent-fragments", "8",
-        "--http-chunk-size", "10M",
-        "--retries", "5",
-        "--fragment-retries", "8",
-        "--socket-timeout", "25",
-        "--buffer-size", "64K",
-        "--newline",
-        "--no-playlist",
-        "-o", out_tpl,
-    ]
-    if impersonate:
-        cmd.extend(["--impersonate", "chrome"])
-    if cookies_file and cookies_file.is_file():
-        cmd.extend(["--cookies", str(cookies_file)])
+    low_u = url.lower()
+    is_segmented = any(tok in low_u for tok in (".m3u8", ".mpd"))
     active_proxy = net_guard.get_active_proxy(url)
-    if active_proxy:
-        cmd.extend(["--proxy", active_proxy])
-    for hk, hv in extra_headers.items():
-        if hk.lower() != "cookie":
-            cmd.extend(["--add-header", f"{hk}:{hv}"])
-    cmd.append(url)
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-    )
-    last_cb = 0.0
-    tail_lines: list[str] = []
-    assert proc.stdout is not None
-    while True:
-        if cancel_event.is_set():
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-            await proc.wait()
-            raise JobCancelledError("Descarga cancelada por el usuario.")
-        raw = await proc.stdout.readline()
-        if not raw:
-            break
-        line = raw.decode("utf-8", errors="replace").strip()
-        if line:
-            tail_lines.append(line)
-            if len(tail_lines) > 20:
-                tail_lines.pop(0)
-        m = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*([\d.]+)([KMG]i?B)", line, re.IGNORECASE)
-        if m and on_progress:
-            now = time.monotonic()
-            if now - last_cb >= 1.5:
-                last_cb = now
-                pct = float(m.group(1))
-                val = float(m.group(2))
-                unit = m.group(3).upper()
-                mult = {"KIB": 1024, "KB": 1000, "MIB": 1024**2, "MB": 1000**2, "GIB": 1024**3, "GB": 1000**3}.get(unit, 1024**2)
-                tot = int(val * mult)
-                await on_progress(int(tot * pct / 100.0), tot, 0.0)
+    def _build_cmd(use_fast_flags: bool) -> list[str]:
+        cmd = [
+            *_split_ytdlp_cmd(ytdlp),
+            "-f", fmt_arg,
+            "-S", "res,fps,vcodec:vp9",
+            "--merge-output-format", "webm/mp4",
+        ]
+        if use_fast_flags:
+            cmd.extend(["--concurrent-fragments", "8"])
+            if not is_segmented:
+                cmd.extend(["--http-chunk-size", "10M"])
+        cmd.extend([
+            "--retries", "5",
+            "--fragment-retries", "8",
+            "--socket-timeout", "25",
+            "--buffer-size", "64K",
+            "--newline",
+            "--no-playlist",
+            "-o", out_tpl,
+        ])
+        if impersonate:
+            cmd.extend(["--impersonate", "chrome"])
+        if cookies_file and cookies_file.is_file():
+            cmd.extend(["--cookies", str(cookies_file)])
+        if active_proxy:
+            cmd.extend(["--proxy", active_proxy])
+        for hk, hv in extra_headers.items():
+            if hk.lower() != "cookie":
+                cmd.extend(["--add-header", f"{hk}:{hv}"])
+        cmd.append(url)
+        return cmd
 
-    rc = await proc.wait()
-    if rc == 0:
-        files = sorted(
-            (p for p in dest_dir.iterdir() if p.is_file() and p.name != "cookies.txt"),
-            key=lambda p: p.stat().st_size,
-            reverse=True,
+    async def _exec_ytdlp(use_fast_flags: bool) -> tuple[int, Path | None, list[str]]:
+        cmd = _build_cmd(use_fast_flags)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
-        if files and files[0].stat().st_size > 0:
-            return 0, files[0], "\n".join(tail_lines[-5:])
-    return rc or 1, None, "\n".join(tail_lines[-6:])
+        last_cb = 0.0
+        tail_lines: list[str] = []
+        assert proc.stdout is not None
+        while True:
+            if cancel_event.is_set():
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                await proc.wait()
+                raise JobCancelledError("Descarga cancelada por el usuario.")
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line:
+                tail_lines.append(line)
+                if len(tail_lines) > 20:
+                    tail_lines.pop(0)
+            m = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*([\d.]+)([KMG]i?B)", line, re.IGNORECASE)
+            if m and on_progress:
+                now = time.monotonic()
+                if now - last_cb >= 1.5:
+                    last_cb = now
+                    pct = float(m.group(1))
+                    val = float(m.group(2))
+                    unit = m.group(3).upper()
+                    mult = {"KIB": 1024, "KB": 1000, "MIB": 1024**2, "MB": 1000**2, "GIB": 1024**3, "GB": 1000**3}.get(unit, 1024**2)
+                    tot = int(val * mult)
+                    await on_progress(int(tot * pct / 100.0), tot, 0.0)
+
+        rc = await proc.wait()
+        if rc == 0:
+            files = sorted(
+                (p for p in dest_dir.iterdir() if p.is_file() and p.name != "cookies.txt"),
+                key=lambda p: p.stat().st_size,
+                reverse=True,
+            )
+            if files and files[0].stat().st_size > 0:
+                return 0, files[0], tail_lines
+        return rc or 1, None, tail_lines
+
+    rc, file_out, tail_lines = await _exec_ytdlp(use_fast_flags=True)
+    if rc == 0 and file_out is not None:
+        return 0, file_out, "\n".join(tail_lines[-5:])
+
+    err_txt = "\n".join(tail_lines[-6:])
+    low_err = err_txt.lower()
+    is_meta_403 = (not impersonate) and ("403" in low_err) and any(
+        tok in low_err
+        for tok in (
+            "downloading webpage",
+            "downloading json metadata",
+            "unable to download webpage",
+            "unable to download json metadata",
+        )
+    )
+    skip_compat_retry = (
+        not tail_lines
+        or is_meta_403
+        or any(tok in low_err for tok in ("unsupported url", "no such option", "http error 404"))
+    )
+    if not skip_compat_retry:
+        logger.info(
+            "yt-dlp falló en modo acelerado (%s); reintentando en modo compatible...",
+            url.split("?", 1)[0][:80],
+        )
+        with contextlib.suppress(OSError):
+            for tmp_f in dest_dir.iterdir():
+                if tmp_f.is_file() and tmp_f.suffix.lower() in {".part", ".ytdl", ".frag"}:
+                    tmp_f.unlink(missing_ok=True)
+        rc2, file_out2, tail2 = await _exec_ytdlp(use_fast_flags=False)
+        if rc2 == 0 and file_out2 is not None:
+            return 0, file_out2, "\n".join(tail2[-5:])
+        if tail2:
+            return rc2, None, "\n".join(tail2[-6:])
+
+    return rc, None, err_txt
 
 
 async def _resolve_hls_variant_for_height(
@@ -2097,25 +2219,66 @@ async def _ffmpeg_stream_copy_download(
     cancel_event: asyncio.Event,
 ) -> Path | None:
     header_lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if v)
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
-    if header_lines:
-        cmd.extend(["-headers", header_lines])
-    cmd.extend(["-i", stream_url, "-c", "copy", "-bsf:a", "aac_adtstoasc", str(out_path)])
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    while proc.returncode is None:
-        if cancel_event.is_set():
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-            await proc.wait()
-            raise JobCancelledError("Descarga cancelada por el usuario.")
+    parsed_u = urlparse(stream_url)
+    low_u = stream_url.lower()
+    low_path = (parsed_u.path or "").lower()
+    is_m3u8 = ".m3u8" in low_u or ".m3u8" in low_path
+    is_hls_like = is_m3u8 or ".tar" in low_path or "r_file=" in low_u or "master.txt" in low_u or "playlist" in low_path
+
+    async def _run_ff(*, allow_picky_off: bool = False, use_aac_bsf: bool = True) -> tuple[int, str]:
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+        if header_lines:
+            cmd.extend(["-headers", header_lines])
+        if is_hls_like:
+            if not is_m3u8:
+                cmd.extend(["-f", "hls"])
+            cmd.extend(["-allowed_extensions", "ALL"])
+            if allow_picky_off:
+                cmd.extend(["-extension_picky", "0"])
+        cmd.extend(["-i", stream_url, "-c", "copy"])
+        if use_aac_bsf:
+            cmd.extend(["-bsf:a", "aac_adtstoasc"])
+        cmd.append(str(out_path))
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        comm_task = asyncio.ensure_future(proc.communicate())
         try:
-            await asyncio.wait_for(proc.wait(), timeout=1.5)
-        except asyncio.TimeoutError:
-            continue
-    if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            while not comm_task.done():
+                if cancel_event.is_set():
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    comm_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await comm_task
+                    await proc.wait()
+                    raise JobCancelledError("Descarga cancelada por el usuario.")
+                await asyncio.wait({comm_task}, timeout=1.5)
+            _out_b, err_b = await comm_task
+            err_s = (err_b or b"").decode("utf-8", errors="replace").strip()
+            return int(proc.returncode or 0), err_s
+        except BaseException:
+            if not comm_task.done():
+                comm_task.cancel()
+            raise
+
+    rc, err_txt = await _run_ff(allow_picky_off=False, use_aac_bsf=True)
+    if rc != 0:
+        low_err = err_txt.lower()
+        if is_hls_like and ("extension_picky" in low_err or "allowed_extensions" in low_err or "common multimedia extension" in low_err):
+            out_path.unlink(missing_ok=True)
+            rc, err_txt = await _run_ff(allow_picky_off=True, use_aac_bsf=True)
+        if rc != 0 and ("aac_adtstoasc" in err_txt.lower() or "bitstream" in err_txt.lower()):
+            out_path.unlink(missing_ok=True)
+            rc, err_txt = await _run_ff(allow_picky_off=is_hls_like, use_aac_bsf=False)
+
+    if rc == 0 and out_path.is_file() and out_path.stat().st_size > 0:
         return out_path
+    out_path.unlink(missing_ok=True)
+    if err_txt:
+        err_tail = " | ".join(ln.strip() for ln in err_txt.splitlines() if ln.strip())[-240:]
+        logger.warning("ffmpeg stream copy falló (%s): %s", stream_url.split("?", 1)[0][:80], err_tail)
     return None
 
 
@@ -2137,7 +2300,7 @@ async def _sort_candidates_by_resolution_and_size(
         low = cand_url.lower()
         if any(ext in low for ext in (".mp4", ".webm", ".mkv", ".mov")):
             try:
-                ok, clen, _ = await asyncio.wait_for(_head_direct_url(cand_url, headers), timeout=3.5)
+                ok, clen, _ = await asyncio.wait_for(_head_direct_url(cand_url, headers), timeout=4.5)
                 if ok and clen > 0:
                     return (idx, clen)
             except Exception:
@@ -2148,11 +2311,13 @@ async def _sort_candidates_by_resolution_and_size(
         low = c.lower()
         is_m3u8 = ".m3u8" in low
         is_master = is_m3u8 and ("master" in low or "playlist" in low)
+        is_preview = any(tok in low for tok in ("timeline", "storyboard", "sprite", "/preview"))
         h_hint = extract_media_resolution_hint(c)
         meta.append({
             "url": c,
             "is_m3u8": is_m3u8,
             "is_master": is_master,
+            "is_preview": is_preview,
             "height": h_hint,
             "size": 0,
         })
@@ -2168,6 +2333,8 @@ async def _sort_candidates_by_resolution_and_size(
         pass
 
     def _sort_key(item: dict[str, Any]) -> tuple[int, int, int]:
+        if item["is_preview"]:
+            return (9, 0, 0)
         is_master = item["is_master"]
         is_m3u8 = item["is_m3u8"]
         h = item["height"]
@@ -2176,21 +2343,26 @@ async def _sort_candidates_by_resolution_and_size(
         if not max_height or max_height <= 0:
             if is_master:
                 return (0, 0, 0)
-            if h > 0:
+            if h >= 720:
                 return (1, -h, -sz)
-            if is_m3u8:
+            if is_m3u8 and h == 0:
                 return (2, 0, 0)
-            return (3, 0, -sz)
+            if h == 0:
+                return (3, 0, -sz)
+            return (4, -h, -sz)
         else:
             if is_master:
                 return (0, 0, 0)
-            if 0 < h <= max_height:
+            hd_floor = min(720, max_height)
+            if hd_floor <= h <= max_height:
                 return (1, -h, -sz)
-            if is_m3u8:
+            if is_m3u8 and h == 0:
                 return (2, 0, 0)
-            if h > max_height:
-                return (4, h, -sz)
-            return (3, 0, -sz)
+            if h == 0:
+                return (3, 0, -sz)
+            if 0 < h <= max_height:
+                return (4, -h, -sz)
+            return (5, h, -sz)
 
     meta.sort(key=_sort_key)
     return [m["url"] for m in meta]

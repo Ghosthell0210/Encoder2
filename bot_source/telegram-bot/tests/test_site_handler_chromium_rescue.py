@@ -457,20 +457,21 @@ class TestSiteHandlerChromiumRescue(unittest.TestCase):
         asyncio.run(_run())
 
     def test_ytdlp_uses_concurrent_fragments_and_chunk_size(self) -> None:
-        captured_cmd: list[str] = []
+        cmds: list[list[str]] = []
 
         class _FakeStdout:
             async def readline(self) -> bytes:
                 return b""
 
         class _FakeProc:
+            returncode = 1
             stdout = _FakeStdout()
 
             async def wait(self) -> int:
                 return 1
 
         async def _fake_exec(*cmd, **_kwargs):
-            captured_cmd.extend(str(c) for c in cmd)
+            cmds.append([str(c) for c in cmd])
             return _FakeProc()
 
         async def _run() -> None:
@@ -481,6 +482,14 @@ class TestSiteHandlerChromiumRescue(unittest.TestCase):
             ):
                 await uploader._run_ytdlp_download(
                     "yt-dlp",
+                    "https://cdn.example/video.mp4",
+                    Path(td),
+                    asyncio.Event(),
+                    1080,
+                    {},
+                )
+                await uploader._run_ytdlp_download(
+                    "yt-dlp",
                     "https://cdn.example/video.m3u8",
                     Path(td),
                     asyncio.Event(),
@@ -489,10 +498,270 @@ class TestSiteHandlerChromiumRescue(unittest.TestCase):
                 )
 
         asyncio.run(_run())
-        self.assertIn("--concurrent-fragments", captured_cmd)
-        self.assertEqual(captured_cmd[captured_cmd.index("--concurrent-fragments") + 1], "8")
-        self.assertIn("--http-chunk-size", captured_cmd)
-        self.assertEqual(captured_cmd[captured_cmd.index("--http-chunk-size") + 1], "10M")
+        self.assertEqual(len(cmds), 2)
+        mp4_cmd, m3u8_cmd = cmds
+        self.assertIn("--concurrent-fragments", mp4_cmd)
+        self.assertEqual(mp4_cmd[mp4_cmd.index("--concurrent-fragments") + 1], "8")
+        self.assertIn("--http-chunk-size", mp4_cmd)
+        self.assertEqual(mp4_cmd[mp4_cmd.index("--http-chunk-size") + 1], "10M")
+
+        self.assertIn("--concurrent-fragments", m3u8_cmd)
+        self.assertEqual(m3u8_cmd[m3u8_cmd.index("--concurrent-fragments") + 1], "8")
+        self.assertNotIn("--http-chunk-size", m3u8_cmd)
+
+    def test_ytdlp_retries_compatible_mode_on_fragment_failure_and_skips_meta_403(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        class _FakeStdout:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = list(lines)
+
+            async def readline(self) -> bytes:
+                return self._lines.pop(0) if self._lines else b""
+
+        class _FakeProc:
+            def __init__(self, rc: int, lines: list[bytes]) -> None:
+                self._rc = rc
+                self.returncode = rc
+                self.stdout = _FakeStdout(lines)
+
+            async def wait(self) -> int:
+                return self._rc
+
+        async def _run() -> None:
+            with (
+                mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                td_path = Path(td)
+                calls_frag = 0
+
+                async def _exec_frag(*cmd, **_kwargs):
+                    nonlocal calls_frag
+                    calls_frag += 1
+                    seen_cmds.append([str(c) for c in cmd])
+                    if calls_frag == 1:
+                        return _FakeProc(1, [b"ERROR: fragment 3 not found HTTP Error 503\n"])
+                    (td_path / "Episode_1080p.mp4").write_bytes(b"MP4DATA")
+                    return _FakeProc(0, [b"[download] 100% of 10.0MiB\n"])
+
+                with mock.patch.object(uploader.asyncio, "create_subprocess_exec", side_effect=_exec_frag):
+                    rc, out_f, _ = await uploader._run_ytdlp_download(
+                        "yt-dlp",
+                        "https://cdn.example/master.m3u8",
+                        td_path,
+                        asyncio.Event(),
+                        1080,
+                        {},
+                    )
+                self.assertEqual(rc, 0)
+                self.assertIsNotNone(out_f)
+                self.assertEqual(len(seen_cmds), 2)
+                self.assertIn("--concurrent-fragments", seen_cmds[0])
+                self.assertNotIn("--concurrent-fragments", seen_cmds[1])
+                self.assertNotIn("--http-chunk-size", seen_cmds[1])
+
+                # Metadata 403 with impersonate=False must NOT run a slow internal retry
+                meta_cmds: list[list[str]] = []
+
+                async def _exec_meta_403(*cmd, **_kwargs):
+                    meta_cmds.append([str(c) for c in cmd])
+                    return _FakeProc(1, [b"ERROR: [RumbleEmbed] v7e64l8: Unable to download JSON metadata: HTTP Error 403: Forbidden\n"])
+
+                with mock.patch.object(uploader.asyncio, "create_subprocess_exec", side_effect=_exec_meta_403):
+                    rc2, out_f2, _ = await uploader._run_ytdlp_download(
+                        "yt-dlp",
+                        "https://rumble.com/embed/v7e64l8/",
+                        td_path,
+                        asyncio.Event(),
+                        1080,
+                        {},
+                        impersonate=False,
+                    )
+                self.assertNotEqual(rc2, 0)
+                self.assertIsNone(out_f2)
+                self.assertEqual(len(meta_cmds), 1)
+
+        asyncio.run(_run())
+
+    def test_ffmpeg_stream_copy_adds_hls_flags_for_tar_and_not_mp4(self) -> None:
+        cmds: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self, rc: int, err: bytes = b"") -> None:
+                self.returncode = rc
+                self._err = err
+
+            async def communicate(self):
+                return b"", self._err
+
+            async def wait(self) -> int:
+                return self.returncode
+
+        async def _run() -> None:
+            with (
+                mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                td_path = Path(td)
+                out_tar = td_path / "out_tar.mp4"
+                out_mp4 = td_path / "out_mp4.mp4"
+                step = 0
+
+                async def _fake_exec(*cmd, **_kwargs):
+                    nonlocal step
+                    step += 1
+                    c_list = [str(c) for c in cmd]
+                    cmds.append(c_list)
+                    # Call 1: Rumble .haa.tar?r_file=ch fails once with common multimedia extension -> retries with -extension_picky 0
+                    if step == 1:
+                        return _FakeProc(1, b"Filename extension of 'Y-w3A.haa.tar' is not a common multimedia extension")
+                    if step == 2:
+                        out_tar.write_bytes(b"OK_TAR_1080P")
+                        return _FakeProc(0, b"")
+                    # Call 3: plain .mp4 succeeds without -allowed_extensions
+                    out_mp4.write_bytes(b"OK_MP4")
+                    return _FakeProc(0, b"")
+
+                with mock.patch.object(uploader.asyncio, "create_subprocess_exec", side_effect=_fake_exec):
+                    res_tar = await uploader._ffmpeg_stream_copy_download(
+                        "https://hugh.cdn.rumble.cloud/video/fwe2/df/s8/2/Y/-/w/3/Y-w3A.haa.tar?r_file=ch",
+                        out_tar,
+                        {"Referer": "https://rumble.com/"},
+                        asyncio.Event(),
+                    )
+                    res_mp4 = await uploader._ffmpeg_stream_copy_download(
+                        "https://cdn.example/video.mp4",
+                        out_mp4,
+                        {},
+                        asyncio.Event(),
+                    )
+
+                self.assertEqual(res_tar, out_tar)
+                self.assertEqual(res_mp4, out_mp4)
+
+        asyncio.run(_run())
+        self.assertEqual(len(cmds), 3)
+        self.assertIn("-f", cmds[0])
+        self.assertEqual(cmds[0][cmds[0].index("-f") + 1], "hls")
+        self.assertIn("-allowed_extensions", cmds[0])
+        self.assertEqual(cmds[0][cmds[0].index("-allowed_extensions") + 1], "ALL")
+
+        self.assertIn("-extension_picky", cmds[1])
+        self.assertEqual(cmds[1][cmds[1].index("-extension_picky") + 1], "0")
+
+        self.assertNotIn("-allowed_extensions", cmds[2])
+        self.assertNotIn("-f", cmds[2])
+
+    def test_sort_candidates_prioritizes_master_hd_and_largest_size(self) -> None:
+        sizes = {
+            "https://cdn.example/video.baa.mp4": 25_000_000,   # 240p sin tag
+            "https://cdn.example/video.haa.mp4": 180_000_000,  # 1080p sin tag
+        }
+
+        async def _fake_head(url: str, _headers=None):
+            return (True, sizes.get(url, 0), "")
+
+        async def _run() -> list[str]:
+            cands = [
+                "https://cdn.example/timeline.jpg",
+                "https://cdn.example/video.baa.mp4",
+                "https://cdn.example/stream_360p.m3u8",
+                "https://cdn.example/hls_variant.m3u8",
+                "https://cdn.example/video.haa.mp4",
+                "https://cdn.example/master.m3u8",
+            ]
+            with mock.patch.object(uploader, "_head_direct_url", side_effect=_fake_head):
+                return await uploader._sort_candidates_by_resolution_and_size(cands, None, {})
+
+        ordered = asyncio.run(_run())
+        self.assertEqual(ordered[0], "https://cdn.example/master.m3u8")
+        self.assertEqual(ordered[1], "https://cdn.example/hls_variant.m3u8")
+        self.assertEqual(ordered[2], "https://cdn.example/video.haa.mp4")
+        self.assertEqual(ordered[3], "https://cdn.example/video.baa.mp4")
+        self.assertEqual(ordered[4], "https://cdn.example/stream_360p.m3u8")
+        self.assertEqual(ordered[5], "https://cdn.example/timeline.jpg")
+
+    def test_head_direct_url_falls_back_to_curl_cffi_on_http_403(self) -> None:
+        class _FakeAioResp:
+            def __init__(self, status: int, headers: dict[str, str]) -> None:
+                self.status = status
+                self.headers = headers
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+        class _FakeAioSess:
+            def __init__(self, status: int, headers: dict[str, str], **_kw) -> None:
+                self._status = status
+                self._headers = headers
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            def head(self, *_args, **_kw):
+                return _FakeAioResp(self._status, self._headers)
+
+            def get(self, *_args, **_kw):
+                return _FakeAioResp(self._status, self._headers)
+
+        curl_calls = 0
+
+        class _FakeCurlSess:
+            def __init__(self, **_kw) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            async def head(self, *_args, **_kw):
+                nonlocal curl_calls
+                curl_calls += 1
+                return types.SimpleNamespace(
+                    status_code=200,
+                    headers={"Content-Type": "video/mp4", "Content-Length": "180000000"},
+                )
+
+        fake_curl_mod = types.ModuleType("curl_cffi")
+        fake_curl_req = types.ModuleType("curl_cffi.requests")
+        fake_curl_req.AsyncSession = _FakeCurlSess
+
+        async def _run() -> tuple[tuple[bool, int, str], int]:
+            with (
+                mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                mock.patch.object(uploader, "has_curl_cffi", return_value=True),
+                mock.patch.object(uploader.aiohttp, "ClientSession", side_effect=lambda **_kw: _FakeAioSess(403, {})),
+                mock.patch.dict(sys.modules, {"curl_cffi": fake_curl_mod, "curl_cffi.requests": fake_curl_req}),
+            ):
+                res = await uploader._head_direct_url("https://hugh.cdn.rumble.cloud/video/haa.mp4")
+
+            curl_calls_after_403 = curl_calls
+            with (
+                mock.patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+                mock.patch.object(uploader, "has_curl_cffi", return_value=True),
+                mock.patch.object(
+                    uploader.aiohttp,
+                    "ClientSession",
+                    side_effect=lambda **_kw: _FakeAioSess(200, {"Content-Type": "text/html"}),
+                ),
+                mock.patch.dict(sys.modules, {"curl_cffi": fake_curl_mod, "curl_cffi.requests": fake_curl_req}),
+            ):
+                res_html = await uploader._head_direct_url("https://example.com/page")
+            self.assertEqual(res_html, (False, 0, "page"))
+            return res, curl_calls - curl_calls_after_403
+
+        res_403, extra_curl_for_html = asyncio.run(_run())
+        self.assertEqual(res_403, (True, 180000000, "haa.mp4"))
+        self.assertEqual(extra_curl_for_html, 0)
 
 
 if __name__ == "__main__":
