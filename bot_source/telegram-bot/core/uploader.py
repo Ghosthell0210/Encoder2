@@ -722,8 +722,10 @@ async def _download_with_site_handler(
     extra_headers: dict[str, str],
     on_progress: DownloadProgressCb | None,
     audio_lang: str | None,
+    *,
+    total_timeout_sec: float | None = None,
 ) -> Path:
-    """Ejecuta la cascada de descarga (directa -> yt-dlp -> rescate Chromium -> ffmpeg) con tope de 3 min."""
+    """Ejecuta la cascada de descarga (directa -> yt-dlp -> rescate Chromium -> ffmpeg) con tope de tiempo configurable."""
     sorted_opts = sorted(
         site_opts,
         key=lambda o: (
@@ -742,7 +744,8 @@ async def _download_with_site_handler(
         seen_keys.add(dkey)
         deduped_opts.append((opt, cand_url))
 
-    deadline = time.monotonic() + _SITE_HANDLER_TOTAL_TIMEOUT_SEC
+    timeout_cap = float(total_timeout_sec) if total_timeout_sec is not None and total_timeout_sec > 0 else _SITE_HANDLER_TOTAL_TIMEOUT_SEC
+    deadline = time.monotonic() + timeout_cap
 
     def _remaining() -> float:
         return deadline - time.monotonic()
