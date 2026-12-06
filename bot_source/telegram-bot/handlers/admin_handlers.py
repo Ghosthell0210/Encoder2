@@ -19,7 +19,7 @@ from config import BotConfig
 from core import net_guard
 from core.database import Database
 from core.ffmpeg_bootstrap import ensure_playwright_chromium
-from core.git_updater import pull_from_github
+from core.git_updater import pull_from_github_detailed
 from core.logger_setup import read_last_log_lines
 from core.module_auditor import (
     ModuleAuditor,
@@ -264,9 +264,15 @@ def register_admin_handlers(
     async def cmd_update(_client: Client, message: Message) -> None:
         if not await _is_owner(message):
             return
+        raw_parts = (message.text or "").split(None, 1)
+        custom_note = raw_parts[1].strip() if len(raw_parts) >= 2 else ""
         wait = await message.reply_text("🔄 **Descargando última versión desde GitHub...**")
         repo_root = Path.cwd()
-        ok, msg, changed = await pull_from_github(repo_root, app_dir=config.base_dir)
+        ok, msg, changed, summary = await pull_from_github_detailed(
+            repo_root,
+            app_dir=config.base_dir,
+            custom_note=custom_note,
+        )
         if not ok:
             await safe_edit_text(wait, f"❌ **Error actualizando:**\n`{safe_code(msg, 300)}`")
             return
@@ -288,6 +294,8 @@ def register_admin_handlers(
             return
 
         await db.set_setting("pending_post_update_audit", "1")
+        if summary:
+            await db.set_setting("pending_update_channel_notice", summary)
         await safe_edit_text(wait, f"🚀 {safe_code(msg, 240)}\n\n♻️ **Validación OK. Reiniciando bot ahora...**")
         if on_restart_requested is not None:
             await asyncio.sleep(0.8)

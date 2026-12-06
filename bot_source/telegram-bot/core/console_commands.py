@@ -9,7 +9,7 @@ from pathlib import Path
 
 from core.database import Database
 from core.ffmpeg_bootstrap import verify_playwright_readiness
-from core.git_updater import pull_from_github, restart_process
+from core.git_updater import pull_from_github_detailed, restart_process
 from core.logger_setup import read_last_log_lines
 from core.module_auditor import (
     collect_antiflood_snapshot,
@@ -144,11 +144,19 @@ async def console_command_loop(
                     f"{read_last_log_lines(log_file, lines=35, errors_only=True)}\n"
                 )
 
-        elif cmd == "update":
+        elif cmd == "update" or cmd.startswith("update "):
+            custom_note = text.split(None, 1)[1].strip() if " " in text else ""
             _print_console("[UPDATE] Sincronizando con GitHub...")
-            ok, msg, changed = await pull_from_github(Path.cwd())
+            ok, msg, changed, summary = await pull_from_github_detailed(
+                Path.cwd(),
+                app_dir=queue_mgr.config.base_dir,
+                custom_note=custom_note,
+            )
             _print_console(f"[UPDATE] {msg}")
             if ok and changed:
+                await db.set_setting("pending_post_update_audit", "1")
+                if summary:
+                    await db.set_setting("pending_update_channel_notice", summary)
                 _print_console("[UPDATE] Reiniciando bot con la nueva versión...")
                 restart_process()
 

@@ -254,6 +254,30 @@ class SelfHealingSupervisor:
 
         return recovered
 
+    async def _post_update_to_results_channel(self, summary_text: str) -> None:
+        if not hasattr(self.db, "get_effective_output_channel"):
+            return
+        try:
+            out_cid, out_title = await self.db.get_effective_output_channel(
+                self.config.owner_id,
+                getattr(self.config, "default_output_channel_id", 0),
+            )
+        except Exception as exc:
+            logger.debug("No se pudo resolver canal de resultados para aviso de actualización: %s", exc)
+            return
+
+        if not out_cid:
+            return
+
+        from core.git_updater import format_update_channel_announcement
+
+        msg = format_update_channel_announcement(summary_text)
+        try:
+            await safe_send_message(self.client, int(out_cid), msg, disable_web_page_preview=True)
+            logger.info("Aviso de actualización publicado en canal de resultados (%s).", out_title or out_cid)
+        except Exception as exc:
+            logger.warning("No se pudo publicar aviso de actualización en canal %s: %s", out_cid, exc)
+
     async def handle_startup_notices(self, auditor: ModuleAuditor) -> None:
         """Envía avisos tras caída previa del proceso o tras /update, y audita al inicio."""
         await asyncio.sleep(2.0)
@@ -277,9 +301,30 @@ class SelfHealingSupervisor:
                 f"└ **Detalle:** `{reason}`"
             )
 
+        from core.git_updater import build_git_range_summary, get_current_git_sha
+
         pending_update = await self.db.get_setting("pending_post_update_audit", "")
-        if pending_update == "1":
+        pending_chan_note = await self.db.get_setting("pending_update_channel_notice", "")
+        prev_sha = await self.db.get_setting("last_announced_git_sha", "")
+        cur_sha = await get_current_git_sha(self.config.base_dir)
+        external_git_update = bool(pending_update != "1" and not pending_chan_note and prev_sha and cur_sha and prev_sha != cur_sha)
+
+        if cur_sha and callable(getattr(self.db, "set_setting", None)):
+            await self.db.set_setting("last_announced_git_sha", cur_sha)
+
+        if pending_update == "1" or pending_chan_note or external_git_update:
             await self.db.set_setting("pending_post_update_audit", "")
+            await self.db.set_setting("pending_update_channel_notice", "")
+
+            chan_summary = pending_chan_note.strip()
+            if not chan_summary:
+                chan_summary = await build_git_range_summary(
+                    self.config.base_dir,
+                    before_sha=prev_sha,
+                    after_sha=cur_sha or "HEAD",
+                )
+            await self._post_update_to_results_channel(chan_summary)
+
             report = await auditor.run_full_audit(trigger="post_update")
             from core.module_auditor import format_audit_report
 
