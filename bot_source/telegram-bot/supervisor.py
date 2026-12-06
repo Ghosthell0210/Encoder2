@@ -62,6 +62,20 @@ def _write_crash_marker(exit_code: int, downtime_sec: float, process_restarts: i
         print(f"[Supervisor] No se pudo escribir last_crash.json: {exc}", flush=True)
 
 
+_FATAL_REASON_PATTERNS = (
+    "Faltan variables de entorno obligatorias",
+    "AccessTokenInvalid",
+    "ApiIdInvalid",
+    "BOT_TOKEN",
+    "Unauthorized",
+)
+
+
+def _is_fatal_boot_error(reason: str) -> bool:
+    low = (reason or "").lower()
+    return any(pat.lower() in low for pat in _FATAL_REASON_PATTERNS)
+
+
 def run_supervisor() -> int:
     global _active_child
     signal.signal(signal.SIGTERM, _handle_stop_signal)
@@ -99,6 +113,16 @@ def run_supervisor() -> int:
             consecutive_crashes = 0
             continue
 
+        reason = _read_last_error_tail() or f"El proceso terminó con código {exit_code}"
+        if uptime < 15.0 and _is_fatal_boot_error(reason):
+            print(
+                f"[Supervisor] Error fatal de configuración/credenciales detectado ({reason}). "
+                "Corrige el archivo .env y vuelve a iniciar el servidor.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return exit_code or 1
+
         if uptime >= STABLE_UPTIME_RESET_SEC:
             consecutive_crashes = 1
         else:
@@ -106,7 +130,6 @@ def run_supervisor() -> int:
 
         total_crash_restarts += 1
         delay = min(MAX_BACKOFF_SEC, BASE_BACKOFF_SEC * (2 ** max(0, consecutive_crashes - 1)))
-        reason = _read_last_error_tail() or f"El proceso terminó con código {exit_code}"
         _write_crash_marker(
             exit_code=exit_code,
             downtime_sec=delay,

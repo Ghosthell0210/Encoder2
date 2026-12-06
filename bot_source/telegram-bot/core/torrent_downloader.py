@@ -74,24 +74,34 @@ async def download_torrent_or_magnet(
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
 
+    enable_dht = os.getenv("TORRENT_ENABLE_DHT", "").strip().lower() in {"1", "true", "yes"}
     settings = {
         "user_agent": "libtorrent/2.0",
         "listen_interfaces": "0.0.0.0:0",
-        "enable_dht": True,
+        "enable_dht": enable_dht,
         "enable_lsd": False,
         "enable_upnp": False,
         "enable_natpmp": False,
-        "upload_rate_limit": 64 * 1024,
-        "connections_limit": 120,
-        "active_downloads": 2,
+        "enable_outgoing_utp": False,
+        "enable_incoming_utp": False,
+        "upload_rate_limit": 32 * 1024,
+        "connections_limit": 30,
+        "connection_speed": 8,
+        "active_downloads": 1,
         "active_seeds": 0,
         "dht_bootstrap_nodes": (
             "router.bittorrent.com:6881,"
             "router.utorrent.com:6881,"
             "dht.transmissionbt.com:6881,"
             "dht.aelitis.com:6881"
-        ),
+        ) if enable_dht else "",
     }
+    logger.info(
+        "Iniciando sesión torrent conservadora (DHT=%s, uTP=False, max_peers=%d, conn/s=%d).",
+        enable_dht,
+        settings["connections_limit"],
+        settings["connection_speed"],
+    )
 
     session = lt.session(settings)
     handle = None

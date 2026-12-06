@@ -21,7 +21,12 @@ from core.database import Database
 from core.ffmpeg_bootstrap import ensure_playwright_chromium
 from core.git_updater import pull_from_github
 from core.logger_setup import read_last_log_lines
-from core.module_auditor import ModuleAuditor, format_audit_report, pre_restart_validate
+from core.module_auditor import (
+    ModuleAuditor,
+    collect_antiflood_snapshot,
+    format_audit_report,
+    pre_restart_validate,
+)
 from core.queue_manager import QueueManager
 from core.resource_monitor import quick_owner_telemetry, recommended_panel_specs, sample_live_resources
 from core.ui_helpers import (
@@ -78,6 +83,10 @@ def register_admin_handlers(
             else "OFF (conexión directa)"
         )
 
+        net_snap = await asyncio.to_thread(collect_antiflood_snapshot, config, queue_mgr)
+        tg_badge = "TgCrypto OK" if net_snap["tgcrypto_active"] else "TgCrypto FALTA"
+        dht_badge = "DHT=ON" if net_snap["torrent_dht"] else "DHT=OFF"
+
         text = (
             "🛠️ **Panel de Administración · HydroCompress**\n"
             f"`{DIVIDER}`\n"
@@ -86,6 +95,7 @@ def register_admin_handlers(
             f"├ **CPU:** `{telem.cpu_pct:.1f}%` (`{threads} hilos`) · **Bot RAM:** `{human_size(telem.bot_ram_bytes)}`\n"
             f"├ **RAM Host:** `{human_size(telem.ram_used_bytes)} / {human_size(telem.ram_total_bytes)}`\n"
             f"├ **Disco Libre:** `{human_size(telem.disk_free_bytes)}`\n"
+            f"├ **Red / Vel:** `{net_snap['mtproto_sockets']} sockets/{net_snap['mtproto_workers']} partes · {tg_badge} · {dht_badge} (TCP={net_snap['tcp_connections']}, UDP={net_snap['udp_connections']})`\n"
             f"├ **Subida >2GB:** `{uploader}`\n"
             f"├ **Proxies Web:** `{safe_code(px_label, 52)}`\n"
             f"├ **Cuenta Premium:** `{user_session.status_label()}`\n"
@@ -540,10 +550,9 @@ def register_admin_handlers(
             nxt = "public" if cur == "private" else "private"
             await db.set_setting("access_mode", nxt)
         elif action == "jobs":
-            cur = int(await db.get_setting("max_concurrent_jobs", str(queue_mgr.concurrency_limit)))
-            nxt = 2 if cur == 1 else 1
-            await db.set_setting("max_concurrent_jobs", str(nxt))
-            queue_mgr.concurrency_limit = nxt
+            await db.set_setting("max_concurrent_jobs", "1")
+            queue_mgr.concurrency_limit = 1
+            await query.answer("Modo estricto activo: 1 trabajo a la vez (sin paralelo).", show_alert=False)
         elif action == "threads":
             cur = int(await db.get_setting("max_threads", str(config.max_cpu_threads)))
             nxt = 1 if cur >= config.max_cpu_threads else cur + 1

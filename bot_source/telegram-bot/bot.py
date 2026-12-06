@@ -49,11 +49,12 @@ os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_CONTAINER_PW)
 tempfile.tempdir = str(_CONTAINER_TMP)
 
 try:
-    with open("/etc/resolv.conf", "r", encoding="utf-8") as _rf:
-        _r_content = _rf.read()
-    if "1.1.1.1" not in _r_content and "8.8.8.8" not in _r_content:
-        with open("/etc/resolv.conf", "a", encoding="utf-8") as _wf:
-            _wf.write("\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+    if os.access("/etc/resolv.conf", os.W_OK):
+        with open("/etc/resolv.conf", "r", encoding="utf-8") as _rf:
+            _r_content = _rf.read()
+        if "1.1.1.1" not in _r_content and "8.8.8.8" not in _r_content:
+            with open("/etc/resolv.conf", "a", encoding="utf-8") as _wf:
+                _wf.write("\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
 except Exception:
     pass
 
@@ -84,6 +85,7 @@ from core.ffmpeg_bootstrap import (
     ensure_playwright_chromium,
     ensure_tgcrypto,
     ensure_ytdlp,
+    has_curl_cffi,
     has_libtorrent,
     verify_playwright_readiness,
 )
@@ -217,11 +219,14 @@ async def _bootstrap_heavy_packages(config: BotConfig) -> None:
     except Exception as exc:
         logger.debug("Bootstrap curl-cffi diferido: %s", exc)
 
-    try:
-        lt_ok = await asyncio.to_thread(ensure_libtorrent, config.bin_dir)
-        logger.debug("Bootstrap libtorrent listo=%s", lt_ok)
-    except Exception as exc:
-        logger.debug("Bootstrap libtorrent diferido: %s", exc)
+    if os.getenv("AUTO_INSTALL_LIBTORRENT", "0").strip().lower() in {"1", "true", "yes"}:
+        try:
+            lt_ok = await asyncio.to_thread(ensure_libtorrent, config.bin_dir)
+            logger.debug("Bootstrap libtorrent listo=%s", lt_ok)
+        except Exception as exc:
+            logger.debug("Bootstrap libtorrent diferido: %s", exc)
+    else:
+        logger.debug("libtorrent en modo bajo demanda (se instala solo si usas magnet/torrent).")
 
     if os.getenv("AUTO_INSTALL_PLAYWRIGHT", "1").strip() == "0":
         logger.info("AUTO_INSTALL_PLAYWRIGHT=0: instalación automática de Chromium desactivada.")
@@ -259,9 +264,7 @@ async def main() -> None:
     ytdlp_cmd = await asyncio.to_thread(ensure_ytdlp, config.bin_dir)
     if not ytdlp_cmd:
         logger.warning("yt-dlp no disponible al arranque; se reintentará al recibir enlaces.")
-    curl_ok = await asyncio.to_thread(ensure_curl_cffi)
-    if not curl_ok:
-        logger.debug("curl-cffi no disponible al arranque.")
+    curl_ok = await asyncio.to_thread(has_curl_cffi)
     sevenzip_exe = await asyncio.to_thread(ensure_7zz, config.bin_dir)
     if not sevenzip_exe:
         logger.debug("7zz no disponible al arranque.")
@@ -314,8 +317,8 @@ async def main() -> None:
         api_id=config.api_id,
         api_hash=config.api_hash,
         bot_token=config.bot_token,
-        workers=16,
-        max_concurrent_transmissions=16,
+        workers=8,
+        max_concurrent_transmissions=6,
     )
 
     queue_mgr = QueueManager(
@@ -408,6 +411,13 @@ async def main() -> None:
         config.max_disk_gb,
         disk_tag,
         user_session.status_label(),
+    )
+    torrent_dht_on = os.getenv("TORRENT_ENABLE_DHT", "").strip().lower() in {"1", "true", "yes"}
+    logger.info(
+        "Perfil de red: 1 trabajo a la vez | MTProto máx %d socket(s) / %d en vuelo | HTTP máx 6 rangos / 8 fragmentos | Torrent DHT=%s, uTP=False (máx 30 peers)",
+        config.fast_transfer_sockets,
+        config.fast_transfer_workers,
+        torrent_dht_on,
     )
 
     console_task = asyncio.create_task(

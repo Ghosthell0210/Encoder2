@@ -3,17 +3,31 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import psutil
+
 from config import BotConfig
 from core.archive_tools import resolve_workspace_path
 from core.database import Database
-from core.ffmpeg_bootstrap import _detect_7zz, _detect_ytdlp, has_curl_cffi, has_libtorrent, verify_playwright_readiness
+from core.ffmpeg_bootstrap import (
+    _detect_7zz,
+    _detect_ytdlp,
+    build_disk_safe_env,
+    find_missing_shared_libs,
+    has_curl_cffi,
+    has_libtorrent,
+    has_mega_crypto,
+    has_tgcrypto,
+    verify_playwright_readiness,
+)
 from core.ffmpeg_engine import is_encoder_available
 from core.host_extractors import get_host_health_snapshot, identify_file_host
 from core.series_extractor import SeriesEpisode, parse_series_season_episode
@@ -149,6 +163,114 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
     combined = (out.decode("utf-8", errors="replace") + "\n" + err.decode("utf-8", errors="replace")).strip()
     lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
     return False, (lines[-8:] if lines else ["Error desconocido validando módulos actualizados."])
+
+
+def collect_antiflood_snapshot(config: BotConfig, queue_mgr: Any | None = None) -> dict[str, Any]:
+    """Lee límites efectivos de red/velocidad y descriptores locales del proceso sin enviar tráfico."""
+    tcp_count = 0
+    udp_count = 0
+    thread_count = 0
+    try:
+        proc = psutil.Process()
+        thread_count = int(proc.num_threads())
+        conns = proc.net_connections(kind="inet") if hasattr(proc, "net_connections") else proc.connections(kind="inet")
+        for c in conns:
+            sock_type = getattr(c, "type", None)
+            name = getattr(sock_type, "name", "")
+            if "DGRAM" in name or sock_type == 2:
+                udp_count += 1
+            else:
+                tcp_count += 1
+    except Exception:
+        pass
+
+    dht_on = os.getenv("TORRENT_ENABLE_DHT", "").strip().lower() in {"1", "true", "yes"}
+    return {
+        "max_concurrent_jobs": int(getattr(queue_mgr, "concurrency_limit", getattr(config, "max_concurrent_jobs", 1))),
+        "mtproto_sockets": int(getattr(config, "fast_transfer_sockets", 4)),
+        "mtproto_workers": int(getattr(config, "fast_transfer_workers", 10)),
+        "tgcrypto_active": bool(has_tgcrypto()),
+        "http_workers": 6,
+        "ytdlp_fragments": 8,
+        "torrent_dht": dht_on,
+        "torrent_utp": False,
+        "torrent_max_peers": 30,
+        "tcp_connections": tcp_count,
+        "udp_connections": udp_count,
+        "threads": thread_count,
+    }
+
+
+def collect_dependency_doctor(config: BotConfig) -> dict[str, Any]:
+    """Diagnostica dependencias, binarios y rutas en disco fuera de /tmp para Pterodactyl."""
+    tmpdir = os.environ.get("TMPDIR", "") or tempfile.gettempdir()
+    tmp_outside_ram = not str(tmpdir).startswith(("/tmp", "/var/tmp"))
+    disk_writable = False
+    try:
+        config.work_dir.mkdir(parents=True, exist_ok=True)
+        probe = config.work_dir / ".doctor_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        disk_writable = True
+    except OSError:
+        disk_writable = False
+
+    pkg_ok, exe_path, pw_root, pw_outside_tmp = verify_playwright_readiness(config.bin_dir)
+    missing_so = (
+        find_missing_shared_libs(exe_path, build_disk_safe_env(config.bin_dir))
+        if exe_path is not None
+        else []
+    )
+    ff = str(config.bin_dir / "ffmpeg") if (config.bin_dir / "ffmpeg").is_file() else shutil.which("ffmpeg")
+    fp = str(config.bin_dir / "ffprobe") if (config.bin_dir / "ffprobe").is_file() else shutil.which("ffprobe")
+    return {
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "tmpdir": str(tmpdir),
+        "tmp_outside_ram": tmp_outside_ram,
+        "disk_writable": disk_writable,
+        "ffmpeg": bool(ff and fp),
+        "ytdlp": bool(_detect_ytdlp(config.bin_dir)),
+        "sevenzip": bool(_detect_7zz(config.bin_dir)),
+        "tgcrypto": has_tgcrypto(),
+        "curl_cffi": has_curl_cffi(),
+        "mega_crypto": has_mega_crypto(),
+        "libtorrent": has_libtorrent(),
+        "playwright_pkg": pkg_ok,
+        "chromium_exe": str(exe_path) if exe_path else "",
+        "pw_root": str(pw_root),
+        "pw_outside_tmp": pw_outside_tmp,
+        "missing_so": missing_so,
+    }
+
+
+def format_antiflood_report(snap: dict[str, Any]) -> str:
+    tg_lbl = "ACTIVO (C-ext rápida)" if snap.get("tgcrypto_active") else "INACTIVO (AES Python lento)"
+    dht_lbl = "ON" if snap.get("torrent_dht") else "OFF"
+    utp_lbl = "ON" if snap.get("torrent_utp") else "OFF"
+    return (
+        "[ANTIFLOOD & VELOCIDAD]\n"
+        f"  Trabajos simultáneos : {snap['max_concurrent_jobs']} (estricto secuencial)\n"
+        f"  MTProto Telegram     : máx {snap['mtproto_sockets']} sockets / {snap['mtproto_workers']} en vuelo · TgCrypto={tg_lbl}\n"
+        f"  Web HTTP / yt-dlp    : {snap['http_workers']} rangos / {snap['ytdlp_fragments']} fragmentos\n"
+        f"  Torrents P2P         : DHT={dht_lbl} · uTP={utp_lbl} · máx {snap['torrent_max_peers']} peers TCP\n"
+        f"  Proceso actual (PID) : TCP={snap['tcp_connections']} · UDP={snap['udp_connections']} · Hilos={snap['threads']}"
+    )
+
+
+def format_doctor_report(doc: dict[str, Any]) -> str:
+    def _yn(v: bool) -> str:
+        return "OK" if v else "FALTA"
+
+    missing_so = doc.get("missing_so") or []
+    so_lbl = "OK" if not missing_so else f"Faltan {len(missing_so)} ({', '.join(missing_so[:5])})"
+    return (
+        "[DOCTOR PTERODACTYL]\n"
+        f"  Python / Disco       : v{doc['python']} · escritura={'OK' if doc['disk_writable'] else 'ERROR'}\n"
+        f"  TMPDIR fuera /tmp    : {'OK' if doc['tmp_outside_ram'] else 'AVISO'} ({doc['tmpdir']})\n"
+        f"  Binarios multimedia  : FFmpeg={_yn(doc['ffmpeg'])} · yt-dlp={_yn(doc['ytdlp'])} · 7zz={_yn(doc['sevenzip'])}\n"
+        f"  Paquetes clave       : TgCrypto={_yn(doc['tgcrypto'])} · curl-cffi={_yn(doc['curl_cffi'])} · MegaAES={_yn(doc['mega_crypto'])} · libtorrent={_yn(doc['libtorrent'])}\n"
+        f"  Playwright/Chromium  : pkg={_yn(doc['playwright_pkg'])} · exe={'OK' if doc['chromium_exe'] else 'FALTA'} · libs={so_lbl}"
+    )
 
 
 class ModuleAuditor:
@@ -359,6 +481,16 @@ class ModuleAuditor:
                 return "fail", "Supervisor de auto-reparación detenido"
             return "ok", f"{total_handlers or 'OK'} handlers activos · Auto-reparación vigilando"
 
+        async def chk_network_and_speed() -> tuple[CheckStatus, str]:
+            snap = await asyncio.to_thread(collect_antiflood_snapshot, self.config, self.queue_mgr)
+            base_txt = (
+                f"1 trabajo · {snap['mtproto_sockets']} sockets/{snap['mtproto_workers']} partes · "
+                f"DHT={'ON' if snap['torrent_dht'] else 'OFF'} · TCP={snap['tcp_connections']}/UDP={snap['udp_connections']}"
+            )
+            if not snap["tgcrypto_active"]:
+                return "warn", f"TgCrypto inactivo (subida limitada) · {base_txt}"
+            return "ok", f"TgCrypto OK · {base_txt}"
+
         specs = [
             ("Sintaxis e Imports", "Núcleo", chk_syntax),
             ("SQLite y Tablas", "Núcleo", chk_database),
@@ -370,6 +502,7 @@ class ModuleAuditor:
             ("Cola FIFO Workers", "Servicios", chk_queue),
             ("Monitor /canales", "Servicios", chk_live_monitor),
             ("Entrega >2GB & Cuenta", "Servicios", chk_delivery),
+            ("Red Rápida & Escudo", "Sistema", chk_network_and_speed),
             ("Handlers & Supervisor", "Sistema", chk_healer_and_handlers),
         ]
 

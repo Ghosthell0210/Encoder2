@@ -11,6 +11,12 @@ from core.database import Database
 from core.ffmpeg_bootstrap import verify_playwright_readiness
 from core.git_updater import pull_from_github, restart_process
 from core.logger_setup import read_last_log_lines
+from core.module_auditor import (
+    collect_antiflood_snapshot,
+    collect_dependency_doctor,
+    format_antiflood_report,
+    format_doctor_report,
+)
 from core.queue_manager import QueueManager
 from core.user_session import UserSessionManager
 
@@ -27,10 +33,10 @@ async def console_command_loop(
     user_session: UserSessionManager,
     log_file: Path | None = None,
 ) -> None:
-    """Lee líneas de stdin en segundo plano para controlar login, update y logs desde consola."""
+    """Lee líneas de stdin en segundo plano para controlar login, diagnóstico, update y logs desde consola."""
     _print_console(
-        "\n[CONSOLA] Comandos disponibles: login | logout | status | logs | errors | update | help\n"
-        "[CONSOLA] Escribe 'update' para actualizar desde GitHub o 'logs' / 'errors' para revisar bot.log.\n"
+        "\n[CONSOLA] Comandos disponibles: status | doctor | antiflood | login | logout | logs | errors | update | help\n"
+        "[CONSOLA] Escribe 'doctor' para revisar dependencias o 'antiflood' para verificar sockets y velocidad.\n"
     )
 
     console_login_active = False
@@ -146,20 +152,30 @@ async def console_command_loop(
                 _print_console("[UPDATE] Reiniciando bot con la nueva versión...")
                 restart_process()
 
+        elif cmd == "doctor":
+            doc = await asyncio.to_thread(collect_dependency_doctor, queue_mgr.config)
+            _print_console("\n" + format_doctor_report(doc) + "\n")
+
+        elif cmd in {"antiflood", "net", "red"}:
+            snap = await asyncio.to_thread(collect_antiflood_snapshot, queue_mgr.config, queue_mgr)
+            _print_console("\n" + format_antiflood_report(snap) + "\n")
+
         elif cmd == "help":
             _print_console(
                 "[CONSOLA] Comandos:\n"
-                "  login   - Iniciar sesión con tu cuenta de Telegram (teléfono + código + 2FA)\n"
-                "  logout  - Cerrar y borrar la sesión de la cuenta de Telegram\n"
-                "  status  - Ver estado de la cuenta vinculada y la cola\n"
-                "  logs    - Mostrar las últimas 35 líneas de data/bot.log\n"
-                "  errors  - Mostrar los últimos errores y advertencias de data/bot.log\n"
-                "  update  - Descargar la última versión desde GitHub y reiniciar\n"
-                "  help    - Mostrar esta ayuda"
+                "  doctor    - Revisar dependencias, permisos de disco, FFmpeg, TgCrypto y Chromium\n"
+                "  antiflood - Verificar límites anti-flood, sockets MTProto y conexiones TCP/UDP activas\n"
+                "  login     - Iniciar sesión con tu cuenta de Telegram (teléfono + código + 2FA)\n"
+                "  logout    - Cerrar y borrar la sesión de la cuenta de Telegram\n"
+                "  status    - Ver estado de la cuenta vinculada y la cola\n"
+                "  logs      - Mostrar las últimas 35 líneas de data/bot.log\n"
+                "  errors    - Mostrar los últimos errores y advertencias de data/bot.log\n"
+                "  update    - Descargar la última versión desde GitHub y reiniciar\n"
+                "  help      - Mostrar esta ayuda"
             )
 
         else:
             _print_console(
                 f"[CONSOLA] Comando no reconocido: '{text}'. "
-                "Escribe 'login', 'logout', 'status', 'logs', 'errors', 'update' o 'help'."
+                "Escribe 'doctor', 'antiflood', 'status', 'logs', 'errors', 'login', 'logout', 'update' o 'help'."
             )

@@ -78,7 +78,7 @@ class UserSessionManager:
             session_string=session_string,
             in_memory=True,
             no_updates=True,
-            max_concurrent_transmissions=16,
+            max_concurrent_transmissions=6,
         )
         await client.start()
         me = await client.get_me()

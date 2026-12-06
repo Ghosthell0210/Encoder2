@@ -993,6 +993,214 @@ class TestMegaGofileFastUploadAndCanal(unittest.TestCase):
             self.assertLess(spd_cur, 4 * 1024 * 1024)
             self.assertGreater(spd_cur, 1.5 * 1024 * 1024)
 
+    def test_fast_transfer_4_sockets_1mib_download_and_no_dht_utp(self) -> None:
+        import os
+        from core import torrent_downloader
+
+        with tempfile.TemporaryDirectory() as td:
+            env_patch = {
+                "API_ID": "12345",
+                "API_HASH": "hash",
+                "BOT_TOKEN": "123:tok",
+                "OWNER_ID": "1001",
+                "MAX_CONCURRENT_JOBS": "2",
+                "DATA_DIR": td,
+                "WORK_DIR": td,
+                "LINKS_DIR": td,
+                "TORRENT_ENABLE_DHT": "0",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                os.environ.pop("FAST_TRANSFER_WORKERS", None)
+                os.environ.pop("FAST_TRANSFER_SOCKETS", None)
+                cfg = config.BotConfig.from_env()
+
+            self.assertEqual(cfg.max_concurrent_jobs, 1)
+            self.assertEqual(cfg.fast_transfer_workers, 10)
+            self.assertEqual(cfg.fast_transfer_sockets, 4)
+
+        # Verifica 4 sockets MTProto rápidos, retiro limpio de socket roto y descarga 1 MiB
+        class _MiniSess:
+            def __init__(self, client, dc_id: int, auth_key: bytes, test_mode: bool, is_media: bool = True) -> None:
+                self.client = client
+                self.dc_id = dc_id
+                self.auth_key = auth_key
+                self.test_mode = test_mode
+                self.is_media = is_media
+                self.stopped = False
+                self.fail = False
+                self.calls = 0
+                client.spawned.append(self)
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                self.stopped = True
+
+            async def invoke(self, req, sleep_threshold: int = 30):
+                self.calls += 1
+                if self.fail:
+                    raise RuntimeError("broken aux")
+                await asyncio.sleep(0.001)
+                if hasattr(req, "offset") and hasattr(req, "limit"):
+                    return types.SimpleNamespace(bytes=b"Z" * int(req.limit))
+                return None
+
+        class _MiniClient:
+            def __init__(self) -> None:
+                self.spawned: list[_MiniSess] = []
+                self.base = _MiniSess(self, 2, b"x" * 32, False, is_media=True)
+                self.spawned.clear()
+                self.session = types.SimpleNamespace(dc_id=2)
+
+            async def get_media_session(self, _dc_id: int):
+                return self.base
+
+            async def invoke(self, _req, sleep_threshold: int = 30):
+                return None
+
+        async def _check_pool() -> None:
+            cli = _MiniClient()
+            with (
+                mock.patch.object(fast_transfer, "Session", _MiniSess),
+                mock.patch.object(fast_transfer.asyncio, "sleep", return_value=None),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                pool = fast_transfer.FastTransferPool(cli, workers=10, max_sockets=4)
+                sess_list = await pool._acquire_sessions(2, cli)
+                self.assertEqual(len(sess_list), 4)
+                aux_sess = sess_list[1]
+                aux_sess.fail = True
+
+                f_p = Path(td) / "small_big.mp4"
+                f_p.write_bytes(b"\x00" * (4 * 1024 * 1024))
+                await pool.upload_file_fast(f_p)
+                self.assertLessEqual(aux_sess.calls, 2)
+                await pool._retire_dead_sessions([aux_sess])
+                self.assertTrue(aux_sess.stopped)
+                self.assertEqual(len(pool._media_sessions[(id(cli), 2)]), 3)
+
+                # Verifica descarga MTProto de 6 MiB con bloques de 1 MiB
+                fake_ft = types.SimpleNamespace(
+                    VIDEO="video",
+                    DOCUMENT="document",
+                    AUDIO="audio",
+                    ANIMATION="animation",
+                )
+                fake_fid = types.SimpleNamespace(
+                    media_id=99,
+                    access_hash=88,
+                    file_reference=b"ref",
+                    dc_id=2,
+                    file_type=fake_ft.DOCUMENT,
+                )
+                msg = types.SimpleNamespace(
+                    video=None,
+                    document=types.SimpleNamespace(file_id="fid_6m", file_size=6 * 1024 * 1024),
+                    audio=None,
+                    animation=None,
+                )
+                dl_dest = Path(td) / "downloaded_6m.mp4"
+                with (
+                    mock.patch.object(fast_transfer, "FileType", fake_ft),
+                    mock.patch.object(fast_transfer, "FileId", types.SimpleNamespace(decode=lambda _fid: fake_fid)),
+                ):
+                    await pool.download_media_fast(msg, dl_dest)
+                self.assertEqual(dl_dest.stat().st_size, 6 * 1024 * 1024)
+                self.assertEqual(dl_dest.read_bytes()[:8], b"Z" * 8)
+                await pool.close()
+
+        asyncio.run(_check_pool())
+
+        # Verifica que libtorrent arranque sin DHT ni uTP y tope 30 peers / 8 conn/s
+        captured_settings: list[dict] = []
+
+        class _FakeHandle:
+            def status(self):
+                return types.SimpleNamespace(has_metadata=False)
+
+        class _FakeLT:
+            class storage_mode_t:
+                storage_mode_sparse = 0
+
+            @staticmethod
+            def session(settings: dict):
+                captured_settings.append(dict(settings))
+                return types.SimpleNamespace(
+                    add_torrent=lambda _p: _FakeHandle(),
+                    remove_torrent=lambda _h: None,
+                )
+
+            @staticmethod
+            def parse_magnet_uri(_s: str):
+                return types.SimpleNamespace(save_path="", storage_mode=0)
+
+        async def _check_torrent() -> None:
+            cancel_ev = asyncio.Event()
+            cancel_ev.set()
+            with (
+                mock.patch.object(torrent_downloader, "has_libtorrent", return_value=True),
+                mock.patch.dict(sys.modules, {"libtorrent": _FakeLT}),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                with self.assertRaises(torrent_downloader.JobCancelledError):
+                    await torrent_downloader.download_torrent_or_magnet(
+                        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                        Path(td),
+                        lambda: 10 * 1024**3,
+                        cancel_ev,
+                    )
+
+        asyncio.run(_check_torrent())
+        self.assertEqual(len(captured_settings), 1)
+        st = captured_settings[0]
+        self.assertFalse(st["enable_dht"])
+        self.assertFalse(st["enable_outgoing_utp"])
+        self.assertFalse(st["enable_incoming_utp"])
+        self.assertEqual(st["connections_limit"], 30)
+        self.assertEqual(st["connection_speed"], 8)
+
+    def test_doctor_antiflood_diagnostics_and_fatal_supervisor_stop(self) -> None:
+        import supervisor
+        from core.module_auditor import (
+            collect_antiflood_snapshot,
+            collect_dependency_doctor,
+            format_antiflood_report,
+            format_doctor_report,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = config.BotConfig(
+                api_id=1,
+                api_hash="hash",
+                bot_token="tok",
+                owner_id=1001,
+                work_dir=Path(td),
+                bin_dir=Path(td),
+                data_dir=Path(td),
+                workspace_dir=Path(td),
+            )
+            snap = collect_antiflood_snapshot(cfg)
+            self.assertEqual(snap["max_concurrent_jobs"], 1)
+            self.assertEqual(snap["mtproto_sockets"], 4)
+            self.assertEqual(snap["mtproto_workers"], 10)
+            self.assertEqual(snap["http_workers"], 6)
+            self.assertEqual(snap["ytdlp_fragments"], 8)
+            self.assertFalse(snap["torrent_utp"])
+            anti_txt = format_antiflood_report(snap)
+            self.assertIn("MTProto Telegram", anti_txt)
+            self.assertIn("4 sockets / 10 en vuelo", anti_txt)
+
+            doc = collect_dependency_doctor(cfg)
+            self.assertTrue(doc["disk_writable"])
+            doc_txt = format_doctor_report(doc)
+            self.assertIn("DOCTOR PTERODACTYL", doc_txt)
+            self.assertIn("TgCrypto=", doc_txt)
+
+        self.assertTrue(supervisor._is_fatal_boot_error("Faltan variables de entorno obligatorias: BOT_TOKEN"))
+        self.assertTrue(supervisor._is_fatal_boot_error("hydrogram.errors.AccessTokenInvalid"))
+        self.assertFalse(supervisor._is_fatal_boot_error("Timeout connecting to Telegram DC"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -352,10 +352,14 @@ class QueueManager:
         self.db = db
         self.direct_store = direct_store
         self.user_session = user_session
-        self.fast_pool = FastTransferPool(client, workers=config.fast_transfer_workers)
+        self.fast_pool = FastTransferPool(
+            client,
+            workers=config.fast_transfer_workers,
+            max_sockets=getattr(config, "fast_transfer_sockets", 4),
+        )
 
         self.bot_start_time = time.time()
-        self.concurrency_limit = max(1, min(2, config.max_concurrent_jobs))
+        self.concurrency_limit = 1
         self._queue: asyncio.Queue[CompressionJob] = asyncio.Queue()
         self._pending: dict[str, CompressionJob] = {}
         self._active: dict[str, CompressionJob] = {}
@@ -411,8 +415,9 @@ class QueueManager:
     async def start(self) -> None:
         if self._running:
             return
-        db_jobs = int(await self.db.get_setting("max_concurrent_jobs", str(self.config.max_concurrent_jobs)))
-        self.concurrency_limit = max(1, min(2, db_jobs))
+        if callable(getattr(self.db, "set_setting", None)):
+            await self.db.set_setting("max_concurrent_jobs", "1")
+        self.concurrency_limit = 1
         self._running = True
         self._workers = [
             asyncio.create_task(self._worker_loop(idx))
